@@ -14,10 +14,39 @@ it never modifies config or rebuilds indexes, and cannot inspect the host's regi
 '@ | Write-Output
   exit 0
 }
-$gts = if ($env:GITEA_SEARCH_CLI) { $env:GITEA_SEARCH_CLI } elseif ($env:GTS_BIN) { $env:GTS_BIN } else { (Get-Command gts -ErrorAction SilentlyContinue).Source }
-if (-not $gts) { $gts = Join-Path $RootDir 'bin\gts' }
-$env:GITEA_SEARCH_CLI = $gts
-$env:GTS_BIN = $gts
+function Resolve-GtsCli([string]$Root) {
+  if ($env:GITEA_SEARCH_CLI) { return $env:GITEA_SEARCH_CLI }
+  if ($env:GTS_BIN) { return $env:GTS_BIN }
+  $cmd = Get-Command gts -ErrorAction SilentlyContinue
+  if ($cmd -and $cmd.Source -and ($cmd.Source -match '\.(exe|com|cmd|bat)$')) { return $cmd.Source }
+  $cands = @(
+    (Join-Path $Root 'dist\gts\gts.exe'),
+    (Join-Path $Root 'dist\gts.exe'),
+    (Join-Path $Root 'bin\gts.exe'),
+    (Join-Path $Root 'bin\gts.cmd')
+  )
+  foreach ($base in @(
+    $(if ($env:APPDATA) { Join-Path $env:APPDATA 'Python' }),
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Python' })
+  )) {
+    if ($base -and (Test-Path -LiteralPath $base -PathType Container)) {
+      $cands += (Join-Path $base 'Scripts\gts.exe')
+      Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^Python3\d+$' } |
+        Sort-Object Name -Descending |
+        ForEach-Object { $cands += (Join-Path $_.FullName 'Scripts\gts.exe') }
+    }
+  }
+  foreach ($c in $cands) {
+    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
+  }
+  return ''
+}
+$gts = Resolve-GtsCli $RootDir
+if ($gts) {
+  $env:GITEA_SEARCH_CLI = $gts
+  $env:GTS_BIN = $gts
+}
 Write-Output 'MCP bare tool names: search_code, search_docs, read_file, list_repositories, sync_mirror'
 Write-Output 'Legacy tool aliases accepted on tools/call: search_gitea*, search_gitorca*'
 Write-Output 'Host naming example (not guaranteed): mcp__gitea-search__search_code'

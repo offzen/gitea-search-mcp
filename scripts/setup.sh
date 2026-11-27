@@ -19,7 +19,7 @@ done
 OWNERS="${GITEA_OWNERS:-${GITEA_OWNER:-${GITQ_OWNER:-}}}"
 _valid_owner_count=0
 IFS=',' read -r -a _owner_items <<< "$OWNERS"
-for _o in "${_owner_items[@]}"; do
+for _o in "${_owner_items[@]+"${_owner_items[@]}"}"; do
   _o="$(printf '%s' "$_o" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   [ -n "$_o" ] || continue
   _o_lc="$(printf '%s' "$_o" | tr 'A-Z' 'a-z')"
@@ -142,7 +142,7 @@ if [ "$INSTALL_DSH" = "1" ]; then
         FOUND+=("$(basename "$(dirname "$f")")")
     done
     case "$PROFILE" in
-        all) TARGETS=("${FOUND[@]}") ;;
+        all) TARGETS=("${FOUND[@]+"${FOUND[@]}"}") ;;
         Auto)
             [ "${#FOUND[@]}" -eq 1 ] || { echo "CONFIG_ERROR: Auto requires exactly one profile; found: ${FOUND[*]:-(none)}" >&2; exit 2; }
             TARGETS=("${FOUND[0]}") ;;
@@ -159,7 +159,7 @@ if [ "$INSTALL_DSH" = "1" ]; then
     else
         DEFAULT_MIRROR="$DEFAULT_MIRROR_NEW"
     fi
-    for target in "${TARGETS[@]}"; do
+    for target in "${TARGETS[@]+"${TARGETS[@]}"}"; do
         python3 "$ROOT_DIR/scripts/profile-patch.py" \
             --file "$PROFILES_ROOT/$target/cordis.patch.yml" \
             --node "$NODE_BIN" --server "$ROOT_DIR/lib/server.mjs" --gts "$ROOT_DIR/bin/gts" \

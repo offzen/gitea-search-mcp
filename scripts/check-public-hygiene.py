@@ -15,6 +15,18 @@ import re
 import subprocess
 import sys
 
+
+def _force_utf8_stdio() -> None:
+    for s in (sys.stdout, sys.stderr):
+        if s is not None and hasattr(s, "reconfigure"):
+            try:
+                s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_force_utf8_stdio()
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 BUILTIN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (

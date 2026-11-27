@@ -16,6 +16,18 @@ import shutil
 import subprocess
 import sys
 
+
+def _force_utf8_stdio() -> None:
+    for s in (sys.stdout, sys.stderr):
+        if s is not None and hasattr(s, "reconfigure"):
+            try:
+                s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_force_utf8_stdio()
+
 SCHEMA = 2
 NODE_FIELDS = ("total", "pass", "fail", "cancelled", "skipped", "todo")
 NODE_LABELS = {"total": "tests", "pass": "pass", "fail": "fail", "cancelled": "cancelled",

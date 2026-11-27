@@ -34,7 +34,7 @@ while [ "$#" -gt 0 ]; do
 done
 _valid_owners=()
 IFS=',' read -r -a _owner_items <<< "$OWNERS"
-for _o in "${_owner_items[@]}"; do
+for _o in "${_owner_items[@]+"${_owner_items[@]}"}"; do
   _o="$(printf '%s' "$_o" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
   [ -n "$_o" ] || continue
   _o_lc="$(printf '%s' "$_o" | tr 'A-Z' 'a-z')"
@@ -128,7 +128,7 @@ export GITEA_MIRROR_ROOT="$MIRROR_ROOT"
 export GITEA_OWNERS="$OWNERS"
 export GITEA_VENV_PATH="$VENV_DIR"
 _has_mirror=0
-for _o in "${_valid_owners[@]}"; do
+for _o in "${_valid_owners[@]+"${_valid_owners[@]}"}"; do
   if [ -d "$MIRROR_ROOT/$_o" ] && [ -n "$(ls -A "$MIRROR_ROOT/$_o" 2>/dev/null)" ]; then
     _has_mirror=1
     break
@@ -167,7 +167,7 @@ if [ "$INSTALL_DSH" = "1" ]; then
     FOUND+=("$(basename "$(dirname "$f")")")
   done
   case "$PROFILE" in
-    all) TARGETS=("${FOUND[@]}") ;;
+    all) TARGETS=("${FOUND[@]+"${FOUND[@]}"}") ;;
     Auto)
       [ "${#FOUND[@]}" -eq 1 ] || { echo "❌ Auto 需要恰好一个 profile；发现: ${FOUND[*]:-(none)}"; exit 2; }
       TARGETS=("${FOUND[0]}") ;;
@@ -177,7 +177,7 @@ if [ "$INSTALL_DSH" = "1" ]; then
     *) echo "❌ --profile 仅支持 Auto/desktop/web/headless/all"; exit 2 ;;
   esac
   NODE_BIN="$(command -v node)"
-  for target in "${TARGETS[@]}"; do
+  for target in "${TARGETS[@]+"${TARGETS[@]}"}"; do
     python3 "$ROOT_DIR/scripts/profile-patch.py" \
       --file "$PROFILES_ROOT/$target/cordis.patch.yml" \
       --node "$NODE_BIN" --server "$ROOT_DIR/lib/server.mjs" --gts "$ROOT_DIR/bin/gts" \

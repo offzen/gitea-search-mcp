@@ -99,7 +99,7 @@ echo "[Phase 0] 前置条件"
 assert_ok "python3-jieba 可用且无 SyntaxWarning 泄漏" "[ -z \"\$(python3 -c 'import sys; sys.path[:0] = [\"$ROOT/lib\", \"$ROOT\"]; import indexer; indexer._get_jieba()' 2>&1)\" ]"
 assert_ok "SQLite FTS5 可用" "python3 -c 'import sqlite3;c=sqlite3.connect(\":memory:\");c.execute(\"create virtual table t using fts5(x)\")'"
 REPO_N=$(ls -d "$MIRROR/$PRIMARY_OWNER"/*.git 2>/dev/null | wc -l)
-assert_ok "真实镜像仓数量 = $REPO_N（真实镜像，>=120）" "[ $REPO_N -ge 120 ]"
+assert_ok "真实镜像仓数量 = ${REPO_N}（真实镜像，>=120）" "[ $REPO_N -ge 120 ]"
 assert_ok "交付仓 $PRIMARY_OWNER/dsh-gitea-search 已在真实镜像中" "[ -d \"$MIRROR/$PRIMARY_OWNER/dsh-gitea-search.git\" ]"
 
 # ── Phase 1: 真实镜像索引构建 + doc_rowid 1:1 不变量 + 增量门控 ───────────────
@@ -113,7 +113,7 @@ assert_ok "索引库存在且体积 > 1MB" "[ -s \"$MIRROR/state/gitea-fts.sqlit
 IDX_REPOS=$(echo "$STATS" | grep -oE '共索引 [0-9]+ 个仓库' | grep -oE '[0-9]+' | head -1)
 DOC_N=$(echo "$STATS" | grep -oE '[0-9]+ 篇文档' | grep -oE '^[0-9]+' | head -1)
 assert_ok "索引覆盖 $IDX_REPOS 个有可索引内容的仓（>=115）" "[ ${IDX_REPOS:-0} -ge 115 ] && [ ${IDX_REPOS:-0} -le $REPO_N ]"
-assert_ok "索引文档数 = $DOC_N（真实语料 > 1000）" "[ ${DOC_N:-0} -gt 1000 ]"
+assert_ok "索引文档数 = ${DOC_N}（真实语料 > 1000）" "[ ${DOC_N:-0} -gt 1000 ]"
 
 DB_ALIGN=$(python3 - "$MIRROR/state/gitea-fts.sqlite" << 'PY'
 import sqlite3, sys

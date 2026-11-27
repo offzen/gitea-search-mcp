@@ -2089,15 +2089,24 @@ def inspect_dsh_sessions_health(dsh_home=None):
 
     sessions_dir = os.path.join(resolved_home, "sessions")
     v_counts = {"v4": 0, "v3": 0, "v2": 0, "v1": 0}
-    for p in os.listdir(sessions_dir):
-        pp = os.path.join(sessions_dir, p)
-        if not os.path.isdir(pp):
-            continue
-        for s in os.listdir(pp):
-            sp = os.path.join(pp, s)
-            if not os.path.isdir(sp):
+    try:
+        proj_entries = list(os.scandir(sessions_dir))
+    except OSError:
+        proj_entries = []
+    for p_ent in proj_entries:
+        try:
+            if not p_ent.is_dir(follow_symlinks=False):
                 continue
-            files = set(os.listdir(sp))
+            sess_entries = list(os.scandir(p_ent.path))
+        except OSError:
+            continue
+        for s_ent in sess_entries:
+            try:
+                if not s_ent.is_dir(follow_symlinks=False):
+                    continue
+                files = set(os.listdir(s_ent.path))
+            except OSError:
+                continue
             if "session.v4.jsonl.zstd" in files or "session.v4.jsonl" in files:
                 v_counts["v4"] += 1
             elif "session.v3.jsonl.zstd" in files or "session.v3.jsonl" in files:

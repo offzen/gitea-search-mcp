@@ -292,12 +292,142 @@ test('SA-07 setup.sh and setup-macos.sh reject uppercase and multi-owner placeho
 });
 
 // ── SA-10: L1 static invariant gate runs clean on repository ──
-test('SA-10 L1 check-static-invariants.py passes all 10 structural invariants', () => {
+test('SA-10 L1 check-static-invariants.py passes all 16 structural invariants', () => {
   const r = spawnSync(PY, [path.join(ROOT, 'scripts', 'ci', 'check-static-invariants.py')], {
     encoding: 'utf8',
     env: cleanEnv,
     timeout: 15000,
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 10\/10/);
+  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 16\/16/);
+});
+
+// ── SA-11: bin/gts path (-p) & files-only (-l) modes use NUL-delimited Git output ──
+test('SA-11 gts -p and -l preserve raw POSIX backslash and quote filenames without C-quoting', { skip: !POSIX }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa11-'));
+  try {
+    const work = path.join(tmp, 'work');
+    const bare = path.join(tmp, 'mirror', 'org1', 'special.git');
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(path.dirname(bare), { recursive: true });
+    const g = (cwd, args) => {
+      const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: cleanEnv });
+      assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+    };
+    g(work, ['init', '-b', 'main']);
+    g(work, ['config', 'user.email', 'test@example.com']);
+    g(work, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(work, 'a\\b.md'), 'needle_token_sa11\n', 'utf8');
+    fs.writeFileSync(path.join(work, 'quote"name.md'), 'needle_token_sa11\n', 'utf8');
+    g(work, ['add', '.']);
+    g(work, ['commit', '-m', 'add special paths']);
+    g(tmp, ['clone', '--bare', work, bare]);
+
+    const env = { ...cleanEnv, GITEA_MIRROR_ROOT: path.join(tmp, 'mirror'), GITEA_OWNERS: 'org1' };
+    const rp = spawnSync(PY, [path.join(ROOT, 'bin', 'gts'), '-p', '--json', '--', '.md'], { encoding: 'utf8', env, timeout: 15000 });
+    assert.equal(rp.status, 0, rp.stderr);
+    const pPaths = JSON.parse(rp.stdout).results.map((x) => x.path).sort();
+    assert.deepEqual(pPaths, ['a\\b.md', 'quote"name.md']);
+
+    const rl = spawnSync(PY, [path.join(ROOT, 'bin', 'gts'), '-l', '--json', '--', 'needle_token_sa11'], { encoding: 'utf8', env, timeout: 15000 });
+    assert.equal(rl.status, 0, rl.stderr);
+    const lPaths = JSON.parse(rl.stdout).results.map((x) => x.path).sort();
+    assert.deepEqual(lPaths, ['a\\b.md', 'quote"name.md']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── SA-12: DSH sessions traversal skips symlinked project/session dirs in both JS and Python ──
+test('SA-12 dsh-session-health.mjs and indexer.py skip symlinked session directories', { skip: !POSIX }, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa12-'));
+  try {
+    const dshHome = path.join(tmp, 'dsh');
+    const realSess = path.join(dshHome, 'sessions', 'proj-real', 'session-aaa111');
+    const outsideSess = path.join(tmp, 'outside', 'session-bbb222');
+    fs.mkdirSync(realSess, { recursive: true });
+    fs.mkdirSync(outsideSess, { recursive: true });
+    fs.writeFileSync(path.join(realSess, 'session.v4.jsonl'), JSON.stringify({ version: 4, id: 'aaa111' }) + '\n', 'utf8');
+    fs.writeFileSync(path.join(outsideSess, 'session.jsonl'), JSON.stringify({ version: 1, id: 'bbb222' }) + '\n', 'utf8');
+    fs.symlinkSync(path.join(tmp, 'outside'), path.join(dshHome, 'sessions', 'proj-link'));
+    fs.symlinkSync(outsideSess, path.join(dshHome, 'sessions', 'proj-real', 'session-link'));
+
+    const jsRes = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'dsh-session-health.mjs'), '--check', '--dsh-home', dshHome, '--json'], {
+      encoding: 'utf8',
+      env: cleanEnv,
+      timeout: 15000,
+    });
+    assert.equal(jsRes.status, 0, jsRes.stderr);
+    const jsReport = JSON.parse(jsRes.stdout);
+    assert.equal(jsReport.sessions.total, 1, 'JS scanner must ignore symlinked proj/session dirs');
+    assert.equal(jsReport.sessions.legacy_remaining, 0);
+
+    const pyCode = [
+      'import json, sys',
+      `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})`,
+      'import indexer',
+      `print(json.dumps(indexer.inspect_dsh_sessions_health(${JSON.stringify(dshHome)})))`,
+    ].join('\n');
+    const pyRes = spawnSync(PY, ['-c', pyCode], { encoding: 'utf8', env: cleanEnv, timeout: 15000 });
+    assert.equal(pyRes.status, 0, pyRes.stderr);
+    const pyReport = JSON.parse(pyRes.stdout);
+    assert.equal(pyReport.version_counts.v4, 1);
+    assert.equal(pyReport.legacy_sessions, 0, 'Python scanner must ignore symlinked proj/session dirs');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── SA-15: setup.sh and setup-macos.sh handle empty GITEA_OWNERS cleanly without unbound-array crash ──
+test('SA-15 setup.sh and setup-macos.sh return CONFIG_ERROR (rc=2) when GITEA_OWNERS is unset/empty', { skip: !POSIX }, () => {
+  for (const script of ['scripts/setup.sh', 'scripts/setup-macos.sh']) {
+    const r = spawnSync('bash', [path.join(ROOT, script)], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, GITEA_OWNERS: '' },
+      timeout: 10000,
+    });
+    assert.equal(r.status, 2, `${script} must exit 2 (not unbound variable) on empty GITEA_OWNERS`);
+    assert.match(r.stderr, /CONFIG_ERROR/);
+    assert.doesNotMatch(r.stderr, /unbound variable/i);
+  }
+});
+
+// ── SA-18: session-export-incremental.py msg_text handles string data.message for assistant/message ──
+test('SA-18 session-export-incremental.py extracts string data.message for assistant/message', () => {
+  const pyCode = [
+    'import importlib.util, json',
+    `spec = importlib.util.spec_from_file_location('exp', ${JSON.stringify(path.join(ROOT, 'scripts', 'session-export-incremental.py'))})`,
+    'mod = importlib.util.module_from_spec(spec)',
+    'spec.loader.exec_module(mod)',
+    'u = mod.msg_text({"type": "user/message", "data": {"source": {"kind": "user"}, "message": "hello user"}})',
+    'a = mod.msg_text({"type": "assistant/message", "data": {"message": "hello assistant"}})',
+    'print(json.dumps({"u": u, "a": a}))',
+  ].join('\n');
+  const r = spawnSync(PY, ['-c', pyCode], { encoding: 'utf8', env: cleanEnv, timeout: 10000 });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.u, ['user', 'hello user']);
+  assert.deepEqual(out.a, ['assistant', 'hello assistant']);
+});
+
+// ── SA-19: dsh-session-health.mjs preserves node:sqlite errors instead of masking via sqlite3 ENOENT ──
+test('SA-19 dsh-session-health.mjs preserves real SQLite schema error instead of masking behind sqlite3 fallback', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa19-'));
+  try {
+    const dshHome = path.join(tmp, 'dsh');
+    fs.mkdirSync(path.join(dshHome, 'sessions'), { recursive: true });
+    fs.writeFileSync(path.join(dshHome, 'session-query.sqlite'), 'not a valid sqlite database', 'utf8');
+    // Strip PATH so sqlite3 CLI is unavailable; node:sqlite should report the actual DB error directly.
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'dsh-session-health.mjs'), '--check', '--dsh-home', dshHome, '--json'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, PATH: path.dirname(process.execPath) },
+      timeout: 15000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const report = JSON.parse(r.stdout);
+    assert.ok(report.sqlite.error, 'corrupt sqlite must surface sqlite.error');
+    assert.doesNotMatch(report.sqlite.error, /ENOENT/i, 'must report real SQLite error rather than sqlite3 CLI ENOENT');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

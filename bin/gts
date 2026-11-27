@@ -382,8 +382,77 @@ def _stream(cmd, cap, stage, ok_rcs=(0,)):
         return lines, capped, None
 
 
+def _stream_nul(cmd, cap, stage, ok_rcs=(0,)):
+    """逐条读取 NUL 分隔 stdout（如 git ls-tree -z / git grep -l -z），防止文件名含 \\ / \" / \\n 时被 C-quoting 或折行污染。"""
+    with tempfile.TemporaryFile() as stderr_file:
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
+        except OSError as exc:
+            return [], False, _git_error("spawn", None, exc)
+
+        items, capped, killed = [], False, False
+        read_error = None
+        buf = bytearray()
+        try:
+            while True:
+                chunk = p.stdout.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    idx = buf.find(0)
+                    if idx < 0:
+                        if len(buf) > STREAM_LINE_CAP * 4:
+                            # 异常超长无 NUL 负载，截断防内存膨胀
+                            buf[:] = buf[:STREAM_LINE_CAP * 4]
+                        break
+                    raw = bytes(buf[:idx])
+                    del buf[:idx + 1]
+                    s = raw.decode("utf-8", "replace")
+                    if len(s) > STREAM_LINE_CAP:
+                        s = s[:STREAM_LINE_CAP]
+                    items.append(s)
+                    if len(items) >= cap:
+                        capped = True
+                        if p.poll() is None:
+                            p.kill()
+                            killed = True
+                        break
+                if capped:
+                    break
+            if buf and not capped:
+                s = bytes(buf).decode("utf-8", "replace")
+                if len(s) > STREAM_LINE_CAP:
+                    s = s[:STREAM_LINE_CAP]
+                items.append(s)
+        except (OSError, ValueError) as exc:
+            read_error = exc
+        finally:
+            if p.stdout is not None:
+                p.stdout.close()
+
+        wait_error = None
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            wait_error = exc
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+        stderr_file.seek(0)
+        stderr = stderr_file.read().decode("utf-8", "replace")
+        if read_error is not None:
+            return items, capped, _git_error(stage, p.returncode, read_error)
+        if wait_error is not None:
+            return items, capped, _git_error(stage, p.returncode, wait_error)
+        if not killed and p.returncode not in ok_rcs:
+            return items, capped, _git_error(stage, p.returncode, stderr)
+        return items, capped, None
+
+
 def split_grep(line, ref, files_only=False):
-    """git grep 输出：内容模式 (-n -z) 为 <ref>:<path>\\0<lineno>\\0<text>；文件列表模式 (-l) 为 <ref>:<path>"""
+    """git grep 输出：内容模式 (-n -z) 为 <ref>:<path>\\0<lineno>\\0<text>；文件列表模式 (-l -z) 为 <ref>:<path>"""
     body = line[len(ref) + 1:] if line.startswith(ref + ":") else line
     if files_only:
         return body, "", ""
@@ -506,7 +575,7 @@ def search_repo(repo, a, and_words=None):
                 scanned[oid] = (begin, len(recs))
                 continue
             if a.files:
-                cmd = git_cmd + ["grep", "-l", "-I", "--no-color"]
+                cmd = git_cmd + ["grep", "-l", "-z", "-I", "--no-color"]
             else:
                 cmd = git_cmd + ["grep", "-n", "-z", "-I", "--no-color"]
             if not a.case_sensitive:
@@ -515,7 +584,10 @@ def search_repo(repo, a, and_words=None):
             if a.word:
                 cmd.append("-w")
             cmd += pattern_args + [oid]
-            out, cap, error = _stream(cmd, per_cap, "grep", ok_rcs=(0, 1))
+            if a.files:
+                out, cap, error = _stream_nul(cmd, per_cap, "grep", ok_rcs=(0, 1))
+            else:
+                out, cap, error = _stream(cmd, per_cap, "grep", ok_rcs=(0, 1))
             capped = capped or cap
             if error:
                 return recs, capped, error
@@ -523,8 +595,8 @@ def search_repo(repo, a, and_words=None):
                 path, lineno, text = split_grep(line, oid, files_only=a.files)
                 recs.append((repo, ref, path, lineno, text, oid))
         elif a.mode == "path":
-            cmd = git_cmd + ["ls-tree", "-r", "--name-only", oid]
-            out, cap, error = _stream(cmd, 200000, "ls-tree")
+            cmd = git_cmd + ["ls-tree", "-r", "-z", "--name-only", oid]
+            out, cap, error = _stream_nul(cmd, 200000, "ls-tree")
             capped = capped or cap
             if error:
                 return recs, capped, error

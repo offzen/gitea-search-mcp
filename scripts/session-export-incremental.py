@@ -31,6 +31,19 @@ import sys
 import time
 from datetime import datetime
 
+
+def _force_utf8_stdio():
+    """Windows 控制台/管道默认 codepage（cp1252/cp936）下打印中文会抛 UnicodeEncodeError；统一重配 UTF-8。"""
+    for s in (sys.stdout, sys.stderr):
+        if s is not None and hasattr(s, "reconfigure"):
+            try:
+                s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_force_utf8_stdio()
+
 _CUR_DIR = os.path.dirname(os.path.realpath(__file__))
 for _p in (os.path.join(_CUR_DIR, "..", "lib"), os.path.join(_CUR_DIR, "..", "gitea-search"), _CUR_DIR):
     _np = os.path.normpath(_p)
@@ -245,6 +258,8 @@ def msg_text(o):
                     c = msg.get('content')
                     if c is None:
                         text = msg.get('text')
+                elif isinstance(msg, str):
+                    text = msg
             if isinstance(c, list):
                 # 仅提取最终文本块（跳过 reasoning 思维链块，避免导出文件体积膨胀 3~5 倍）
                 parts = [

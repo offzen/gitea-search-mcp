@@ -18,6 +18,18 @@ import sys
 import tempfile
 import time
 
+
+def _force_utf8_stdio() -> None:
+    for s in (sys.stdout, sys.stderr):
+        if s is not None and hasattr(s, "reconfigure"):
+            try:
+                s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_force_utf8_stdio()
+
 ROOT = Path(__file__).resolve().parents[2]
 PY = sys.executable
 
@@ -181,6 +193,39 @@ MUTANTS: tuple[Mutant, ...] = (
         replacement="# disabled TERM cleanup trap",
         test_cmd=("node", "--test", "--test-name-pattern=SA-04", "test/sibling-audit-invariants.test.mjs"),
         description="Remove SIGTERM cleanup trap in sync.sh (leaks askpass and lock dir on cancel)",
+    ),
+    # ── Pre-v2.0.1 Expanded Sibling Audit mutants (SA-M06..SA-M09) ──
+    Mutant(
+        id="SA-M06",
+        rel_path="bin/gts",
+        target='            cmd = git_cmd + ["ls-tree", "-r", "-z", "--name-only", oid]\n            out, cap, error = _stream_nul(cmd, 200000, "ls-tree")',
+        replacement='            cmd = git_cmd + ["ls-tree", "-r", "--name-only", oid]\n            out, cap, error = _stream(cmd, 200000, "ls-tree")',
+        test_cmd=("node", "--test", "--test-name-pattern=SA-11", "test/sibling-audit-invariants.test.mjs"),
+        description="Revert bin/gts path mode ls-tree -z back to line-delimited C-quoted output",
+    ),
+    Mutant(
+        id="SA-M07",
+        rel_path="scripts/dsh-session-health.mjs",
+        target="    if (!projEnt.isDirectory()) continue;",
+        replacement="    if (!fs.statSync(path.join(sessionsRoot, projEnt.name)).isDirectory()) continue;",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-12", "test/sibling-audit-invariants.test.mjs"),
+        description="Revert dsh-session-health.mjs directory scan back to symlink-following statSync",
+    ),
+    Mutant(
+        id="SA-M08",
+        rel_path="scripts/session-export-incremental.py",
+        target="                elif isinstance(msg, str):\n                    text = msg\n            if isinstance(c, list):\n                # 仅提取最终文本块",
+        replacement="            if isinstance(c, list):\n                # 仅提取最终文本块",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-18", "test/sibling-audit-invariants.test.mjs"),
+        description="Drop string data.message handling for assistant/message in session exporter",
+    ),
+    Mutant(
+        id="SA-M09",
+        rel_path="scripts/dsh-session-health.mjs",
+        target="      if (DatabaseSyncCtor) {\n        db = new DatabaseSyncCtor(sqPath);\n        db.exec('PRAGMA busy_timeout = 5000');\n        rows = db.prepare('SELECT id, revision FROM persisted_sessions').all();\n      } else {",
+        replacement="      try {\n        if (!DatabaseSyncCtor) throw new Error('missing');\n        db = new DatabaseSyncCtor(sqPath);\n        db.exec('PRAGMA busy_timeout = 5000');\n        rows = db.prepare('SELECT id, revision FROM persisted_sessions').all();\n      } catch {",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-19", "test/sibling-audit-invariants.test.mjs"),
+        description="Swallow node:sqlite schema errors and mask behind sqlite3-cli fallback",
     ),
 )
 

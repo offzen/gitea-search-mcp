@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { launchSpec } from './launch-spec.mjs';
 
@@ -39,6 +40,7 @@ if (!existsSync(CMD)) {
 const spec = launchSpec(CMD);
 const p = spawn(spec.command, spec.args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env }, windowsHide: true });
 let acc = Buffer.alloc(0);
+const stderrDecoder = new StringDecoder('utf8');
 let stderrText = '';
 let spawnError;
 let closeInfo;
@@ -47,6 +49,8 @@ let pass = 0;
 let fail = 0;
 const waiters = new Map();
 const closed = new Promise((resolve) => p.once('close', (code, signal) => {
+  const tail = stderrDecoder.end();
+  if (tail) stderrText = (stderrText + tail).slice(-8192);
   closeInfo = { code, signal };
   resolve(closeInfo);
   for (const [id, resolveWaiter] of waiters) {
@@ -66,7 +70,7 @@ p.on('error', (error) => {
   }
 });
 p.stderr.on('data', (chunk) => {
-  stderrText = (stderrText + chunk.toString('utf8')).slice(-8192);
+  stderrText = (stderrText + stderrDecoder.write(chunk)).slice(-8192);
 });
 p.stdout.on('data', (chunk) => {
   acc = Buffer.concat([acc, chunk]);

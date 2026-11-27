@@ -66,7 +66,7 @@ if [ "$SELFTEST" = 1 ]; then
   n_v2=$(printf '%s\n' "$hits_v2" | grep -c '[0-9]' || true)
   pass=0; fail=0
   say() { if [ "$1" = ok ]; then pass=$((pass+1)); echo "  ✓ $2"; else fail=$((fail+1)); echo "  ✗ $2"; fi; }
-  [ "$n" = 1 ] && say ok "server.mjs 唯一命中（n=$n）" || say no "server.mjs 应命中 1 个，实际 $n 个：$(echo $hits)"
+  [ "$n" = 1 ] && say ok "server.mjs 唯一命中（n=${n}）" || say no "server.mjs 应命中 1 个，实际 $n 个：$(echo $hits)"
   [ "$hits" = "$HOLD" ] && say ok "server.mjs 命中的正是 holder(pid=$HOLD)" || say no "命中 $hits ≠ holder $HOLD"
   [ "$n_v2" = 1 ] && [ "$hits_v2" = "$HOLD_V2" ] && say ok "bin/mcp-server 唯一命中 holder(pid=$HOLD_V2)" || say no "bin/mcp-server 命中异常：$hits_v2 ≠ $HOLD_V2"
   printf '%s\n' "$hits" "$hits_v2" | grep -qx "$$" && say no "把自己当成了目标（自匹配）" || say ok "没有自我命中（自身 cmdline 不含匹配串）"
@@ -97,7 +97,7 @@ if [ "$DRY" = 1 ]; then
   exit 0
 fi
 
-echo "kill $OLD（SIGTERM，只这一个 PID）"
+echo "kill ${OLD}（SIGTERM，只这一个 PID）"
 kill "$OLD"
 
 NEW=""

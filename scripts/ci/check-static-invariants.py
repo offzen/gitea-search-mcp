@@ -2,7 +2,7 @@
 """L1 static invariant gate for gitea-search-mcp (class-wide sibling audit).
 
 Runs in <1s with zero third-party dependencies and mechanically locks every
-structural invariant distilled across multi-round audits (v2.0.1–v2.0.4).
+structural invariant distilled across multi-round audits (v0.1.1–v2.0.4).
 """
 from __future__ import annotations
 
@@ -13,9 +13,28 @@ import subprocess
 import sys
 import tempfile
 
+
+def _force_utf8_stdio() -> None:
+    for s in (sys.stdout, sys.stderr):
+        if s is not None and hasattr(s, "reconfigure"):
+            try:
+                s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_force_utf8_stdio()
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SHELL_SCRIPTS = sorted((ROOT / "scripts").glob("*.sh")) + sorted((ROOT / "scripts" / "ci").glob("*.sh"))
-PROD_PY = [ROOT / "bin" / "gts", *sorted((ROOT / "lib").glob("*.py")), *sorted((ROOT / "scripts").glob("*.py"))]
+PS1_SCRIPTS = sorted((ROOT / "scripts").glob("*.ps1"))
+PROD_PY = [
+    ROOT / "bin" / "gts",
+    ROOT / "gts_cli.py",
+    *sorted((ROOT / "lib").glob("*.py")),
+    *sorted((ROOT / "scripts").glob("*.py")),
+    *sorted((ROOT / "scripts" / "ci").glob("*.py")),
+]
 PROD_JS = [ROOT / "bin" / "mcp-server", ROOT / "src" / "index.js", *sorted((ROOT / "lib").glob("*.mjs")), *sorted((ROOT / "scripts").glob("*.mjs"))]
 
 
@@ -78,9 +97,12 @@ def check_invariants() -> list[tuple[str, str]]:
     if re.search(r"symbolic-ref['\",\s]+--short['\",\s]+HEAD", server_src):
         fail("INV-05", "lib/server.mjs: symbolic-ref --short HEAD risks same-name tag shadowing in read_file")
 
-    # INV-06: No quadratic `-----BEGIN ... PRIVATE KEY-----.*?-----END` regex in production code.
+    # INV-06: No quadratic BEGIN/END PRIVATE KEY dot-star-question regex in production code.
     quad_pem_re = re.compile(r"-----BEGIN[^\n]*PRIVATE KEY[^\n]*\.\*\?-----END")
+    self_path = pathlib.Path(__file__).resolve()
     for fp in PROD_PY + PROD_JS:
+        if fp.resolve() == self_path:
+            continue
         if quad_pem_re.search(fp.read_text(encoding="utf-8")):
             fail("INV-06", f"{rel(fp)}: quadratic PRIVATE KEY.*?END regex (use linear-time block masker)")
 
@@ -146,6 +168,65 @@ def check_invariants() -> list[tuple[str, str]]:
                 if re.match(r"^(\[\[|\[).+&&", prev) and "||" not in prev:
                     fail("INV-10", f"{rel(sh)}:{idx}: Bash function ends in unguarded conditional && (return-code leak)")
 
+    # INV-11: bin/gts uses NUL-delimited (-z) output for ls-tree and grep -l (prevents C-quoting/newline corruption).
+    if re.search(r'"ls-tree",\s*"-r",\s*"--name-only"', gts_src):
+        fail("INV-11", "bin/gts: ls-tree -r --name-only missing -z NUL delimiter")
+    if re.search(r'"grep",\s*"-l",\s*"-I"', gts_src):
+        fail("INV-11", "bin/gts: git grep -l missing -z NUL delimiter")
+
+    # INV-12: DSH sessions/ traversal must not follow symlinks (dsh-session-health.mjs & indexer.py).
+    health_src = (ROOT / "scripts" / "dsh-session-health.mjs").read_text(encoding="utf-8")
+    scan_m = re.search(r"function scanSessionsDir\([\s\S]*?\n\}", health_src)
+    if not scan_m or "withFileTypes: true" not in scan_m.group(0) or "statSync(" in scan_m.group(0):
+        fail("INV-12", "scripts/dsh-session-health.mjs: scanSessionsDir() must use readdirSync(..., { withFileTypes: true }) instead of statSync")
+    insp_m = re.search(r"def inspect_dsh_sessions_health\([\s\S]*?(?=\ndef |\Z)", indexer_src)
+    if not insp_m or "follow_symlinks=False" not in insp_m.group(0):
+        fail("INV-12", "lib/indexer.py: inspect_dsh_sessions_health() must use os.scandir(..., follow_symlinks=False)")
+
+    # INV-13: No raw chunk.toString('utf8') inside .on('data') stream callbacks in production JS.
+    raw_stream_decode_re = re.compile(r"\.on\(\s*['\"]data['\"][\s\S]{0,160}?chunk\.toString\(\s*['\"]utf-?8['\"]\s*\)")
+    for js in PROD_JS:
+        if raw_stream_decode_re.search(js.read_text(encoding="utf-8")):
+            fail("INV-13", f"{rel(js)}: raw chunk.toString('utf8') in .on('data') callback risks U+FFFD splits")
+
+    # INV-14: Every expandHome() helper in production JS handles both ~/ and Windows ~\\.
+    for js in PROD_JS:
+        js_txt = js.read_text(encoding="utf-8")
+        fn_m = re.search(r"function expandHome\([\s\S]*?\n\}", js_txt)
+        if fn_m and "~\\\\" not in fn_m.group(0):
+            fail("INV-14", f"{rel(js)}: expandHome() must handle both ~/ and Windows ~\\\\")
+
+    # INV-15: Bash 3.2 safety: no Bash 4+ mapfile/readarray/${var,,}, no unbraced $VAR before non-ASCII,
+    # and guarded empty-array expansion in setup.sh / setup-macos.sh.
+    bash4_re = re.compile(r"\b(?:mapfile|readarray)\b|\$\{[^}]*(?:,,|\^\^)\}")
+    unbraced_utf8_re = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]")
+    for sh in SHELL_SCRIPTS:
+        for lineno, line in enumerate(sh.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if bash4_re.search(line):
+                fail("INV-15", f"{rel(sh)}:{lineno}: Bash 4+ syntax incompatible with macOS Bash 3.2")
+            if unbraced_utf8_re.search(line):
+                fail("INV-15", f"{rel(sh)}:{lineno}: unbraced $VAR adjacent to non-ASCII character (Bash 3.2 hazard)")
+    for sh_name in ("scripts/setup.sh", "scripts/setup-macos.sh"):
+        sh_txt = (ROOT / sh_name).read_text(encoding="utf-8")
+        if re.search(r'(?<!\+)"\$\{(?:_owner_items|FOUND|TARGETS|_valid_owners)\[@\]\}"', sh_txt):
+            fail("INV-15", f"{sh_name}: unguarded empty-array expansion breaks Bash 3.2 under set -u")
+
+    # INV-16: PowerShell UTF-8 BOM + no extensionless bin\\gts fallback; all runnable Python CLIs reconfigure UTF-8 stdio.
+    for ps1 in PS1_SCRIPTS:
+        raw = ps1.read_bytes()
+        if not raw.startswith(b"\xef\xbb\xbf"):
+            fail("INV-16", f"{rel(ps1)}: missing UTF-8 BOM required by Windows PowerShell 5.1")
+        ps_txt = raw.decode("utf-8-sig")
+        if re.search(r"Join-Path\s+\$RootDir\s+['\"]bin\\gts['\"]", ps_txt):
+            fail("INV-16", f"{rel(ps1)}: must not fall back to unexecutable extensionless bin\\gts on Windows")
+    for py in PROD_PY:
+        py_txt = py.read_text(encoding="utf-8")
+        if ("__main__" in py_txt or py.name == "gts") and ("_force_utf8_stdio" not in py_txt and "reconfigure(" not in py_txt):
+            fail("INV-16", f"{rel(py)}: runnable Python entrypoint missing UTF-8 stdio reconfigure()")
+
     return failures
 
 
@@ -156,7 +237,7 @@ def main() -> int:
             print(f"FAIL [{inv}] {msg}", file=sys.stderr)
         print(f"STATIC_INVARIANTS_FAILED: {len(failures)} violation(s)", file=sys.stderr)
         return 1
-    print(f"STATIC_INVARIANTS_OK: 10/10 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PROD_PY)} python, {len(PROD_JS)} js files")
+    print(f"STATIC_INVARIANTS_OK: 16/16 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
     return 0
 
 

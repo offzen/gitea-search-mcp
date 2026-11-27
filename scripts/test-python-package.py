@@ -6,10 +6,23 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import tarfile
 import tempfile
 import venv
 import zipfile
+
+
+def _force_utf8_stdio():
+    for s in (sys.stdout, sys.stderr):
+        if s is not None and hasattr(s, "reconfigure"):
+            try:
+                s.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_force_utf8_stdio()
 
 ALIASES = ("gts", "gitq", "dsh-search")
 SDIST_SUFFIXES = ("/gts_cli.py", "/bin/gts", "/lib/indexer.py", "/lib/config.py", "/lib/mirror_state.py", "/scripts/sync.sh")

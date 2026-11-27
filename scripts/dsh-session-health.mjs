@@ -40,7 +40,7 @@ function compressZstd(buf) {
 function expandHome(p) {
   if (!p) return p;
   if (p === '~') return os.homedir();
-  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  if (p.startsWith('~/') || p.startsWith('~\\')) return path.join(os.homedir(), p.slice(2));
   return p;
 }
 
@@ -108,15 +108,20 @@ function scanSessionsDir(sessionsRoot) {
   if (!fs.existsSync(sessionsRoot)) {
     return { counts, legacyItems, allById, total: 0 };
   }
-  for (const proj of fs.readdirSync(sessionsRoot)) {
-    const pp = path.join(sessionsRoot, proj);
-    let st;
-    try { st = fs.statSync(pp); } catch { continue; }
-    if (!st.isDirectory()) continue;
-    for (const sdir of fs.readdirSync(pp)) {
+  let projEntries;
+  try { projEntries = fs.readdirSync(sessionsRoot, { withFileTypes: true }); } catch { projEntries = []; }
+  for (const projEnt of projEntries) {
+    // 跳过符号链接，防止软链环或目录逃逸（withFileTypes 下 symlink 的 isDirectory() 为 false）。
+    if (!projEnt.isDirectory()) continue;
+    const pp = path.join(sessionsRoot, projEnt.name);
+    let sessEntries;
+    try { sessEntries = fs.readdirSync(pp, { withFileTypes: true }); } catch { continue; }
+    for (const sessEnt of sessEntries) {
+      if (!sessEnt.isDirectory()) continue;
+      const sdir = sessEnt.name;
       const sp = path.join(pp, sdir);
-      try { if (!fs.statSync(sp).isDirectory()) continue; } catch { continue; }
-      const files = fs.readdirSync(sp);
+      let files;
+      try { files = fs.readdirSync(sp); } catch { continue; }
       const det = detectSessionVersion(files);
       if (det.version >= 1 && det.version <= 4) {
         counts[`v${det.version}`] += 1;
@@ -308,21 +313,23 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
     try {
       let rows = [];
       let sqliteEngine = 'node:sqlite';
-      try {
-        if (process.env.DSH_FORCE_SQLITE_CLI === '1') throw new Error('force sqlite3 cli');
-        const { DatabaseSync } = await import('node:sqlite');
-        db = new DatabaseSync(sqPath);
+      let DatabaseSyncCtor = null;
+      if (process.env.DSH_FORCE_SQLITE_CLI !== '1') {
+        try {
+          ({ DatabaseSync: DatabaseSyncCtor } = await import('node:sqlite'));
+        } catch {
+          DatabaseSyncCtor = null;
+        }
+      }
+      if (DatabaseSyncCtor) {
+        db = new DatabaseSyncCtor(sqPath);
         db.exec('PRAGMA busy_timeout = 5000');
         rows = db.prepare('SELECT id, revision FROM persisted_sessions').all();
-      } catch {
-        if (db) {
-          try { db.close(); } catch { /* ignore */ }
-          db = null;
-        }
+      } else {
         sqliteEngine = 'sqlite3-cli';
         const rawJson = execFileSync(
           'sqlite3',
-          ['-cmd', '.timeout 5000', '-json', sqPath, 'SELECT id, revision FROM persisted_sessions;'],
+          ['-bail', '-cmd', '.timeout 5000', '-json', sqPath, 'SELECT id, revision FROM persisted_sessions;'],
           { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
         ).trim();
         rows = rawJson ? JSON.parse(rawJson) : [];
@@ -372,17 +379,21 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
             throw e;
           }
         } else {
-          const esc = (s) => String(s).replace(/'/g, "''");
+          const esc = (s) => {
+            const str = String(s);
+            if (/[\0\r\n]/.test(str)) throw new Error('unsafe control character in sqlite3-cli parameter');
+            return str.replace(/'/g, "''");
+          };
           const stmts = ['PRAGMA busy_timeout = 5000;', 'BEGIN IMMEDIATE;'];
           for (const [newRev, id] of toUpdate) {
             stmts.push(`UPDATE persisted_sessions SET revision = '${esc(newRev)}' WHERE id = '${esc(id)}';`);
           }
           stmts.push('COMMIT;');
-          execFileSync('sqlite3', [sqPath], { input: stmts.join('\n') + '\n', encoding: 'utf8' });
+          execFileSync('sqlite3', ['-bail', sqPath], { input: stmts.join('\n') + '\n', encoding: 'utf8' });
           revisionsAligned = toUpdate.length;
           const cntOut = execFileSync(
             'sqlite3',
-            ['-cmd', '.timeout 5000', sqPath, "SELECT COUNT(*) FROM persisted_sessions WHERE (length(revision) - length(replace(revision, ':', ''))) >= 5 OR length(revision) > 100;"],
+            ['-bail', '-cmd', '.timeout 5000', sqPath, "SELECT COUNT(*) FROM persisted_sessions WHERE (length(revision) - length(replace(revision, ':', ''))) >= 5 OR length(revision) > 100;"],
             { encoding: 'utf8' }
           ).trim();
           sqliteInfo.long_revisions = Number(cntOut.split('\n').pop()) || 0;
