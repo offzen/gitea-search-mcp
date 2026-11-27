@@ -17,7 +17,21 @@ while [ "$#" -gt 0 ]; do
 done
 
 OWNERS="${GITEA_OWNERS:-${GITEA_OWNER:-${GITQ_OWNER:-}}}"
-if [ -z "$OWNERS" ] || [[ "$OWNERS" =~ ^(myorg|example-org|your-org|your-owner)$ ]]; then
+_valid_owner_count=0
+IFS=',' read -r -a _owner_items <<< "$OWNERS"
+for _o in "${_owner_items[@]}"; do
+  _o="$(printf '%s' "$_o" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ -n "$_o" ] || continue
+  _o_lc="$(printf '%s' "$_o" | tr 'A-Z' 'a-z')"
+  case "$_o_lc" in
+    myorg|example-org|your-org|your-owner)
+      echo "CONFIG_ERROR: set GITEA_OWNERS to a real owner before installing." >&2
+      exit 2
+      ;;
+  esac
+  _valid_owner_count=$((_valid_owner_count + 1))
+done
+if [ "$_valid_owner_count" -eq 0 ]; then
   echo "CONFIG_ERROR: set GITEA_OWNERS to a real owner before installing." >&2
   exit 2
 fi

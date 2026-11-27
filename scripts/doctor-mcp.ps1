@@ -36,17 +36,16 @@ if ($ftsDb -and (Test-Path -LiteralPath $ftsDb -PathType Leaf)) {
   $pyCmd = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { '' }
   if ($pyCmd) {
     $checkCode = @'
-import pathlib, sqlite3, sys
+import contextlib, pathlib, sqlite3, sys
 db_path = pathlib.Path(sys.argv[1]).resolve()
 try:
     uri = db_path.as_uri() + '?mode=ro'
-    con = sqlite3.connect(uri, uri=True, timeout=2.0)
-    version = int(con.execute('PRAGMA user_version').fetchone()[0])
-    try:
-        has_docs = con.execute('SELECT 1 FROM docs_fts LIMIT 1').fetchone() is not None
-    except sqlite3.OperationalError:
-        has_docs = False
-    con.close()
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as con:
+        version = int(con.execute('PRAGMA user_version').fetchone()[0])
+        try:
+            has_docs = con.execute('SELECT 1 FROM docs_fts LIMIT 1').fetchone() is not None
+        except sqlite3.OperationalError:
+            has_docs = False
     if version != 2 and has_docs:
         print(f'WARN: SQLite FTS5 index {db_path} has PRAGMA user_version={version} (expected 2); 需执行一次全量重建：gts --reindex --full')
     else:

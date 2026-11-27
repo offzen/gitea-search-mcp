@@ -41,32 +41,33 @@ try:
 except ImportError:
     _indexer = None
 
-_SECRET_KEYS = (r'api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|'
-                r'auth[_-]?token|access[_-]?token|refresh[_-]?token|token|secret|passwd|password')
+_SECRET_KEYS = (r'(?:[A-Za-z0-9]+[_-])*'
+                r'(?:api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|'
+                r'auth[_-]?token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|passphrase|passwd|password|pass|pwd|token|secret)')
 
 REDACT = [
-    # 2.0.3：先处理引号包裹的 JSON / YAML 形式（`"password": "x y"`、`'api_key': 'sk-…'`），
-    # 旧的通用规则要求关键词后紧跟 = 或 :，被引号隔开的写法完全漏掉。
-    (r'(?i)(["\']?(?:' + _SECRET_KEYS + r')["\']?\s*[=:]\s*)(["\'])(?:\\.|(?!\2).)*\2', r'\1\2[REDACTED]\2'),
-    (r'(?i)(api[_-]?key|token|secret|password)\s*[=:]\s*\S+', r'\1=[REDACTED]'),
-    (r'(?i)Authorization:\s*(Bearer|token)\s+\S+', r'Authorization: \1 [REDACTED]'),
+    # 2.0.3 / 2.0.4 SA-02：引号包裹的 JSON / YAML 与带前缀配置键（如 MYSQL_ROOT_PASSWORD、AWS_SECRET_ACCESS_KEY）。
+    (r'(?i)(?<![A-Za-z0-9])(["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)(["\'])(?:\\.|(?!\2).)*\2', r'\1\2[REDACTED]\2'),
+    (r'(?i)(?<![A-Za-z0-9])(' + _SECRET_KEYS + r')\s*[=:]\s*([^\s"\'`,;<>}{()[\]\\]{6,})', r'\1=[REDACTED]'),
+    (r'(?i)Authorization:\s*(Bearer|token|Basic)\s+\S+', r'Authorization: \1 [REDACTED]'),
     (r'(?i)([\w./-]*)\.admin-token', r'\1/[ADMIN_TOKEN]'),
     (r'token=[A-Za-z0-9_-]{20,}', 'token=[REDACTED]'),
-    # 2.0.3：BEGIN/END 之间必须是同一块私钥（原 `BEGIN.*PRIVATE` 的贪婪 `.*` 会吞掉两把钥匙之间的全部正文）。
-    (r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----', '[SSH_KEY_REDACTED]'),
-    (r'-----BEGIN [A-Z0-9 ]*KEY-----', '[KEY_HEADER_REDACTED]'),
-    (r'-----END [A-Z0-9 ]*KEY-----', '[KEY_FOOTER_REDACTED]'),
+    # 2.0.4 SA-02：多行/未闭合/PGP 私钥块统一先由 O(n) 状态机 _mask_private_key_blocks 遮蔽（消除 O(n²) 贪婪回溯与未闭合泄漏）；
+    # 以下仅兜底非 PRIVATE KEY 的普通 KEY 头尾（如 PUBLIC KEY 误标以外的孤立头尾）。
+    (r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', '[KEY_HEADER_REDACTED]'),
+    (r'-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', '[KEY_FOOTER_REDACTED]'),
     # 2026-10-22 修：原规则写成 `ssh-rsAAAA`（少空格）永远匹配不到。
     (r'ssh-rsa AAAA[A-Za-z0-9+/=]+', 'ssh-rsa [REDACTED]'),
     # 裸 Token 签名（涵盖 GitHub PAT、经典 Token、GitLab 等）
     (r'gh[pousr]_[A-Za-z0-9]{20,}', '[GITHUB_TOKEN_REDACTED]'),
     (r'github_pat_[A-Za-z0-9_]{20,}', '[GITHUB_PAT_REDACTED]'),
     (r'glpat-[A-Za-z0-9_-]{20,}', '[GITLAB_TOKEN_REDACTED]'),
-    # 2.0.3：常见云/模型厂商与通用凭据形态（裸出现在正文里、没有 key= 前缀的情况）。
-    (r'\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}', '[API_KEY_REDACTED]'),
+    # 2.0.3 / 2.0.4：常见云/模型厂商与通用凭据形态（裸出现在正文里、没有 key= 前缀的情况）。
+    (r'\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}', '[API_KEY_REDACTED]'),
     (r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b', '[AWS_KEY_REDACTED]'),
     (r'\bAIza[0-9A-Za-z_-]{35}\b', '[GOOGLE_API_KEY_REDACTED]'),
     (r'\bxox[abprs]-[A-Za-z0-9-]{10,}', '[SLACK_TOKEN_REDACTED]'),
+    (r'\b\d{8,11}:AA[0-9A-Za-z_-]{33}\b', '[TELEGRAM_TOKEN_REDACTED]'),
     (r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '[JWT_REDACTED]'),
     (r'(?i)(://[^/\s:@]+:)[^@\s/]+@', r'\1[REDACTED]@'),
 ]
@@ -82,9 +83,61 @@ INJECTION_KINDS = {
 STATE_NAME = '.export-state.json'
 
 
+def _mask_pem_linear_fallback(raw):
+    """Standalone O(n) PEM/PGP private-key masker used only if lib/indexer.py is unavailable."""
+    if not raw or 'PRIVATE KEY' not in raw:
+        return raw
+    import bisect
+    begin_re = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----')
+    end_re = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----')
+    line_re = re.compile(r'[^\n]*\n?')
+    body_re = re.compile(r'^(?:[A-Za-z0-9+/]{4,}={0,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset)\s*:.*)$', re.I)
+    end_spans = [(m.start(), m.end()) for m in end_re.finditer(raw)]
+    end_starts = [a for a, _ in end_spans]
+    out, pos = [], 0
+    for m in begin_re.finditer(raw):
+        if m.start() < pos:
+            continue
+        idx = bisect.bisect_left(end_starts, m.end())
+        start = m.start()
+        if idx < len(end_spans):
+            end = end_spans[idx][1]
+        else:
+            line_start = raw.rfind('\n', pos, start)
+            start = pos if line_start == -1 else line_start + 1
+            line_end = raw.find('\n', m.end())
+            end = len(raw) if line_end == -1 else line_end + 1
+            for lm in line_re.finditer(raw, end):
+                if not lm.group(0):
+                    break
+                stripped = lm.group(0).strip()
+                if stripped and not body_re.match(stripped.strip('"\'` ,;+\\')):
+                    break
+                end = lm.end()
+        out.append(raw[pos:start])
+        out.append('[SSH_KEY_REDACTED]')
+        if idx == len(end_spans) and raw[end - 1] == '\n':
+            out.append('\n')
+        pos = end
+    out.append(raw[pos:])
+    return ''.join(out)
+
+
 def redact(text):
+    if _indexer and hasattr(_indexer, '_mask_private_key_blocks'):
+        # 始终启用脱敏（导出落盘提交到 Git，不受检索侧 GITEA_REDACT_SECRETS=0 影响）。
+        prev = os.environ.get('GITEA_REDACT_SECRETS')
+        try:
+            if prev is not None and prev.strip().lower() in ('0', 'false', 'off', 'no', 'none'):
+                text = _mask_pem_linear_fallback(text)
+            else:
+                text = _indexer._mask_private_key_blocks(text)
+        except Exception:
+            text = _mask_pem_linear_fallback(text)
+    else:
+        text = _mask_pem_linear_fallback(text)
     for pat, repl in REDACT:
-        text = re.sub(pat, repl, text, flags=re.DOTALL)
+        text = re.sub(pat, repl, text)
     return text
 
 
@@ -437,8 +490,10 @@ def main():
             state[proj] = fingerprint
 
     if not args.dry_run:
-        with open(state_path, 'w', encoding='utf-8') as f:
+        state_tmp = state_path + '.tmp'
+        with open(state_tmp, 'w', encoding='utf-8') as f:
             json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(state_tmp, state_path)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     perf_status = "OK"
@@ -460,7 +515,12 @@ def main():
             },
         )
         perf_status = judgment["status"]
-        mirror_root = os.environ.get("GITQ_MIRROR_ROOT", "/srv/gitea-mirror")
+        mirror_root = (
+            os.environ.get("GITEA_MIRROR_ROOT")
+            or os.environ.get("GITEA_MIRROR_PATH")
+            or os.environ.get("GITQ_MIRROR_ROOT")
+            or "/srv/gitea-mirror"
+        )
         if os.path.isdir(mirror_root):
             _indexer.record_perf_event(mirror_root, judgment)
         elif perf_status in ("WARN", "CRITICAL"):

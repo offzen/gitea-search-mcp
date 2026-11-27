@@ -19,9 +19,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-MIRROR_ROOT="${GITEA_MIRROR_ROOT:-$ROOT_DIR/mirror}"
+MIRROR_ROOT="${GITEA_MIRROR_ROOT:-${GITEA_MIRROR_PATH:-${GITQ_MIRROR_ROOT:-$ROOT_DIR/mirror}}}"
 OWNERS="${GITEA_OWNERS:-${GITEA_OWNER:-${GITQ_OWNER:-}}}"
-VENV_DIR="${GITEA_VENV_PATH:-${GITQ_VENV_DIR:-$ROOT_DIR/.venv}}"
+VENV_DIR="${GITEA_VENV_PATH:-${GITQ_VENV_PATH:-${GITQ_VENV_DIR:-$ROOT_DIR/.venv}}}"
 PROFILE="Auto"
 INSTALL_DSH=0
 while [ "$#" -gt 0 ]; do
@@ -32,12 +32,24 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-case "$OWNERS" in
-  ""|myorg|example-org|your-org|your-owner)
-    echo "CONFIG_ERROR: set GITEA_OWNERS to a real owner before installing." >&2
-    exit 2
-    ;;
-esac
+_valid_owners=()
+IFS=',' read -r -a _owner_items <<< "$OWNERS"
+for _o in "${_owner_items[@]}"; do
+  _o="$(printf '%s' "$_o" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  [ -n "$_o" ] || continue
+  _o_lc="$(printf '%s' "$_o" | tr 'A-Z' 'a-z')"
+  case "$_o_lc" in
+    myorg|example-org|your-org|your-owner)
+      echo "CONFIG_ERROR: set GITEA_OWNERS to a real owner before installing." >&2
+      exit 2
+      ;;
+  esac
+  _valid_owners+=("$_o")
+done
+if [ "${#_valid_owners[@]}" -eq 0 ]; then
+  echo "CONFIG_ERROR: set GITEA_OWNERS to a real owner before installing." >&2
+  exit 2
+fi
 
 echo "=== gitea-search-mcp macOS 安装 ($ROOT_DIR) ==="
 
@@ -115,7 +127,14 @@ echo -n "[6/6] 构建 FTS5 索引 ... "
 export GITEA_MIRROR_ROOT="$MIRROR_ROOT"
 export GITEA_OWNERS="$OWNERS"
 export GITEA_VENV_PATH="$VENV_DIR"
-if [ -d "$MIRROR_ROOT/$OWNERS" ] && [ -n "$(ls -A "$MIRROR_ROOT/$OWNERS" 2>/dev/null)" ]; then
+_has_mirror=0
+for _o in "${_valid_owners[@]}"; do
+  if [ -d "$MIRROR_ROOT/$_o" ] && [ -n "$(ls -A "$MIRROR_ROOT/$_o" 2>/dev/null)" ]; then
+    _has_mirror=1
+    break
+  fi
+done
+if [ "$_has_mirror" -eq 1 ]; then
   python3 "$ROOT_DIR/lib/indexer.py" --build 2>&1 | tail -2
   echo "✅ 索引完成"
 else

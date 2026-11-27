@@ -129,7 +129,6 @@ fi
 [ -n "$_cache_slug" ] || _cache_slug="default"
 CACHE_FILE=${GITQ_REPOS_CACHE:-$ROOT/state/repos.${_cache_slug}.cache}
 CACHE_MAXAGE_H=${GITQ_CACHE_MAXAGE_H:-24}   # 缓存仓名列表最长可用小时数（超期只用于救急）
-LOG=$ROOT/sync.log
 HOST=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
 export GIT_TERMINAL_PROMPT=0
 # 固定 ssh 连接超时，避免远端半死不活时拖慢整轮同步。
@@ -186,25 +185,7 @@ _shell_timeout() {
 export -f _shell_timeout
 if ! command -v timeout >/dev/null 2>&1; then
   timeout() {
-    local secs="$1"; shift
-    "$@" <&0 &
-    local pid=$!
-    (
-      trap 'kill -TERM "$spid" 2>/dev/null || true; exit 0' TERM INT
-      sleep "$secs" >/dev/null 2>&1 &
-      spid=$!
-      if wait "$spid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null || true
-        sleep 2 >/dev/null 2>&1 || true
-        kill -9 "$pid" 2>/dev/null || true
-      fi
-    ) >/dev/null 2>&1 </dev/null &
-    local watcher=$!
-    local rc=0
-    wait "$pid" 2>/dev/null || rc=$?
-    kill -TERM "$watcher" 2>/dev/null || true
-    wait "$watcher" 2>/dev/null || true
-    return $rc
+    _shell_timeout "$@"
   }
   export -f timeout
 fi
@@ -225,7 +206,14 @@ _run_timeout() {
 }
 export -f _run_timeout
 say() { [ "$QUIET" = 1 ] || echo "$@"; }
-log() { echo "$(date '+%F %T') [$HOST] $*" >> "$LOG"; }
+log() {
+  local _lf="${GITQ_LOG:-$ROOT/sync.log}" _ld
+  _ld=$(dirname "$_lf")
+  [ -d "$_ld" ] && [ -w "$_ld" ] || return 0
+  echo "$(date '+%F %T') [$HOST] $*" >> "$_lf"
+}
+export -f log
+export HOST GITQ_LOG
 
 # ── 1) 枚举仓名 ──────────────────────────────────────────────────────────────
 # 权威来源两个，任一可用即可（token 与 ssh 通用性）：
@@ -438,6 +426,8 @@ fi
 SYNC_LOCK_DIR_HELD=""
 SYNC_RECLAIM_DIR_HELD=""
 SYNC_TAKEOVER_DIR_HELD=""
+GITQ_ASKPASS=""
+OUT=""
 SYNC_LOCK_OWNER="$$:$(date +%s 2>/dev/null || echo 0):$RANDOM:$RANDOM"
 _release_sync_takeover_dir() {
   if [ -n "$SYNC_TAKEOVER_DIR_HELD" ]; then
@@ -468,7 +458,14 @@ _release_sync_lock_dir() {
   fi
   _release_sync_takeover_dir
 }
-trap '_release_sync_lock_dir' EXIT
+_cleanup_sync_resources() {
+  [ -n "${OUT:-}" ] && rm -f "$OUT"
+  [ -n "${GITQ_ASKPASS:-}" ] && rm -f "$GITQ_ASKPASS"
+  _release_sync_lock_dir
+}
+trap '_cleanup_sync_resources' EXIT
+trap '_cleanup_sync_resources; exit 130' INT
+trap '_cleanup_sync_resources; exit 143' TERM
 mkdir -p "$ROOT/state" 2>/dev/null || true
 _lock_acquired=0
 if command -v flock >/dev/null 2>&1; then
@@ -1050,10 +1047,6 @@ export -f _parse_http_url_origin _git_remote_url _remote_url_matches_api_origin 
 export -f converge_default_head run_git_with_https_auth sync_one
 export ROOT OWNER REMOTE TRANSPORT API_TOKEN GIT_USER API_BASE GITQ_EMPTY_REMOTE
 export EXPECTED_AUTH_ORIGIN EXPECTED_AUTH_PATH_PREFIX
-# 传给子 shell 的 log（sync_one 里 https 回退会用）—— 它自己会 append 到 $LOG
-log() { echo "$(date '+%F %T') [$HOST] $*" >> "${GITQ_LOG:-$ROOT/sync.log}"; }
-export -f log
-export HOST GITQ_LOG
 
 GITQ_ASKPASS=$(mktemp "$ROOT/.git-askpass.XXXXXX") || {
   echo "CREDENTIAL_HELPER_FAILED: 无法创建 Git askpass" >&2
@@ -1120,7 +1113,6 @@ ASKPASS_EOF
   exit 1
 }
 export GITQ_ASKPASS
-trap 'rm -f "$GITQ_ASKPASS"; _release_sync_lock_dir' EXIT
 
 case "$JOBS" in
   ''|*[!0-9]*|0)
@@ -1143,7 +1135,6 @@ OUT=$(mktemp "$ROOT/.sync.out.XXXXXX") || {
   echo "SYNC_EXECUTOR_FAILED: 同步临时文件无效" >&2
   exit 1
 }
-trap 'rm -f "$OUT" "$GITQ_ASKPASS"; _release_sync_lock_dir' EXIT
 xargs_rc=0
 # 审计 #6：不关闭锁描述符 fd 9，避免工作进程仍在写镜像时外层锁被提前释放；
 # 搭配 `_run_timeout`（GNU timeout --foreground）确保取消时 sync.sh 与所有 git 工作进程同组退出并原子释放锁。

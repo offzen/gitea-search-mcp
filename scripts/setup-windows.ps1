@@ -19,7 +19,8 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 if (-not $MirrorRoot) { $MirrorRoot = Join-Path $RootDir 'mirror' }
-if ([string]::IsNullOrWhiteSpace($Owners) -or $Owners -match '^(myorg|example-org|your-org|your-owner)$') {
+$ownerParts = @($Owners -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($ownerParts.Count -eq 0 -or ($ownerParts | Where-Object { $_ -imatch '^(myorg|example-org|your-org|your-owner)$' }).Count -gt 0) {
   throw 'CONFIG_ERROR: -Owners is required and must not be a placeholder.'
 }
 if ($PSBoundParameters.ContainsKey('DshHome') -and [string]::IsNullOrWhiteSpace($DshHome)) {

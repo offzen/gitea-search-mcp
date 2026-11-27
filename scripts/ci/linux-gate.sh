@@ -2,7 +2,7 @@
 # Deterministic isolated Linux CI gate.
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)"
 
 git_safe() {
   local -a unset_args=()
@@ -50,6 +50,7 @@ python3 -c 'import jieba, yaml' >/dev/null
 if command -v shellcheck >/dev/null 2>&1; then
   bash scripts/ci/check-shellcheck.sh
 fi
+python3 scripts/ci/check-static-invariants.py
 python3 scripts/collect-test-counts.py
 bash scripts/respawn-mcp.sh --selftest
 

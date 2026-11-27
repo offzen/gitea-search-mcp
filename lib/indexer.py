@@ -13,6 +13,7 @@ import fnmatch
 import json
 import bisect
 import os
+from pathlib import Path
 import re
 import sqlite3
 import subprocess
@@ -963,7 +964,16 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
     existing = dict(cursor.fetchall())
     stale_refs = [
         r[0] for r in cursor.execute(
-            "SELECT DISTINCT ref FROM doc_rowid WHERE repo=? AND ref!=?", (repo, ref)
+            """
+            SELECT DISTINCT ref FROM (
+                SELECT ref FROM doc_rowid WHERE repo=? AND ref!=?
+                UNION
+                SELECT ref FROM file_blobs WHERE repo=? AND ref!=?
+                UNION
+                SELECT ref FROM repo_heads WHERE repo=? AND ref!=?
+            )
+            """,
+            (repo, ref, repo, ref, repo, ref),
         ).fetchall()
     ]
 
@@ -1781,168 +1791,144 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
             "error": "DEPENDENCY_MISSING: 文档检索需要 jieba 中文分词库，当前 Python 环境未安装（pip install jieba 或 apt install python3-jieba）"
         }
 
-    conn = sqlite3.connect(db_path)
     try:
-        _require_current_index(conn)
-    except RuntimeError as exc:
-        conn.close()
-        return {"total": 0, "results": [], "error": str(exc)}
-    # 2026-10-21 加固：默认 busy_timeout=0 会让并发写入（每小时 indexer 重建窗口）时
-    # 立即抛 "database is locked"。这里给一个有界等待（2000ms），避免瞬时 BUSY 误判，
-    # 也绝不无限期卡住搜索（有界上限=2s，超时按未命中返回，不会拖出 600s 级超时）。
-    conn.execute("PRAGMA busy_timeout=2000;")
-    conn.execute("BEGIN")  # Rank and hydrate snippets from the same read snapshot.
-    cursor = conn.cursor()
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            # 2026-10-21 / 2.0.4 SA-03：必须在任何 SQL/PRAGMA 读取（含 _require_current_index）之前
+            # 设置 busy_timeout=2000，避免并发写入窗口立即抛 database is locked 并泄漏连接句柄。
+            conn.execute("PRAGMA busy_timeout=2000;")
+            _require_current_index(conn)
+            conn.execute("BEGIN")  # Rank and hydrate snippets from the same read snapshot.
+            cursor = conn.cursor()
 
-    # 清洗/规范化 query 为 FTS5 合法表达式
-    clean_query, qtok = build_fts_query(raw_query)
-    #
-    # 2026-10-21 批次1（索引质量）：
-    #  a) bm25 列权重改为 (repo,ref,path,title,body)=(0,0,2,5,1)：
-    #     FTS5 默认 [5,1,1,1,1] 的 5 落在 repo 列 → 仓名主导排序，
-    #     导致「搜中文词却顶出一堆 fleet-config-inventory 归档」。现压低 repo/ref、
-    #     抬高 title(5)/path(2)，让正文与标题命中优先。
-    #  b) backup/ 归档副本不硬删（那会丢掉各主机配置档案，正是常要查的内容），
-    #     改为排序降权：非 backup 优先，backup 排后但保留召回。
-    #  c) 按 blob_sha 内容去重：同一 blob 在 backup 与非 backup 路径重复时，
-    #     只保留排序更靠前的那条（通常是非 backup 正册）。
-    #  d) 批次2 追加 mtime 新鲜度：同相关度下更新的文档略优先（-mtime 归一化很小量级，
-    #     不压过 bm25 主体排序）。
-    # 2026-10-21 修复（schema 漂移导致搜索整体报错 no such column: docs_fts.kind）：
-    # 旧库只有 5 列（repo/ref/path/title/body），新代码按 7 列（+kind/mtime）查询。
-    # `CREATE VIRTUAL TABLE IF NOT EXISTS` 对已存在的表是**空操作**，加不上新列，
-    # 于是磁盘库没重建前搜索直接抛错。这里探测实际列并按可用列拼 SQL，
-    # 使旧库（5 列）与新库（7 列）都能搜——重建/切换期间搜索不中断。
-    cols = {r[1] for r in cursor.execute("PRAGMA table_info(docs_fts)")}
-    has_kind = "kind" in cols
-    has_mtime = "mtime" in cols
-    has_body_raw = "body_raw" in cols
+            # 清洗/规范化 query 为 FTS5 合法表达式
+            clean_query, qtok = build_fts_query(raw_query)
+            cols = {r[1] for r in cursor.execute("PRAGMA table_info(docs_fts)")}
+            has_kind = "kind" in cols
+            has_mtime = "mtime" in cols
+            has_body_raw = "body_raw" in cols
 
-    fetch_n = max(limit * 4, limit + 20)
-    if fetch_n > 500:
-        fetch_n = 500
-    sel_snip = ("docs_fts.rowid" if has_body_raw
-                else "snippet(docs_fts, 4, '【', '】', '...', 32)")
-    sel_kind = "docs_fts.kind AS kind" if has_kind else "NULL AS kind"
-    sel_mtime = "docs_fts.mtime AS mtime" if has_mtime else "NULL AS mtime"
-    sql = """
-        SELECT
-            docs_fts.repo, docs_fts.ref, docs_fts.path, docs_fts.title,
-            %s AS snip,
-            bm25(docs_fts, 0, 0, 2, 5, 1) AS rank,
-            fb.blob_sha AS blob_sha,
-            %s,
-            %s,
-            CASE WHEN docs_fts.path LIKE 'backup/%%' THEN 1 ELSE 0 END AS is_backup
-        FROM docs_fts
-        LEFT JOIN file_blobs fb
-          ON fb.repo = docs_fts.repo
-         AND fb.ref = docs_fts.ref
-         AND fb.path = docs_fts.path
-        WHERE docs_fts MATCH ?
-    """ % (sel_snip, sel_kind, sel_mtime)
-    params = [clean_query]
-    owner_scope = None
-    if owners is not None:
-        if isinstance(owners, str):
-            owners = [o.strip() for o in owners.split(",") if o.strip()]
-        owner_scope = sorted({str(o) for o in owners if str(o)})
-        if not owner_scope:
-            sql += " AND 0"
-        else:
-            # 2.0.3 审计 #1：共享索引库不得返回已移出本宿主 owner 范围的行（owner 前缀精确比较，避免 LIKE 通配）。
-            clauses = []
-            for o in owner_scope:
-                clauses.append("substr(docs_fts.repo, 1, %d) = ?" % (len(o) + 1))
-                params.append(o + "/")
-            sql += " AND (%s)" % " OR ".join(clauses)
-    if repo:
-        repo_pats = [_normalize_repo_pattern(p) for p in str(repo).split(",") if _normalize_repo_pattern(p)]
-        if repo_pats:
-            # 2.0.3：仓库过滤与 `gts --repos` / `--reindex -r` / git 搜索统一使用 _match_repo_any
-            # （owner/repo 匹配完整身份；裸名按 basename 子串；含 * ? [ 时按 fnmatch 整名匹配）。
-            # 旧实现在 SQL 里用 LIKE '%/pat%'，裸名退化成「仓名前缀」，会静默漏掉 myapp 之类的仓。
-            known = [r[0] for r in cursor.execute("SELECT DISTINCT repo FROM doc_rowid")]
-            if owner_scope is not None:
-                known = [r for r in known if r.partition("/")[0] in owner_scope]
-            matched = sorted(r for r in known if _match_repo_any(r, repo_pats))
-            if matched:
-                sql += " AND docs_fts.repo IN (%s)" % ",".join("?" * len(matched))
-                params.extend(matched)
-            else:
-                sql += " AND 0"
-    if kind:
-        # kind 支持逗号分隔多值，如 kind='doc,config'；旧库无该列时忽略过滤（不报错）
-        kinds = [k.strip() for k in str(kind).split(',') if k.strip()]
-        if kinds and has_kind:
-            sql += " AND docs_fts.kind IN (%s)" % ','.join('?' * len(kinds))
-            params.extend(kinds)
-
-    # 非 backup 优先（is_backup=0 在前），其次按加权 bm25 升序（越小越相关），
-    # 最后 mtime 降序（新的优先，作为同分时的次序信号）；旧库无 mtime 列时省略该键。
-    if has_mtime:
-        sql += " ORDER BY is_backup ASC, rank ASC, mtime DESC LIMIT ?"
-    else:
-        sql += " ORDER BY is_backup ASC, rank ASC LIMIT ?"
-    params.append(fetch_n)
-
-    with IoTracker("fts_search") as tracker:
-        try:
-            cursor.execute(sql, params)
-            rows = cursor.fetchall()
-        except sqlite3.OperationalError:
-            # 如果 MATCH 语法由于特殊符号解析失败，降级为对原始查询词加引号字面匹配
-            escaped = '"' + raw_query.replace('"', '""') + '"'
-            params[0] = escaped
-            try:
-                cursor.execute(sql, params)
-                rows = cursor.fetchall()
-            except Exception as e:
-                conn.close()
-                return {"total": 0, "results": [], "error": f"FTS 查询错误: {e}"}
-
-        results = []
-        seen_blobs = set()
-        has_more_seen = False
-        q_tokens = [t for t in qtok if t]
-        for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup in rows:
-            # 内容级去重只在同一仓内折叠副本；相同 blob 出现在不同仓时仍须保留仓身份。
-            if blob_sha:
-                blob_key = (r, blob_sha)
-                if blob_key in seen_blobs:
-                    continue
-                seen_blobs.add(blob_key)
-            if len(results) >= limit:
-                # 只需在既有 candidate window 内确认存在下一条唯一结果；不改变 legacy total/page。
-                has_more_seen = True
-                break
-            if has_body_raw:
-                raw_row = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (snip,)).fetchone()
-                snip = raw_row[0] if raw_row else None
-            if has_body_raw and snip is not None:
-                rendered_snippet = make_snippet(snip, q_tokens)
-            elif not has_body_raw and not _redact_secrets_enabled():
-                rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip()
-            else:
-                # 审计 #5：旧版 FTS 库无 body_raw 列时，SQLite snippet() 缺少多行私钥完整上下文；
-                # 尝试从本地裸镜像读取完整文件并按整块脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
-                legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
-                if legacy_raw is not None:
-                    rendered_snippet = make_snippet(legacy_raw, q_tokens)
+            fetch_n = max(limit * 4, limit + 20)
+            if fetch_n > 500:
+                fetch_n = 500
+            sel_snip = ("docs_fts.rowid" if has_body_raw
+                        else "snippet(docs_fts, 4, '【', '】', '...', 32)")
+            sel_kind = "docs_fts.kind AS kind" if has_kind else "NULL AS kind"
+            sel_mtime = "docs_fts.mtime AS mtime" if has_mtime else "NULL AS mtime"
+            sql = """
+                SELECT
+                    docs_fts.repo, docs_fts.ref, docs_fts.path, docs_fts.title,
+                    %s AS snip,
+                    bm25(docs_fts, 0, 0, 2, 5, 1) AS rank,
+                    fb.blob_sha AS blob_sha,
+                    %s,
+                    %s,
+                    CASE WHEN docs_fts.path LIKE 'backup/%%' THEN 1 ELSE 0 END AS is_backup
+                FROM docs_fts
+                LEFT JOIN file_blobs fb
+                  ON fb.repo = docs_fts.repo
+                 AND fb.ref = docs_fts.ref
+                 AND fb.path = docs_fts.path
+                WHERE docs_fts MATCH ?
+            """ % (sel_snip, sel_kind, sel_mtime)
+            params = [clean_query]
+            owner_scope = None
+            if owners is not None:
+                if isinstance(owners, str):
+                    owners = [o.strip() for o in owners.split(",") if o.strip()]
+                owner_scope = sorted({str(o) for o in owners if str(o)})
+                if not owner_scope:
+                    sql += " AND 0"
                 else:
-                    rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
-            results.append({
-                "repo": r,
-                "ref": ref,
-                "path": p,
-                "title": title,
-                "snippet": rendered_snippet,
-                "score": round(rank, 4),
-                "kind": kind_v,
-                "is_backup": bool(is_backup),
-            })
+                    # 2.0.3 审计 #1：共享索引库不得返回已移出本宿主 owner 范围的行（owner 前缀精确比较，避免 LIKE 通配）。
+                    clauses = []
+                    for o in owner_scope:
+                        clauses.append("substr(docs_fts.repo, 1, %d) = ?" % (len(o) + 1))
+                        params.append(o + "/")
+                    sql += " AND (%s)" % " OR ".join(clauses)
+            if repo:
+                repo_pats = [_normalize_repo_pattern(p) for p in str(repo).split(",") if _normalize_repo_pattern(p)]
+                if repo_pats:
+                    known = [r[0] for r in cursor.execute("SELECT DISTINCT repo FROM doc_rowid")]
+                    if owner_scope is not None:
+                        known = [r for r in known if r.partition("/")[0] in owner_scope]
+                    matched = sorted(r for r in known if _match_repo_any(r, repo_pats))
+                    if matched:
+                        sql += " AND docs_fts.repo IN (%s)" % ",".join("?" * len(matched))
+                        params.extend(matched)
+                    else:
+                        sql += " AND 0"
+            if kind:
+                kinds = [k.strip() for k in str(kind).split(',') if k.strip()]
+                if kinds and has_kind:
+                    sql += " AND docs_fts.kind IN (%s)" % ','.join('?' * len(kinds))
+                    params.extend(kinds)
 
-    conn.close()
+            if has_mtime:
+                sql += " ORDER BY is_backup ASC, rank ASC, mtime DESC LIMIT ?"
+            else:
+                sql += " ORDER BY is_backup ASC, rank ASC LIMIT ?"
+            params.append(fetch_n)
+
+            with IoTracker("fts_search") as tracker:
+                try:
+                    cursor.execute(sql, params)
+                    rows = cursor.fetchall()
+                except sqlite3.OperationalError as exc:
+                    if _is_sqlite_locked_error(exc):
+                        return {"total": 0, "results": [], "error": f"FTS 查询错误: {exc}"}
+                    # 如果 MATCH 语法由于特殊符号解析失败，降级为对原始查询词加引号字面匹配
+                    escaped = '"' + raw_query.replace('"', '""') + '"'
+                    params[0] = escaped
+                    try:
+                        cursor.execute(sql, params)
+                        rows = cursor.fetchall()
+                    except Exception as e:
+                        return {"total": 0, "results": [], "error": f"FTS 查询错误: {e}"}
+
+                results = []
+                seen_blobs = set()
+                has_more_seen = False
+                q_tokens = [t for t in qtok if t]
+                for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup in rows:
+                    # 内容级去重只在同一仓内折叠副本；相同 blob 出现在不同仓时仍须保留仓身份。
+                    if blob_sha:
+                        blob_key = (r, blob_sha)
+                        if blob_key in seen_blobs:
+                            continue
+                        seen_blobs.add(blob_key)
+                    if len(results) >= limit:
+                        # 只需在既有 candidate window 内确认存在下一条唯一结果；不改变 legacy total/page。
+                        has_more_seen = True
+                        break
+                    if has_body_raw:
+                        raw_row = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (snip,)).fetchone()
+                        snip = raw_row[0] if raw_row else None
+                    if has_body_raw and snip is not None:
+                        rendered_snippet = make_snippet(snip, q_tokens)
+                    elif not has_body_raw and not _redact_secrets_enabled():
+                        rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip()
+                    else:
+                        # 审计 #5：旧版 FTS 库无 body_raw 列时，SQLite snippet() 缺少多行私钥完整上下文；
+                        # 尝试从本地裸镜像读取完整文件并按整块脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
+                        legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
+                        if legacy_raw is not None:
+                            rendered_snippet = make_snippet(legacy_raw, q_tokens)
+                        else:
+                            rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
+                    results.append({
+                        "repo": r,
+                        "ref": ref,
+                        "path": p,
+                        "title": title,
+                        "snippet": rendered_snippet,
+                        "score": round(rank, 4),
+                        "kind": kind_v,
+                        "is_backup": bool(is_backup),
+                    })
+    except RuntimeError as exc:
+        return {"total": 0, "results": [], "error": str(exc)}
+    except sqlite3.Error as exc:
+        return {"total": 0, "results": [], "error": f"FTS 查询错误: {exc}"}
     judgment = evaluate_perf_budget(
         "fts_search",
         tracker.metrics,
@@ -1975,14 +1961,14 @@ def get_stats(mirror_root):
     db_path = get_db_path(mirror_root)
     if not os.path.exists(db_path):
         return "索引库不存在。"
-    conn = sqlite3.connect(db_path)
-    cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM file_blobs;")
-    cnt_files = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(DISTINCT repo) FROM file_blobs;")
-    cnt_repos = cur.fetchone()[0]
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA busy_timeout=2000;")
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM file_blobs;")
+        cnt_files = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(DISTINCT repo) FROM file_blobs;")
+        cnt_repos = cur.fetchone()[0]
     db_size = os.path.getsize(db_path) / (1024 * 1024)
-    conn.close()
     return f"索引库状态: 共索引 {cnt_repos} 个仓库, {cnt_files} 篇文档 | 库文件大小: {db_size:.2f} MB"
 
 
@@ -2130,12 +2116,12 @@ def inspect_dsh_sessions_health(dsh_home=None):
         if os.path.exists(sq_db + "-wal"):
             sq_wal_mb = round(os.path.getsize(sq_db + "-wal") / (1024 * 1024), 2)
         try:
-            con = sqlite3.connect(f"file:{sq_db}?mode=ro", uri=True, timeout=2.0)
-            persisted_cnt = con.execute("SELECT COUNT(*) FROM persisted_sessions").fetchone()[0]
-            long_revs = con.execute(
-                "SELECT COUNT(*) FROM persisted_sessions WHERE (length(revision) - length(replace(revision, ':', ''))) >= 5 OR length(revision) > 100"
-            ).fetchone()[0]
-            con.close()
+            sq_uri = Path(sq_db).resolve().as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(sq_uri, uri=True, timeout=2.0)) as con:
+                persisted_cnt = con.execute("SELECT COUNT(*) FROM persisted_sessions").fetchone()[0]
+                long_revs = con.execute(
+                    "SELECT COUNT(*) FROM persisted_sessions WHERE (length(revision) - length(replace(revision, ':', ''))) >= 5 OR length(revision) > 100"
+                ).fetchone()[0]
         except Exception:
             pass
 
@@ -2189,30 +2175,29 @@ def run_doctor(mirror_root, dsh_home=None, as_json=False):
         if os.path.exists(db_path + "-wal"):
             fts_health["wal_mb"] = round(os.path.getsize(db_path + "-wal") / (1024 * 1024), 2)
         try:
-            con = sqlite3.connect(db_path, timeout=2.0)
-            c_blobs = con.execute("SELECT COUNT(*) FROM file_blobs").fetchone()[0]
-            c_fts = con.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0]
-            c_docsize = con.execute("SELECT COUNT(*) FROM docs_fts_data WHERE id > 10").fetchone()[0]
-            # 精确统计 docs_fts_docsize 行数
-            c_docsize = con.execute("SELECT COUNT(*) FROM docs_fts_docsize").fetchone()[0]
-            c_rowid = con.execute("SELECT COUNT(*) FROM doc_rowid").fetchone()[0]
-            fts_health["counts"] = {
-                "file_blobs": c_blobs,
-                "docs_fts": c_fts,
-                "docs_fts_docsize": c_docsize,
-                "doc_rowid": c_rowid,
-            }
-            fts_health["aligned_1to1"] = (c_blobs == c_fts == c_docsize == c_rowid)
-            if not fts_health["aligned_1to1"]:
-                fts_health["status"] = "CRITICAL"
-                fts_health["reasons"].append(f"FTS5 四表行数不对齐: {fts_health['counts']}")
-                fts_health["hints"].append("请运行 gts --reindex 触发自动对齐或 --full 全量重建")
+            with contextlib.closing(sqlite3.connect(db_path, timeout=2.0)) as con:
+                con.execute("PRAGMA busy_timeout=2000;")
+                c_blobs = con.execute("SELECT COUNT(*) FROM file_blobs").fetchone()[0]
+                c_fts = con.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0]
+                # 精确统计 docs_fts_docsize 行数
+                c_docsize = con.execute("SELECT COUNT(*) FROM docs_fts_docsize").fetchone()[0]
+                c_rowid = con.execute("SELECT COUNT(*) FROM doc_rowid").fetchone()[0]
+                fts_health["counts"] = {
+                    "file_blobs": c_blobs,
+                    "docs_fts": c_fts,
+                    "docs_fts_docsize": c_docsize,
+                    "doc_rowid": c_rowid,
+                }
+                fts_health["aligned_1to1"] = (c_blobs == c_fts == c_docsize == c_rowid)
+                if not fts_health["aligned_1to1"]:
+                    fts_health["status"] = "CRITICAL"
+                    fts_health["reasons"].append(f"FTS5 四表行数不对齐: {fts_health['counts']}")
+                    fts_health["hints"].append("请运行 gts --reindex 触发自动对齐或 --full 全量重建")
 
-            with IoTracker("doctor_probe") as probe_tracker:
-                con.execute("SELECT rowid FROM doc_rowid WHERE repo='__doctor_probe__' AND ref='main' AND path='README.md'").fetchone()
-                if c_fts > 0:
-                    con.execute("SELECT rowid FROM docs_fts WHERE docs_fts MATCH '\"dsh\"' LIMIT 1").fetchall()
-            con.close()
+                with IoTracker("doctor_probe") as probe_tracker:
+                    con.execute("SELECT rowid FROM doc_rowid WHERE repo='__doctor_probe__' AND ref='main' AND path='README.md'").fetchone()
+                    if c_fts > 0:
+                        con.execute("SELECT rowid FROM docs_fts WHERE docs_fts MATCH '\"dsh\"' LIMIT 1").fetchall()
             probe_j = evaluate_perf_budget("doctor_probe", probe_tracker.metrics)
             fts_health["probe_metrics"] = probe_tracker.metrics
             if probe_j["status"] != "OK" and fts_health["status"] == "OK":

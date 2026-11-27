@@ -260,7 +260,7 @@ function detectZeroHitFromText(text) {
 function detectErrorFromText(text) {
   const body = stripToolEnvelope(text);
   if (!body) return false;
-  return /^(?:搜索错误：|读取失败：|内部错误：|CONFIG_ERROR:|GIT_SEARCH_FAILED:|未知工具：)/.test(body);
+  return /^(?:搜索错误：|读取失败：|内部错误：|错误：|CONFIG_ERROR:|GIT_SEARCH_FAILED:|CANCELLED:|OUTPUT_TOO_LARGE:|FILE_TOO_LARGE:|INVALID_REF:|SYNC_FAILED:|未知工具：)/.test(body);
 }
 
 function detectInternalMsFromText(text) {
@@ -467,6 +467,7 @@ function parseT3Transcript(filePath, sinceMs = null) {
         let internalMs = null;
         let isZeroHit = false;
         let isError = false;
+        let truncated = false;
         let content = '';
         const respStep = objs[i + 1 + k];
         if (respStep && respStep.type !== 'USER_INPUT' && respStep.type !== 'PLANNER_RESPONSE') {
@@ -475,6 +476,7 @@ function parseT3Transcript(filePath, sinceMs = null) {
             internalMs = detectInternalMsFromText(content);
             if (normalized !== 'read_file' && normalized !== 'sync_mirror' && detectZeroHitFromText(content)) isZeroHit = true;
             if (respStep.status === 'ERROR' || detectErrorFromText(content)) isError = true;
+            if (/输出护栏/.test(content)) truncated = true;
           }
         }
         calls.push({
@@ -489,7 +491,7 @@ function parseT3Transcript(filePath, sinceMs = null) {
           hits: isZeroHit ? 0 : null,
           isZeroHit,
           isError,
-          truncated: false,
+          truncated,
           sync: isSyncCall(normalized, innerArgs, tc.args_meta ?? innerArgs?.args_meta ?? {}, content),
           repo: typeof innerArgs?.repo === 'string' ? innerArgs.repo : '',
         });
@@ -722,7 +724,7 @@ function parseCodexSession(filePath, sinceMs = null) {
         const outStr = toolOutputText(payload.output);
         rec.sync = isSyncCall(rec.tool, args, argsMeta, outStr);
         rec.internalMs = detectInternalMsFromText(outStr);
-        rec.isZeroHit = rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);
+        rec.isZeroHit = rec.tool !== 'read_file' && rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);
         if (rec.isZeroHit) rec.hits = 0;
         if (detectErrorFromText(outStr)) rec.isError = true;
         if (/输出护栏/.test(outStr)) rec.truncated = true;

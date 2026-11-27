@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Branch searches and indexing pin the exact branch tip even when a tag has the same name. Set `search_code.include_tags` to search local tags too; annotated tags peel via `for-each-ref` without extra `rev-parse` calls and non-tree blob tags are skipped safely.
 - Code search scans identical tips once per repository. FTS loads raw bodies after ranking and deduplication.
 - Sync accepts only a valid empty API page as the end of pagination. Incomplete pages leave the last complete cache intact and report the reason (`enum_issue`) in status records, CLI summaries, and MCP fallback banners.
+- Class-wide sibling audit hardening: `read_file` default-branch resolution pins full `refs/heads/*` (never shadowed by same-name tags); `session-export-incremental.py` uses linear-time O(n) PEM/PGP private-key masking, N2 secret parity, `GITEA_MIRROR_ROOT`, and atomic state writes; `indexer.py` & `dsh-session-health.mjs` close SQLite handles cleanly with `busy_timeout` set before schema checks and `Path.as_uri()` RO URIs; `sync.sh` cleans up askpass/temp/lock files on `INT`/`TERM` and removes duplicate `log()`/`timeout()` clones; `bin/gts` uses `taskkill /t /f` on Windows sync timeout; `audit-usage.mjs` aligns `read_file` zero-hit exclusion, T3 truncation, and v2.0.3 error prefixes; installers reject uppercase/multi-owner placeholders uniformly; locked by L1 `scripts/ci/check-static-invariants.py` (10 invariants) and 18 targeted mutation checks.
 
 ## [2.0.3] - 2026-11-26
 

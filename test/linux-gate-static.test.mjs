@@ -24,6 +24,7 @@ test('Linux gate strips ambient config aliases and enforces four-cell packaging 
   ]) {
     assert.match(gate, new RegExp(name));
   }
+  assert.match(gate, /check-static-invariants\.py/);
   assert.match(gate, /collect-test-counts\.py/);
   assert.match(gate, /respawn-mcp\.sh --selftest/);
   assert.match(gate, /test-python-package\.py/);

@@ -1,0 +1,303 @@
+#!/usr/bin/env node
+/**
+ * Class-Wide Sibling Audit regression & invariant tests (v2.0.4, SA-01..SA-10).
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PY = process.platform === 'win32' ? 'python' : 'python3';
+const POSIX = process.platform !== 'win32';
+const EXPORT = path.join(ROOT, 'scripts', 'session-export-incremental.py');
+const SYNC_SH = path.join(ROOT, 'scripts', 'sync.sh');
+
+const cleanEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
+for (const k of Object.keys(cleanEnv)) {
+  if (/^(GITEA_|GITQ_|GTS_)/.test(k)) delete cleanEnv[k];
+}
+
+function git(args, cwd) {
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: cleanEnv });
+  assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+  return r.stdout;
+}
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-sibling-audit-'));
+const mirrorRoot = path.join(tmpDir, 'mirror');
+fs.mkdirSync(path.join(mirrorRoot, 'own'), { recursive: true });
+process.on('exit', () => {
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+});
+
+// ── Fixture for SA-01: bare repo whose default branch `main` collides with tag `refs/tags/main` ──
+{
+  const work = path.join(tmpDir, 'work-sa01');
+  fs.mkdirSync(work, { recursive: true });
+  git(['init', '-q'], work);
+  git(['symbolic-ref', 'HEAD', 'refs/heads/main'], work);
+  git(['config', 'user.name', 'Audit'], work);
+  git(['config', 'user.email', 'audit@example.invalid'], work);
+  fs.writeFileSync(path.join(work, 'note.txt'), 'TAG_CONTENT_OLD\n');
+  git(['add', 'note.txt'], work);
+  git(['commit', '-qm', 'tag target'], work);
+  git(['tag', '-a', 'main', '-m', 'same-name tag'], work);
+  fs.writeFileSync(path.join(work, 'note.txt'), 'BRANCH_MAIN_TIP_NEW\n');
+  git(['add', 'note.txt'], work);
+  git(['commit', '-qm', 'branch main tip'], work);
+  git(['clone', '-q', '--bare', work, path.join(mirrorRoot, 'own', 'collide.git')], tmpDir);
+  git(['--git-dir=' + path.join(mirrorRoot, 'own', 'collide.git'), 'symbolic-ref', 'HEAD', 'refs/heads/main'], tmpDir);
+}
+
+// ── SA-01: read_file with omitted ref pins default branch refs/heads/main even with same-name tag ──
+test('SA-01 read_file default ref resolves refs/heads/main instead of same-name tag refs/tags/main', async () => {
+  const prevRoot = process.env.GITEA_MIRROR_ROOT;
+  const prevOwners = process.env.GITEA_OWNERS;
+  process.env.GITEA_MIRROR_ROOT = mirrorRoot;
+  process.env.GITEA_OWNERS = 'own';
+  try {
+    const serverUrl = new URL(`../lib/server.mjs?sa01=${Date.now()}`, import.meta.url);
+    const { createServer } = await import(serverUrl.href);
+    const server = createServer();
+    const client = new Client({ name: 'sa01-test', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const res = await client.callTool({ name: 'read_file', arguments: { repo: 'own/collide', path: 'note.txt' } });
+      assert.equal(res.isError, undefined, res.content?.[0]?.text);
+      const text = res.content[0].text;
+      assert.match(text, /# own\/collide@main:note\.txt/);
+      assert.match(text, /BRANCH_MAIN_TIP_NEW/, 'must read branch tip, not shadowed tag');
+      assert.doesNotMatch(text, /TAG_CONTENT_OLD/, 'same-name tag must not shadow default branch');
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  } finally {
+    if (prevRoot === undefined) delete process.env.GITEA_MIRROR_ROOT; else process.env.GITEA_MIRROR_ROOT = prevRoot;
+    if (prevOwners === undefined) delete process.env.GITEA_OWNERS; else process.env.GITEA_OWNERS = prevOwners;
+  }
+});
+
+// ── SA-02: session-export-incremental.py PEM/PGP/N2 redaction parity + O(n) DoS bound + GITEA_MIRROR_ROOT ──
+test('SA-02 session-export-incremental redacts unclosed/PGP PEM, prefixed secrets, and runs in O(n) time', () => {
+  const code = `
+import importlib.util, json, time
+spec = importlib.util.spec_from_file_location('sei', ${JSON.stringify(EXPORT)})
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+pem_b = '-----BEGIN ' + 'OPENSSH PRIVATE KEY-----'
+pgp_b = '-----BEGIN ' + 'PGP PRIVATE KEY BLOCK-----'
+pgp_e = '-----END ' + 'PGP PRIVATE KEY BLOCK-----'
+rsa_b = '-----BEGIN ' + 'RSA PRIVATE KEY-----'
+unclosed = pem_b + '\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\\nKEEP_AFTER_UNCLOSED_TEXT'
+pgp = pgp_b + '\\nVersion: GnuPG\\n\\nlQOYBGSecretPayload1234567890\\n=AbCd\\n' + pgp_e + '\\nAFTER_PGP'
+cases = {
+  'unclosed': m.redact(unclosed),
+  'pgp': m.redact(pgp),
+  'prefixed_env': m.redact('MYSQL_ROOT_PASSWORD=SuperSecretPass999 AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY'),
+  'basic_auth': m.redact('Authorization: Basic dXNlcjpzZWNyZXRwYXNz'),
+  'stripe': m.redact('key=sk-live-1234567890abcdefghijklmnop'),
+  'telegram': m.redact('bot 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1'),
+  'safe_prose': m.redact('we discuss the token bucket algorithm'),
+}
+t0 = time.monotonic()
+flood = (rsa_b + '\\n') * 3000 + 'TAIL_LINE'
+_ = m.redact(flood)
+elapsed_ms = (time.monotonic() - t0) * 1000.0
+print(json.dumps({'cases': cases, 'elapsed_ms': elapsed_ms}))
+`;
+  const r = spawnSync(PY, ['-c', code], { encoding: 'utf8', env: cleanEnv, timeout: 15000 });
+  assert.equal(r.status, 0, r.stderr);
+  const { cases, elapsed_ms } = JSON.parse(r.stdout.trim());
+  assert.doesNotMatch(cases.unclosed, /MIIEvQIBADAN/, 'unclosed PEM body must not leak');
+  assert.match(cases.unclosed, /KEEP_AFTER_UNCLOSED_TEXT/, 'non-PEM text after unclosed block must survive');
+  assert.doesNotMatch(cases.pgp, /lQOYBGSecretPayload/, 'PGP private key block must not leak');
+  assert.match(cases.pgp, /AFTER_PGP/);
+  assert.doesNotMatch(cases.prefixed_env, /SuperSecretPass999|wJalrXUtnFEMI/, 'prefixed secrets must be redacted');
+  assert.doesNotMatch(cases.basic_auth, /dXNlcjpzZWNyZXRwYXNz/, 'Authorization Basic must be redacted');
+  assert.doesNotMatch(cases.stripe, /1234567890abcdef/, 'Stripe sk-live key must be redacted');
+  assert.doesNotMatch(cases.telegram, /AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/, 'Telegram bot token must be redacted');
+  assert.equal(cases.safe_prose, 'we discuss the token bucket algorithm');
+  assert.ok(elapsed_ms < 2000, `PEM flood took too long (${elapsed_ms.toFixed(1)}ms)`);
+});
+
+// ── SA-03 + SA-09: indexer.py corrupt DB error handling, # URI path, stale_refs on doc-less branch rename ──
+test('SA-03 & SA-09 indexer search_fts returns structured error on corrupt DB, handles # path, and prunes stale repo_heads', () => {
+  const code = `
+import json, os, pathlib, sqlite3, subprocess, sys, tempfile
+sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})
+import indexer
+
+with tempfile.TemporaryDirectory() as td:
+    # 1. Corrupt DB must return structured error dict (never raise) and release file handle
+    m1 = os.path.join(td, 'corrupt-mirror')
+    os.makedirs(os.path.join(m1, 'state'), exist_ok=True)
+    dbp = os.path.join(m1, 'state', 'gitea-fts.sqlite')
+    with open(dbp, 'wb') as f:
+        f.write(b'not a valid sqlite database header!!')
+    res = indexer.search_fts(m1, 'hello', owners=['own'])
+    assert 'error' in res, f'expected structured error, got {res}'
+    os.remove(dbp)  # fails on Windows if SQLite handle leaked
+
+    # 2. inspect_dsh_sessions_health handles '#' in directory path via Path.as_uri()
+    dsh_home = os.path.join(td, 'dsh#hash')
+    os.makedirs(os.path.join(dsh_home, 'sessions'), exist_ok=True)
+    sq = os.path.join(dsh_home, 'session-query.sqlite')
+    c = sqlite3.connect(sq)
+    c.execute('CREATE TABLE persisted_sessions (id TEXT, revision TEXT)')
+    c.execute("INSERT INTO persisted_sessions VALUES ('s1', '1:2:3:4:5')")
+    c.commit()
+    c.close()
+    health = indexer.inspect_dsh_sessions_health(dsh_home)
+    assert health['found'] is True and health['persisted_sessions'] == 1, health
+
+    # 3. SA-09: doc-less repo renaming default branch master -> main prunes stale repo_heads row
+    m2 = os.path.join(td, 'rename-mirror')
+    work = os.path.join(td, 'work-docless')
+    os.makedirs(work, exist_ok=True)
+    os.makedirs(os.path.join(m2, 'own'), exist_ok=True)
+    def run_git(*a):
+        subprocess.run(['git', *a], cwd=work, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run_git('init', '-q')
+    run_git('symbolic-ref', 'HEAD', 'refs/heads/master')
+    run_git('config', 'user.name', 'T')
+    run_git('config', 'user.email', 't@example.invalid')
+    with open(os.path.join(work, 'main.c'), 'w') as f:
+        f.write('int main(){return 0;}\\n')
+    run_git('add', 'main.c')
+    run_git('commit', '-qm', 'init')
+    bare = os.path.join(m2, 'own', 'docless.git')
+    subprocess.run(['git', 'clone', '-q', '--bare', work, bare], check=True)
+    subprocess.run(['git', f'--git-dir={bare}', 'symbolic-ref', 'HEAD', 'refs/heads/master'], check=True)
+    os.environ['GITEA_ALLOW_NO_JIEBA'] = '1'
+    indexer.build_index(m2, owners=['own'], verbose=False)
+    subprocess.run(['git', f'--git-dir={bare}', 'branch', '-m', 'master', 'main'], check=True)
+    subprocess.run(['git', f'--git-dir={bare}', 'symbolic-ref', 'HEAD', 'refs/heads/main'], check=True)
+    indexer.build_index(m2, owners=['own'], verbose=False)
+    c2 = sqlite3.connect(os.path.join(m2, 'state', 'gitea-fts.sqlite'))
+    refs = [r[0] for r in c2.execute("SELECT ref FROM repo_heads WHERE repo='own/docless'").fetchall()]
+    c2.close()
+    assert refs == ['main'], f'stale master row remained in repo_heads: {refs}'
+    print(json.dumps({'ok': True, 'refs': refs}))
+`;
+  const r = spawnSync(PY, ['-c', code], { encoding: 'utf8', env: cleanEnv, timeout: 30000 });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(JSON.parse(r.stdout.trim()).ok, true);
+});
+
+// ── SA-04: sync.sh --list with missing ROOT produces no sync.log error; SIGTERM cleans temp & lock dir ──
+test('SA-04 sync.sh --list with missing ROOT does not error on sync.log, and SIGTERM cleans askpass/lock', { skip: !POSIX }, async () => {
+  const missingRoot = path.join(tmpDir, 'nonexistent-list-root');
+  const listRes = spawnSync('bash', [SYNC_SH, '--list'], {
+    encoding: 'utf8',
+    env: { ...cleanEnv, GITEA_MIRROR_ROOT: missingRoot, GITEA_OWNERS: 'own', GITQ_ENUM: 'ssh' },
+    timeout: 15000,
+  });
+  assert.equal(listRes.status, 0, listRes.stderr);
+  assert.doesNotMatch(listRes.stderr, /sync\.log/, 'log() must not fail when mirror root does not exist in --list');
+
+  // Verify SIGTERM cleans up GITQ_ASKPASS, OUT, and mkdir lock directory
+  const termRoot = path.join(tmpDir, 'sync-term-root');
+  const fakeBin = path.join(tmpDir, 'fake-bin-term');
+  fs.mkdirSync(path.join(termRoot, 'own'), { recursive: true });
+  fs.mkdirSync(fakeBin, { recursive: true });
+  const marker = path.join(termRoot, 'git-started');
+  const fakeGit = path.join(fakeBin, 'git');
+  fs.writeFileSync(fakeGit, `#!/bin/sh\ntouch "${marker}"\nexec sleep 30\n`, { mode: 0o755 });
+  // Hide flock/perl/python3 so sync.sh uses mkdir lock directory too, keeping bash/coreutils available
+  const stubDir = path.join(tmpDir, 'no-flock-bin');
+  fs.mkdirSync(stubDir, { recursive: true });
+  for (const tool of ['bash', 'sh', 'cat', 'mkdir', 'rm', 'mv', 'cp', 'sed', 'awk', 'grep', 'tr', 'head', 'tail', 'date', 'stat', 'hostname', 'mktemp', 'chmod', 'xargs', 'sleep', 'dirname', 'basename', 'touch', 'uname', 'cksum']) {
+    const loc = spawnSync('bash', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
+    if (loc && fs.existsSync(loc)) {
+      try { fs.symlinkSync(loc, path.join(stubDir, tool)); } catch { /* ignore */ }
+    }
+  }
+  const child = spawn('bash', [SYNC_SH, '-q', '-r', 'demo'], {
+    detached: true,
+    env: {
+      ...cleanEnv,
+      PATH: `${fakeBin}:${stubDir}`,
+      GITEA_MIRROR_ROOT: termRoot,
+      GITEA_OWNERS: 'own',
+      GITQ_TRANSPORT: 'https',
+      GITEA_TOKEN: 'tok-test-123456',
+      GITEA_URL: 'https://git.example.invalid',
+    },
+    stdio: 'ignore',
+  });
+  const deadline = Date.now() + 10000;
+  while (!fs.existsSync(marker) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(fs.existsSync(marker), 'sync.sh worker must reach git invocation');
+  const exitPromise = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  process.kill(-child.pid, 'SIGTERM');
+  const { code, signal } = await exitPromise;
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+  assert.equal(code, 143, `sync.sh must exit 143 via TERM cleanup trap (got code=${code}, signal=${signal})`);
+  const leftovers = fs.readdirSync(termRoot).filter((f) => f.startsWith('.git-askpass.') || f.startsWith('.sync.out.'));
+  assert.deepEqual(leftovers, [], `SIGTERM leaked temp files: ${leftovers.join(', ')}`);
+  assert.equal(fs.existsSync(path.join(termRoot, 'state', 'sync.lock.d')), false, 'SIGTERM leaked sync.lock.d');
+});
+
+// ── SA-06: audit-usage.mjs Codex read_file zero-hit parity, T3 truncation, and v2.0.3 error prefixes ──
+test('SA-06 audit-usage Codex read_file is never marked zero-hit and T3 truncation/errors align', async () => {
+  const { parseCodexSession, parseT3Transcript } = await import(new URL('../scripts/audit-usage.mjs', import.meta.url).href);
+  const codexFile = path.join(tmpDir, 'rollout-sa06.jsonl');
+  fs.writeFileSync(codexFile, [
+    JSON.stringify({ type: 'session_meta', payload: { id: 'codex-sa06' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-11-27T01:00:00Z', payload: { type: 'user_message' } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-11-27T01:00:01Z', payload: { type: 'function_call', call_id: 'c1', name: 'mcp__gitea-search__read_file', arguments: JSON.stringify({ repo: 'own/app', path: 'lib/server.mjs' }) } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-11-27T01:00:02Z', payload: { type: 'function_call_output', call_id: 'c1', output: '# own/app@main:lib/server.mjs\n\n（无命中。示例文档内容，0 个仓）' } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-11-27T01:00:03Z', payload: { type: 'function_call', call_id: 'c2', name: 'mcp__gitea-search__read_file', arguments: JSON.stringify({ repo: 'own/app', path: 'huge.bin' }) } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-11-27T01:00:04Z', payload: { type: 'function_call_output', call_id: 'c2', output: 'FILE_TOO_LARGE: own/app:main:huge.bin exceeds cap' } }),
+  ].join('\n') + '\n');
+  const codex = parseCodexSession(codexFile);
+  assert.equal(codex.calls.length, 2);
+  assert.equal(codex.calls[0].tool, 'read_file');
+  assert.equal(codex.calls[0].isZeroHit, false, 'read_file returning docs mentioning 0 hits must NOT be isZeroHit');
+  assert.equal(codex.calls[1].isError, true, 'FILE_TOO_LARGE prefix must be classified as isError');
+
+  const t3File = path.join(tmpDir, 'transcript-sa06.jsonl');
+  fs.writeFileSync(t3File, [
+    JSON.stringify({ type: 'USER_INPUT', created_at: '2026-11-27T01:00:00Z' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-11-27T01:00:01Z', tool_calls: [{ name: 'call_mcp_tool', arguments: { ServerName: 'gitea-search', ToolName: 'search_code', Arguments: { query: 'foo' } } }] }),
+    JSON.stringify({ type: 'TOOL_RESULT', created_at: '2026-11-27T01:00:02Z', content: '返回 5 条 / 全库命中 5 条\n⚠️ 输出护栏：1 行超单行上限' }),
+  ].join('\n') + '\n');
+  const t3 = parseT3Transcript(t3File);
+  assert.equal(t3.calls.length, 1);
+  assert.equal(t3.calls[0].truncated, true, 'T3 parser must detect 输出护栏 truncation');
+});
+
+// ── SA-07: Installer placeholder rejection handles uppercase and multi-owner lists ──
+test('SA-07 setup.sh and setup-macos.sh reject uppercase and multi-owner placeholder values', { skip: !POSIX }, () => {
+  for (const script of ['scripts/setup.sh', 'scripts/setup-macos.sh']) {
+    for (const badOwners of ['MYORG', 'realorg,myorg', 'realorg, Example-Org', ' , ']) {
+      const r = spawnSync('bash', [path.join(ROOT, script)], {
+        encoding: 'utf8',
+        env: { ...cleanEnv, GITEA_OWNERS: badOwners },
+        timeout: 10000,
+      });
+      assert.equal(r.status, 2, `${script} must reject GITEA_OWNERS=${JSON.stringify(badOwners)} with rc=2`);
+      assert.match(r.stderr, /CONFIG_ERROR/);
+    }
+  }
+});
+
+// ── SA-10: L1 static invariant gate runs clean on repository ──
+test('SA-10 L1 check-static-invariants.py passes all 10 structural invariants', () => {
+  const r = spawnSync(PY, [path.join(ROOT, 'scripts', 'ci', 'check-static-invariants.py')], {
+    encoding: 'utf8',
+    env: cleanEnv,
+    timeout: 15000,
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 10\/10/);
+});

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage: bash scripts/doctor-mcp.sh [--verify] [--query WORD]
@@ -33,16 +33,15 @@ if [[ -z "$MIRROR_ROOT_CHECK" ]] && [[ -x "$GTS" ]]; then
 fi
 if [[ -n "$MIRROR_ROOT_CHECK" ]] && [[ -f "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" ]]; then
   python3 - "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" <<'PY'
-import pathlib, sqlite3, sys
+import contextlib, pathlib, sqlite3, sys
 db_path = pathlib.Path(sys.argv[1]).resolve()
 try:
-    con = sqlite3.connect(f"file:{db_path.as_uri().removeprefix('file:')}?mode=ro", uri=True, timeout=2.0)
-    version = int(con.execute("PRAGMA user_version").fetchone()[0])
-    try:
-        has_docs = con.execute("SELECT 1 FROM docs_fts LIMIT 1").fetchone() is not None
-    except sqlite3.OperationalError:
-        has_docs = False
-    con.close()
+    with contextlib.closing(sqlite3.connect(f"file:{db_path.as_uri().removeprefix('file:')}?mode=ro", uri=True, timeout=2.0)) as con:
+        version = int(con.execute("PRAGMA user_version").fetchone()[0])
+        try:
+            has_docs = con.execute("SELECT 1 FROM docs_fts LIMIT 1").fetchone() is not None
+        except sqlite3.OperationalError:
+            has_docs = False
     if version != 2 and has_docs:
         print(f"WARN: SQLite FTS5 index {db_path} has PRAGMA user_version={version} (expected 2); 需执行一次全量重建：gts --reindex --full")
     else:

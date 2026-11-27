@@ -141,6 +141,47 @@ MUTANTS: tuple[Mutant, ...] = (
         test_cmd=("node", "--test", "--test-name-pattern=v2.0.4 search", "test/audit-203-core.test.mjs"),
         description="Disable zero-rev-parse annotated tag peeling",
     ),
+    # ── Class-Wide Sibling Audit mutants (SA-M01..SA-M05) ──
+    Mutant(
+        id="SA-M01",
+        rel_path="lib/server.mjs",
+        target="    const r = await runLimited('git', [...GIT.slice(1), `--git-dir=${d}`, 'symbolic-ref', 'HEAD'], { signal: ctx.signal, timeoutMs: 30000 });\n    const symBad = childFailure(r, 'read_file');\n    if (symBad) return symBad;\n    const fullRef = (r.out || '').trim();\n    if (r.code === 0 && fullRef.startsWith('refs/heads/') && validRef(fullRef)) {\n      resolveRef = fullRef;\n      ref = fullRef.slice('refs/heads/'.length);\n    }",
+        replacement="    const r = await runLimited('git', [...GIT.slice(1), `--git-dir=${d}`, 'symbolic-ref', '--short', 'HEAD'], { signal: ctx.signal, timeoutMs: 30000 });\n    const fullRef = (r.out || '').trim();\n    if (r.code === 0 && validRef(fullRef)) {\n      resolveRef = fullRef;\n      ref = fullRef;\n    }",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-01", "test/sibling-audit-invariants.test.mjs"),
+        description="Revert read_file default ref from full refs/heads/* back to ambiguous --short",
+    ),
+    Mutant(
+        id="SA-M02",
+        rel_path="scripts/session-export-incremental.py",
+        target="                text = _indexer._mask_private_key_blocks(text)",
+        replacement="                pass",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-02", "test/sibling-audit-invariants.test.mjs"),
+        description="Bypass linear-time PEM/PGP private-key block masking in session exporter",
+    ),
+    Mutant(
+        id="SA-M03",
+        rel_path="lib/indexer.py",
+        target="            conn.execute(\"PRAGMA busy_timeout=2000;\")\n            _require_current_index(conn)",
+        replacement="            _require_current_index(conn)\n            conn.execute(\"PRAGMA busy_timeout=2000;\")",
+        test_cmd=(PY, "scripts/ci/check-static-invariants.py"),
+        description="Move _require_current_index before PRAGMA busy_timeout in search_fts",
+    ),
+    Mutant(
+        id="SA-M04",
+        rel_path="scripts/audit-usage.mjs",
+        target="        rec.isZeroHit = rec.tool !== 'read_file' && rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);",
+        replacement="        rec.isZeroHit = rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-06", "test/sibling-audit-invariants.test.mjs"),
+        description="Drop read_file exclusion from Codex isZeroHit classifier",
+    ),
+    Mutant(
+        id="SA-M05",
+        rel_path="scripts/sync.sh",
+        target="trap '_cleanup_sync_resources; exit 143' TERM",
+        replacement="# disabled TERM cleanup trap",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-04", "test/sibling-audit-invariants.test.mjs"),
+        description="Remove SIGTERM cleanup trap in sync.sh (leaks askpass and lock dir on cancel)",
+    ),
 )
 
 

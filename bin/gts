@@ -167,13 +167,21 @@ def run_sync(argv, env, timeout, capture_status=False):
     except subprocess.TimeoutExpired:
         try:
             if IS_WINDOWS:
-                p.kill()
+                tk = subprocess.run(
+                    ["taskkill", "/pid", str(p.pid), "/t", "/f"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                )
+                if tk.returncode != 0:
+                    p.kill()
             elif own_session:
                 os.killpg(p.pid, 9)
             else:
                 _kill_descendants_posix(p.pid)
         except OSError:
-            pass
+            try:
+                p.kill()
+            except OSError:
+                pass
         _out, err = p.communicate()
         return SYNC_TIMEOUT_RC, err or "", ""
     finally:
@@ -662,7 +670,8 @@ def read_last_sync():
     p = os.path.join(ROOT, "last_sync")
     if os.path.exists(p):
         try:
-            return open(p).read().strip()
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                return fh.read().strip()
         except OSError:
             pass
     return None

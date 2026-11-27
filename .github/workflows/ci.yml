@@ -71,6 +71,7 @@ jobs:
           python3 -V
           node -v
           bash scripts/ci/check-shellcheck.sh
+          python3 scripts/ci/check-static-invariants.py
           python3 scripts/collect-test-counts.py
           bash scripts/respawn-mcp.sh --selftest
 

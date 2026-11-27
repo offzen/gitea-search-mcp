@@ -67,6 +67,7 @@
     "test:preflight": "npm run test:python",
     "test:e2e": "bash scripts/run-e2e-test.sh",
     "test:shellcheck": "bash scripts/ci/check-shellcheck.sh",
+    "test:invariants": "python3 scripts/ci/check-static-invariants.py",
     "test:coverage": "bash scripts/ci/run-coverage.sh",
     "test:mutate": "python3 scripts/ci/run-mutation-check.py",
     "test:pack": "node scripts/test-npm-package.mjs",

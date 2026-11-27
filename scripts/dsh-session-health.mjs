@@ -304,10 +304,10 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
     if (fs.existsSync(sqPath + '-wal')) {
       sqliteInfo.wal_mb = Number((fs.statSync(sqPath + '-wal').size / (1024 * 1024)).toFixed(2));
     }
+    let db = null;
     try {
       let rows = [];
       let sqliteEngine = 'node:sqlite';
-      let db = null;
       try {
         if (process.env.DSH_FORCE_SQLITE_CLI === '1') throw new Error('force sqlite3 cli');
         const { DatabaseSync } = await import('node:sqlite');
@@ -315,6 +315,10 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
         db.exec('PRAGMA busy_timeout = 5000');
         rows = db.prepare('SELECT id, revision FROM persisted_sessions').all();
       } catch {
+        if (db) {
+          try { db.close(); } catch { /* ignore */ }
+          db = null;
+        }
         sqliteEngine = 'sqlite3-cli';
         const rawJson = execFileSync(
           'sqlite3',
@@ -398,9 +402,16 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
           }
         } catch { /* ignore if active reader prevents full truncate */ }
       }
-      if (db) db.close();
+      if (db) {
+        db.close();
+        db = null;
+      }
     } catch (error) {
       sqliteInfo.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (db) {
+        try { db.close(); } catch { /* ignore */ }
+      }
     }
   }
 

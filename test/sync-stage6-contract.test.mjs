@@ -25,15 +25,16 @@ test('sync.sh braces shell variables before non-ASCII text for Bash 3.2', () => 
 
 test('fallback timeout preserves stdin and child exit status', { skip: !POSIX }, () => {
   const sync = fs.readFileSync(path.join(ROOT, 'scripts', 'sync.sh'), 'utf8');
+  const helper = sync.match(/^_shell_timeout\(\) \{[\s\S]*?^\}/m);
   const fallback = sync.match(/^  timeout\(\) \{[\s\S]*?^  \}/m);
-  assert.ok(fallback, 'extract the real fallback without running sync.sh side effects');
+  assert.ok(helper && fallback, 'extract the real timeout helper and fallback without running sync.sh side effects');
   for (const [command, expectedStatus, expectedOutput] of [
     ["timeout 30 cat <<< 'direct-ok'", 0, 'direct-ok\n'],
     ["printf 'pipe-ok\\n' | timeout 30 cat", 0, 'pipe-ok\n'],
     ["timeout 30 /bin/bash -c 'exit 7'", 7, ''],
   ]) {
     const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c',
-      `set -uo pipefail\n${fallback[0]}\n${command}`], {
+      `set -uo pipefail\n${helper[0]}\n${fallback[0]}\n${command}`], {
       encoding: 'utf8', timeout: 5_000,
     });
     assert.equal(result.status, expectedStatus, `${command}: ${result.stderr}`);
