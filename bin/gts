@@ -325,6 +325,15 @@ def refs_of(gitdir, all_refs=False, include_tags=False):
 
 
 STREAM_LINE_CAP = 65536
+_CTRL_PATH_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def fmt_display_path(p):
+    """单行文本输出中的路径表示：无控制字符时保持原样；含换行/Tab/控制字符时转为可逆 JSON 字符串。"""
+    s = str(p or "")
+    if _CTRL_PATH_RE.search(s):
+        return json.dumps(s, ensure_ascii=False)
+    return s
 
 
 def _stream(cmd, cap, stage, ok_rcs=(0,)):
@@ -451,6 +460,136 @@ def _stream_nul(cmd, cap, stage, ok_rcs=(0,)):
         return items, capped, None
 
 
+def _stream_grep_nz(cmd, oid, cap, stage, ok_rcs=(0, 1), count_only=False):
+    """按 git grep -n -z 的精确帧格式 (<oid>:<path>\\0<lineno>\\0<text>\\n) 流式读取，
+    支持含换行符/冒号/制表符的合法 Git 路径，并对残缺记录 fail-closed。"""
+    prefix = (oid + ":").encode("utf-8")
+    with tempfile.TemporaryFile() as stderr_file:
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
+        except OSError as exc:
+            return (0 if count_only else []), False, _git_error("spawn", None, exc)
+
+        items = []
+        count = 0
+        capped, killed = False, False
+        read_error = None
+        frame_error = None
+        buf = bytearray()
+        try:
+            while True:
+                chunk = p.stdout.read(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    nul1 = buf.find(0)
+                    if nul1 < 0:
+                        if len(buf) > STREAM_LINE_CAP * 4:
+                            frame_error = "oversized git grep -z path field without NUL"
+                            if p.poll() is None:
+                                p.kill()
+                                killed = True
+                        break
+                    nul2 = buf.find(0, nul1 + 1)
+                    if nul2 < 0:
+                        if len(buf) - (nul1 + 1) > 64:
+                            frame_error = "malformed git grep -z lineno field"
+                            if p.poll() is None:
+                                p.kill()
+                                killed = True
+                        break
+                    nl = buf.find(10, nul2 + 1)
+                    if nl < 0:
+                        if len(buf) - (nul2 + 1) > STREAM_LINE_CAP * 2:
+                            del buf[nul2 + 1 + STREAM_LINE_CAP :]
+                        break
+                    raw_head = bytes(buf[:nul1])
+                    raw_lno = bytes(buf[nul1 + 1 : nul2])
+                    raw_txt = bytes(buf[nul2 + 1 : nl])
+                    del buf[: nl + 1]
+                    if not raw_head.startswith(prefix) or not raw_lno.isdigit():
+                        frame_error = "malformed git grep -z record header"
+                        if p.poll() is None:
+                            p.kill()
+                            killed = True
+                        break
+                    if count_only:
+                        count += 1
+                        if count >= cap:
+                            capped = True
+                            if p.poll() is None:
+                                p.kill()
+                                killed = True
+                            break
+                    else:
+                        if raw_txt.endswith(b"\r"):
+                            raw_txt = raw_txt[:-1]
+                        path_s = raw_head[len(prefix) :].decode("utf-8", "replace")
+                        lno_s = raw_lno.decode("ascii")
+                        txt_s = raw_txt.decode("utf-8", "replace")
+                        if len(txt_s) > STREAM_LINE_CAP:
+                            txt_s = txt_s[:STREAM_LINE_CAP]
+                        items.append((path_s, lno_s, txt_s))
+                        if len(items) >= cap:
+                            capped = True
+                            if p.poll() is None:
+                                p.kill()
+                                killed = True
+                            break
+                if capped or frame_error:
+                    break
+            if buf and not capped and not frame_error:
+                nul1 = buf.find(0)
+                nul2 = buf.find(0, nul1 + 1) if nul1 >= 0 else -1
+                if nul1 < 0 or nul2 < 0:
+                    frame_error = "truncated git grep -z record at EOF"
+                else:
+                    raw_head = bytes(buf[:nul1])
+                    raw_lno = bytes(buf[nul1 + 1 : nul2])
+                    raw_txt = bytes(buf[nul2 + 1 :])
+                    if not raw_head.startswith(prefix) or not raw_lno.isdigit():
+                        frame_error = "malformed git grep -z trailing record"
+                    elif count_only:
+                        count += 1
+                    else:
+                        if raw_txt.endswith(b"\r"):
+                            raw_txt = raw_txt[:-1]
+                        path_s = raw_head[len(prefix) :].decode("utf-8", "replace")
+                        lno_s = raw_lno.decode("ascii")
+                        txt_s = raw_txt.decode("utf-8", "replace")
+                        if len(txt_s) > STREAM_LINE_CAP:
+                            txt_s = txt_s[:STREAM_LINE_CAP]
+                        items.append((path_s, lno_s, txt_s))
+        except (OSError, ValueError) as exc:
+            read_error = exc
+        finally:
+            if p.stdout is not None:
+                p.stdout.close()
+
+        wait_error = None
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            wait_error = exc
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+        stderr_file.seek(0)
+        stderr = stderr_file.read().decode("utf-8", "replace")
+        ret = count if count_only else items
+        if read_error is not None:
+            return ret, capped, _git_error(stage, p.returncode, read_error)
+        if frame_error is not None:
+            return ret, capped, _git_error(stage, p.returncode, frame_error)
+        if wait_error is not None:
+            return ret, capped, _git_error(stage, p.returncode, wait_error)
+        if not killed and p.returncode not in ok_rcs:
+            return ret, capped, _git_error(stage, p.returncode, stderr)
+        return ret, capped, None
+
+
 def split_grep(line, ref, files_only=False):
     """git grep 输出：内容模式 (-n -z) 为 <ref>:<path>\\0<lineno>\\0<text>；文件列表模式 (-l -z) 为 <ref>:<path>"""
     body = line[len(ref) + 1:] if line.startswith(ref + ":") else line
@@ -562,18 +701,18 @@ def search_repo(repo, a, and_words=None):
         begin = len(recs)
         if a.mode == "content":
             if a.count:
-                cmd = git_cmd + ["grep", "-n", "-I", "--no-color"]
+                cmd = git_cmd + ["grep", "-n", "-z", "-I", "--no-color"]
                 if not a.case_sensitive:
                     cmd.append("-i")
                 cmd.append("-E" if (a.regex and not and_words) else "-F")
                 if a.word:
                     cmd.append("-w")
                 cmd += pattern_args + [oid]
-                out, cap, error = _stream(cmd, 500000, "grep", ok_rcs=(0, 1))
+                cnt, cap, error = _stream_grep_nz(cmd, oid, 500000, "grep", ok_rcs=(0, 1), count_only=True)
                 capped = capped or cap
                 if error:
                     return recs, capped, error
-                recs.append((repo, ref, "", "", str(len(out)), oid))
+                recs.append((repo, ref, "", "", str(cnt), oid))
                 scanned[oid] = (begin, len(recs))
                 continue
             if a.files:
@@ -588,14 +727,19 @@ def search_repo(repo, a, and_words=None):
             cmd += pattern_args + [oid]
             if a.files:
                 out, cap, error = _stream_nul(cmd, per_cap, "grep", ok_rcs=(0, 1))
+                capped = capped or cap
+                if error:
+                    return recs, capped, error
+                for line in out:
+                    path, lineno, text = split_grep(line, oid, files_only=True)
+                    recs.append((repo, ref, path, lineno, text, oid))
             else:
-                out, cap, error = _stream(cmd, per_cap, "grep", ok_rcs=(0, 1))
-            capped = capped or cap
-            if error:
-                return recs, capped, error
-            for line in out:
-                path, lineno, text = split_grep(line, oid, files_only=a.files)
-                recs.append((repo, ref, path, lineno, text, oid))
+                out, cap, error = _stream_grep_nz(cmd, oid, per_cap, "grep", ok_rcs=(0, 1))
+                capped = capped or cap
+                if error:
+                    return recs, capped, error
+                for path, lineno, text in out:
+                    recs.append((repo, ref, path, lineno, text, oid))
         elif a.mode == "path":
             cmd = git_cmd + ["ls-tree", "-r", "-z", "--name-only", oid]
             out, cap, error = _stream_nul(cmd, 200000, "ls-tree")
@@ -665,15 +809,15 @@ def fmt_text(recs, a, stats):
                 seen_set.add(key)
                 seen.append(key)
         for repo, ref, path in seen:
-            lines.append(f"{repo}@{ref}:{path}")
+            lines.append(f"{repo}@{ref}:{fmt_display_path(path)}")
         total = len(seen)
     else:
         seen = set()
         for repo, ref, path, lineno, text, _oid in recs:
             if a.mode == "content":
-                s = f"{repo}@{ref}:{path}:{lineno}:{text}"
+                s = f"{repo}@{ref}:{fmt_display_path(path)}:{lineno}:{text}"
             elif a.mode == "path":
-                s = f"{repo}@{ref}:{path}"
+                s = f"{repo}@{ref}:{fmt_display_path(path)}"
             else:
                 s = f"{repo} {path} {lineno} {text}"
             if s in seen:
@@ -1049,7 +1193,7 @@ def main():
                 die(res["error"])
             hits = res.get("results", [])
             for r in hits:
-                print(f"[{r['repo']}@{r['ref']}] {r['path']} ({r['title']})")
+                print(f"[{r['repo']}@{r['ref']}] {fmt_display_path(r['path'])} ({r['title']})")
                 print(f"  {r['snippet']}\n")
             print(f"—— 命中 {len(hits)} 篇文档（FTS5 相关度排序）")
         return

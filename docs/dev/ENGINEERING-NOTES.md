@@ -42,13 +42,13 @@
 ## 3. Git、同步与索引关键不变量（防回退清单）
 
 1. **MCP → CLI 参数与查询数据硬隔离**：`lib/server.mjs` 构造 `gts` 参数时，值选项一律使用 `--name=value`，并在查询词前插入 `--`，防止模型输入 `--sync` / `--reindex` 被 `argparse` 当成控制开关执行。
-2. **`git grep` 含冒号路径与退出码契约**：
-   - 内容模式必须使用 `git grep -n -z`（`<ref>:<path>\0<lineno>\0<text>`），文件列表模式 `-l` 直接剥除 `<ref>:` 前缀，确保含 `:` 的 POSIX 文件路径不被截断错位（D6）；
+2. **`git grep` 含冒号/换行路径与退出码契约**：
+   - 内容与计数模式必须使用 `git grep -n -z` 并经 `_stream_grep_nz` 按 `<oid>:<path>\0<lineno>\0<text>\n` 字节分帧，文件列表模式 `-l` 经 `_stream_nul` 剥除 `<ref>:` 前缀，确保含 `:`、`\t` 或 `\n` 的合法 Git 文件路径不被截断错位（D6 / GS204-#5）；
    - 行尾清洗只剥除末尾单个 `\n` 与对应 `\r`，严禁用 `rstrip("\r\n")` 吞掉正文尾部的合法 CR；
-   - 仅 `git grep` 的 `rc=1` 代表干净 0 命中；`rc>=2` 或 `refs`/`ls-tree`/`log` 非零退出必须作为 `GIT_SEARCH_FAILED` 报错，绝不能归并为 0 命中。
+   - 仅 `git grep` 的 `rc=1` 代表干净 0 命中；`rc>=2`、残缺 NUL 记录或 `refs`/`ls-tree`/`log` 非零退出必须作为 `GIT_SEARCH_FAILED` 报错，绝不能归并为 0 命中。
 3. **`git ls-tree -r -z` 与单仓原子索引**：
    - 索引枚举必须用 `-z` 按 NUL/TAB 解析字节路径，防止含空白或 `U+2028`/`U+0085` 文件名拆行；
-   - `index_repo` 用 SQLite savepoint 包裹单仓写入与 `head_commit` 门控；树或 blob 读取异常必须回滚该仓 savepoint，严禁留下半截索引或误删旧记录。
+   - `index_repo` 用 SQLite savepoint 包裹单仓写入与 `(head_commit, policy_fp)` 联合门控，绝不在进入每仓事务前清空 `file_blobs`；树或 blob 读取异常必须回滚该仓 savepoint，严禁留下半截索引或误删旧记录。
 4. **消失仓全局清理（R2）的信任前提**：仅在未加 `-r` 过滤、全部配置的 owner 目录均可正常枚举、且未发生同步降级/单仓失败（无 `--no-global-prune`）时，才允许删除磁盘上已消失仓库的索引行。
 5. **子进程 stderr 防死锁与 Bash 3.2 陷阱**：
    - `bin/gts:_stream` 用临时文件承接 `stderr`，避免父进程只读 `stdout` 时大量错误输出填满管道死锁；

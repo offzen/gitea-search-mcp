@@ -8,14 +8,14 @@
 - `search_docs`（兼容旧名 `search_gitea_docs` / `search_gitorca_docs`）用 SQLite FTS5 检索当前已建索引的文档、会话、配置与脚本；默认仅覆盖每仓默认分支（`scope: default-branches`）。中文查询依赖 Python 3.10+ 与 `jieba`。
 - `read_file`（兼容旧名 `read_gitea_file` / `read_gitorca_file`）按仓库（推荐 `owner/repo`）、ref 和仓内路径读取；建议先搜索定位，再小窗口读取。单文件超过 `GITEA_MAX_BLOB_BYTES`（默认 32 MiB）不可读（`FILE_TOO_LARGE`）；`ref` 必须是普通修订名。
 - `list_repositories`（兼容旧名 `list_gitea_repos` / `list_gitorca_repos`）展示本地镜像仓，不会查询远端实时仓库清单。
-- `sync_mirror`（`v2.0.3` 新增，无旧别名）显式触发本地镜像增量同步与 FTS 索引更新，是唯一会写镜像的工具；受全局同步锁保护并显式上报 `SYNC_BUSY` / `SYNC_DEGRADED`。
-- `bin/mcp-server --dump-schema [--compact]` 纯静态导出 OpenAI/Function Calling 兼容 JSON Schema，不读配置/镜像、不 spawn 子进程。
+- `sync_mirror`（`v2.0.3` 新增，无旧别名）显式触发本地镜像增量同步与 FTS 索引更新，是唯一会修改 Git 裸镜像与 FTS 索引表的工具；受全局同步锁保护并显式上报 `SYNC_BUSY` / `SYNC_DEGRADED` / `PARTIAL_SYNC`。其余四个查询/读取工具均以只读方式访问 Git 对象与 SQLite 索引，不在未建库或只读挂载目录上创建 `state/`（仅当 `<mirror_root>/state` 已存在且可写时，`search_docs` 默认追加本地 `perf-metrics.jsonl` 性能统计，可通过 `GITEA_PERF_LOG=0` 关闭）。
+- `bin/mcp-server --dump-schema [--compact] [--compact-desc]` 纯静态导出 OpenAI/Function Calling 兼容 JSON Schema，不读配置/镜像、不 spawn 子进程。
 
 ## 不会自动发生的操作
 
 - 安装器不会替你决定何时同步远端、何时重载宿主，也不会重启 DSH。
 - `onboarding` 与 `doctor-mcp` 只做检查/打印建议（含只读 SQLite `PRAGMA user_version` 检查）；不修改 profile、建立索引或触发同步。
-- `sync_mirror` 会触发镜像同步与索引更新，是唯一的写操作；不要在循环中使用。`search_code` 不再接受 `sync`。并发调用是安全的（`sync.sh` 全局锁，后到者沿用当前镜像并标注 `SYNC_BUSY`），但每次都会占用并发名额与同步时间。
+- `sync_mirror` 会触发镜像同步与索引更新，是唯一会变更仓库与索引数据的工具；不要在循环中使用。`search_code` 不再接受 `sync`。并发调用是安全的（`sync.sh` 全局锁，后到者沿用当前镜像并标注 `SYNC_BUSY`），但每次都会占用并发名额与同步时间。
 - MCP stdio 探针检查的是单独启动的 server，不等于宿主配置已加载或 GUI 工具已注册。
 
 ## 明确不提供

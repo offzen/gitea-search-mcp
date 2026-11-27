@@ -101,6 +101,7 @@ derive_repo_name() {
 }
 
 IMPORTED=0
+IMPORTED_CSV=""
 for src in "${SOURCES[@]}"; do
   if [[ ! "$src" =~ ^(https?|ssh|git|file):// && ! "$src" =~ ^[^/]+@[^:]+:.+ ]]; then
     if [ ! -e "$src" ]; then
@@ -138,6 +139,7 @@ for src in "${SOURCES[@]}"; do
     git --git-dir="$dest" config gc.autoDetach false >/dev/null 2>&1 || true
   fi
   IMPORTED=$((IMPORTED + 1))
+  IMPORTED_CSV="${IMPORTED_CSV:+${IMPORTED_CSV},}${OWNER}/${repo_name}"
 done
 
 date -u +"%Y-%m-%dT%H:%M:%SZ" > "${MIRROR_ROOT}/last_sync"
@@ -145,7 +147,7 @@ date -u +"%Y-%m-%dT%H:%M:%SZ" > "${MIRROR_ROOT}/last_sync"
 if [ "$RUN_INDEX" -eq 1 ]; then
   echo "[index]  构建 SQLite FTS5 索引 (${MIRROR_ROOT}, owner=${OWNER}) ..."
   GITEA_MIRROR_ROOT="${MIRROR_ROOT}" GITEA_OWNERS="${OWNER}" \
-    python3 "${PROJECT_DIR}/lib/indexer.py" --mirror-root "${MIRROR_ROOT}" -o "${OWNER}" --build
+    python3 "${PROJECT_DIR}/lib/indexer.py" --mirror-root "${MIRROR_ROOT}" -o "${OWNER}" --build --no-global-prune --only-repos "${IMPORTED_CSV}"
 fi
 
 echo ""

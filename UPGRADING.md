@@ -2,6 +2,8 @@
 
 `v2.0+` 将项目从 DeepSeek Harness (DSH) 专属插件演进为**面向任意 MCP 宿主的通用 Gitea / Forgejo / 本地 Git 裸镜像检索引擎**（支持 Claude Desktop、Cursor、Cline、Windsurf、Codex、DSH 等），同时完整继承 `v1.2.3` 的跨平台（Linux / macOS / 原生 Windows）可靠性修复。
 
+> 注（v2.0.4）：从 `v2.0.3` 升级无需改配置、无需重建索引（首次增量 `--reindex` 会自动为 `repo_heads` 补齐每仓 `policy_fp` 列并保持现有默认规则行免重扫）。新增内置 MCP `initialize.instructions`、`sync_mirror({ repo })` 单仓精确同步与多 owner 原生同步、`read_file(line_numbers: true)`、`list_repositories(detail: true)`、`scripts/import-local.sh`、`extras/clients/` 与 `extras/systemd/` 模板，以及可配置的 `GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` / `GITEA_COMPACT_TOOL_DESC` / `GITEA_PERF_LOG`（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。
+
 > 注（v2.0.3）：从 `v2.0.2` 升级无需改配置、无需重建索引；`2.0.2` 因中途失败而卡在 `INDEX_REBUILD_REQUIRED` 的索引（行均为 `owner/repo`）会在下一次增量构建时自愈。需留意的行为变化：`branch` 过滤改为精确匹配（要前缀请写 `main*`）；`search_docs` 的 `repo` 与 `gts --repos` 语义统一；`sync.sh` 新增全局锁（并发时退出码 75 / `SYNC_BUSY`）；新增环境变量 `GITEA_MAX_BLOB_BYTES`、`GITEA_MAX_CHILD_OUTPUT_BYTES`、`GITEA_MAX_CONCURRENCY`、`GITEA_SYNC_TIMEOUT`（见 `docs/OPERATIONS.md`）。
 
 > 注（v2.0.3 行为变化）：`search_code` 不再接受 `sync` 参数，它现在是严格只读工具；需要刷新镜像时先调用新增的 `sync_mirror` 工具（或定时跑 `sync.sh`）。旧调用方仍传 `sync:true` 时不会报错，但不会同步，结果里会带 `SYNC_MOVED` 提示。`tools/list` 因此从 4 个增加到 5 个；若宿主对工具白名单做了固定（例如 Codex `enabled_tools`），请加入 `sync_mirror`。
@@ -33,7 +35,7 @@
 1. **拉取新版本代码并更新依赖**：
    ```bash
    git fetch --tags
-   git checkout v2.0.3
+   git checkout v2.0.4
    npm ci --omit=dev
    python3 -m pip install --force-reinstall '.[fts]'
    ```
@@ -64,10 +66,10 @@
    ```
    *(如存在 `gitea-fts.sqlite-wal` / `gitea-fts.sqlite-shm` 文件，请先确保无正在运行的同步/索引任务，或一并备份。)*
 
-2. **拉取新版本（`v2.0.3`）并重装依赖**：
+2. **拉取新版本（`v2.0.4`）并重装依赖**：
    ```bash
    git fetch --tags
-   git checkout v2.0.3
+   git checkout v2.0.4
    npm ci --omit=dev
    python3 -m pip install --force-reinstall '.[fts]'
    ```
@@ -93,7 +95,7 @@
 ### Step A：零契约变更升级内核（推荐先完成并观察）
 
 - **完全不动** `cordis.patch.yml` 中的 `serverName`、不改已有 Prompt/Skill 中的 `search_gitea*` 名称、不改旧 `GITQ_*` 环境变量；
-- 仅更新代码目录到 `v2.0.3`（若从 `v1.2.2` 升级则按路径 B 重建索引）并重载 DSH；
+- 仅更新代码目录到 `v2.0.4`（若从 `v1.2.2` 升级则按路径 B 重建索引）并重载 DSH；
 - 验证现有任务中的 `search_gitea` / `search_gitea_docs` / `read_gitea_file` / `list_gitea_repos` 均可正常返回（stderr 会打印预期中的废弃提示，不影响工具返回值）。
 
 ### Step B：择机迁移至通用契约（Step A 稳定后再做）

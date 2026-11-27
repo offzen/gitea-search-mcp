@@ -257,3 +257,60 @@ print(json.dumps([bool(ns["valid_ref"](r)) for r in refs]))
     }
   }
 });
+
+test('property: single-line redactSecrets matches Python indexer.redact_secrets_text across 120 randomized inputs', () => {
+  const rng = makeRng(0x204008);
+  const keyNames = ['API_KEY', 'MYSQL_ROOT_PASSWORD', 'client_secret', 'auth_token', 'private_key', 'password', 'token'];
+  const safeValues = ['<YOUR_KEY>', 'changeme', '$SECRET_VAR', '/etc/ssl/certs/ca.crt', '/identity', 'config.api_key', 'password_input', 'next_token()'];
+  const samples = [];
+  for (let i = 0; i < 120; i += 1) {
+    const k = pick(rng, keyNames);
+    const mode = i % 5;
+    if (mode === 0) {
+      samples.push(`${k}=${pick(rng, safeValues)}`);
+    } else if (mode === 1) {
+      const secret = randString(rng, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', 14, 24);
+      samples.push(`"${k}": "${secret}"`);
+    } else if (mode === 2) {
+      const sk = ['sk', 'proj', randString(rng, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', 24, 30)].join('-');
+      samples.push(`中文前缀${sk}尾部说明`);
+    } else if (mode === 3) {
+      const pw = randString(rng, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', 10, 16);
+      samples.push(`DATABASE_URL=postgres://svc:${pw}@db.internal:5432/app`);
+    } else {
+      const bearer = randString(rng, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789._-', 16, 28);
+      samples.push(`Authorization: Bearer ${bearer}`);
+    }
+  }
+
+  const pyScript = `
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+os.environ["GITEA_REDACT_SECRETS"] = "1"
+import indexer
+items = json.loads(sys.stdin.read())
+out = []
+for s in items:
+    txt, cnt, rules = indexer.redact_secrets_text(s)
+    out.append({"text": txt, "count": cnt, "rules": rules})
+print(json.dumps(out))
+`;
+  const proc = spawnSync(PY, ['-c', pyScript, LIB_DIR], {
+    input: JSON.stringify(samples),
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  const pyOut = JSON.parse(proc.stdout);
+
+  for (let i = 0; i < samples.length; i += 1) {
+    const jsRes = redactSecrets(samples[i], { enabled: true });
+    assert.equal(
+      jsRes.text,
+      pyOut[i].text,
+      `redactSecrets text mismatch at #${i} input=${JSON.stringify(samples[i])}: js=${jsRes.text} py=${pyOut[i].text}`,
+    );
+    assert.equal(jsRes.count, pyOut[i].count, `redactSecrets count mismatch at #${i}`);
+    assert.deepEqual(jsRes.rules, pyOut[i].rules, `redactSecrets rules mismatch at #${i}`);
+  }
+});

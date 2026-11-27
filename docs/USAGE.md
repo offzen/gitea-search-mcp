@@ -80,7 +80,7 @@
 
 > **文件大小与行号**：单个文件超过 `GITEA_MAX_BLOB_BYTES`（默认 32 MiB）返回 `FILE_TOO_LARGE`，不会读入内存；「共 N 行」不含结尾换行产生的空行；`offset` 超出末尾或文件为空时返回明确提示而不是空正文。
 >
-> **内置安全护栏**：单次读取受 `GITEA_MAX_READ_BYTES`（默认 60KB，兼容旧 `GITQ_MAX_READ_BYTES`）强约束，超出部分自动截断并附带状态标注。文件路径严格区分大小写，遇路径疑义可先通过 `search_code(mode: "path")` 探路。
+> **内置安全护栏**：单次读取受 `GITEA_MAX_READ_BYTES`（默认 60KB，兼容旧 `GITQ_MAX_READ_BYTES`）强约束，并在字节截断前先对完整行完成凭据脱敏，超出部分自动截断并附带状态标注。文件路径严格区分大小写（若路径包含换行或制表符等控制字符，单行展示头中会以可逆 JSON 字符串表示，调用 `read_file` 时仍传原始路径），遇路径疑义可先通过 `search_code(mode: "path")` 探路。
 
 ---
 
@@ -103,7 +103,7 @@
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `repo` | string | **可选**（`v2.0.4` 新增）。仅定向同步指定仓库（推荐 `"owner/repo"`，单 owner 或本地唯一镜像时可传裸仓名；多个逗号分隔），省去全库遍历；省略则同步全部配置的 `GITEA_OWNERS` |
+| `repo` | string | **可选**（`v2.0.4` 新增）。仅定向同步指定仓库（推荐 `"owner/repo"`，单 owner 或本地唯一镜像时可传裸仓名；多个逗号分隔），Git 拉取与增量 FTS 索引均严格收窄至所解析的精确 `owner/repo`（`--only-repos`），不受其他未同步仓库影响；省略则同步全部配置的 `GITEA_OWNERS` |
 
 > **使用约定与防降级提示**：仅在刚 `git push` 后必须立刻检索到新提交时显式调用一次，切勿放入循环。`config.json` 有意不读取 `gitea.url` / `gitea.token`；若希望 `sync_mirror` 完成全量 API 仓单枚举（避免触发 `⚠️ SYNC_DEGRADED` 回退到 `disk`/`cache`），请在宿主 MCP `env` 中传入 `GITEA_URL`（以及 `GITEA_TOKEN` 或配置 `<mirror_root>/.sync-token` / `GITEA_REMOTE`）。`v2.0.4` 起原生支持多 owner 顺序同步；部分仓失败时返回 `⚠️ PARTIAL_SYNC`，另一轮同步进行中会安全返回 `⚠️ SYNC_BUSY`。
 

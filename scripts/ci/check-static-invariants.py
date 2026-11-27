@@ -117,12 +117,15 @@ def check_invariants() -> list[tuple[str, str]]:
         req_m = re.search(r"^\s*_require_current_index\(", body, re.MULTILINE)
         if not bt_m or not req_m or bt_m.start() > req_m.start():
             fail("INV-07", "lib/indexer.py: search_fts() must set PRAGMA busy_timeout before _require_current_index()")
-        if "contextlib.closing(sqlite3.connect(" not in body:
-            fail("INV-07", "lib/indexer.py: search_fts() must wrap sqlite3.connect() in contextlib.closing()")
+        if "contextlib.closing(sqlite3.connect(" not in body and "contextlib.closing(_connect_readonly_db(" not in body:
+            fail("INV-07", "lib/indexer.py: search_fts() must wrap DB connection in contextlib.closing()")
     for fn_name in ("get_repos_metadata", "get_stats", "inspect_dsh_sessions_health", "run_doctor"):
         m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
-        if not m or "contextlib.closing(sqlite3.connect(" not in m.group(0):
-            fail("INV-07", f"lib/indexer.py: {fn_name}() must wrap sqlite3.connect() in contextlib.closing()")
+        if not m or (
+            "contextlib.closing(sqlite3.connect(" not in m.group(0)
+            and "contextlib.closing(_connect_readonly_db(" not in m.group(0)
+        ):
+            fail("INV-07", f"lib/indexer.py: {fn_name}() must wrap DB connection in contextlib.closing()")
     for helper_rel in ("scripts/doctor-mcp.sh", "scripts/doctor-mcp.ps1"):
         helper_txt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
         if "sqlite3.connect(" in helper_txt and "contextlib.closing(sqlite3.connect(" not in helper_txt:
@@ -260,6 +263,36 @@ def check_invariants() -> list[tuple[str, str]]:
             if not re.search(r"^\s*trap\s+.+\s+INT\b", sh_txt, re.MULTILINE) or not re.search(r"^\s*trap\s+.+\s+TERM\b", sh_txt, re.MULTILINE):
                 fail("INV-18", f"{rel(sh)}: traps EXIT without matching INT/TERM cleanup traps")
 
+    # INV-19 (GS204-#1/#2): lib/indexer.py tracks policy_fp per repo in repo_heads and never wipes file_blobs in _build_index_locked.
+    build_locked_m = re.search(r"def _build_index_locked\([\s\S]*?(?=\ndef |\Z)", indexer_src)
+    if not build_locked_m:
+        fail("INV-19", "lib/indexer.py: unable to locate _build_index_locked()")
+    elif "DELETE FROM file_blobs" in build_locked_m.group(0):
+        fail("INV-19", "lib/indexer.py: _build_index_locked() must not wipe file_blobs before per-repo reconciliation")
+    if "policy_fp TEXT" not in indexer_src or "index_exts_fp" in build_locked_m.group(0) if build_locked_m else True:
+        fail("INV-19", "lib/indexer.py: repo_heads must persist per-repo policy_fp instead of DB-global index_meta fingerprints")
+
+    # INV-20 (GS204-#3): sync.sh and import-local.sh pass exact --only-repos to lib/indexer.py on targeted/imported runs.
+    import_src = (ROOT / "scripts" / "import-local.sh").read_text(encoding="utf-8")
+    if "--only-repos" not in sync_src:
+        fail("INV-20", "scripts/sync.sh: targeted -r sync must scope indexer.py with --only-repos")
+    if "--only-repos" not in import_src or "--no-global-prune" not in import_src:
+        fail("INV-20", "scripts/import-local.sh: local import must invoke indexer.py with --no-global-prune --only-repos")
+
+    # INV-21 (GS204-#5): bin/gts must frame git grep -n -z via _stream_grep_nz, never line-splitting _stream.
+    search_repo_m = re.search(r"def search_repo\([\s\S]*?(?=\ndef |\Z)", gts_src)
+    if not search_repo_m or "_stream_grep_nz(" not in search_repo_m.group(0):
+        fail("INV-21", "bin/gts: search_repo() must frame git grep -n -z with _stream_grep_nz()")
+    content_branch_m = re.search(r'if a\.mode == "content":([\s\S]*?)elif a\.mode == "path":', gts_src)
+    if content_branch_m and "_stream(" in content_branch_m.group(1):
+        fail("INV-21", "bin/gts: content search mode must not split git grep -z output with LF _stream()")
+
+    # INV-22 (GS204-#7): Read-only FTS/metadata entrypoints must not create state/ directories and must use _connect_readonly_db.
+    for fn_name in ("get_repos_metadata", "search_fts", "get_stats", "run_doctor"):
+        m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
+        if not m or "get_db_path(mirror_root, create_dir=False)" not in m.group(0) or "_connect_readonly_db(" not in m.group(0):
+            fail("INV-22", f"lib/indexer.py: {fn_name}() must use get_db_path(..., create_dir=False) and _connect_readonly_db()")
+
     return failures
 
 
@@ -270,7 +303,7 @@ def main() -> int:
             print(f"FAIL [{inv}] {msg}", file=sys.stderr)
         print(f"STATIC_INVARIANTS_FAILED: {len(failures)} violation(s)", file=sys.stderr)
         return 1
-    print(f"STATIC_INVARIANTS_OK: 18/18 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
+    print(f"STATIC_INVARIANTS_OK: 22/22 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
     return 0
 
 

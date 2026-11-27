@@ -87,7 +87,7 @@ exit "${'$'}{R1_INDEX_RC:-42}"
   assert.match(fs.readFileSync(gitCalls, 'utf8'), /remote update --prune/);
   assert.equal(
     fs.readFileSync(pythonCalls, 'utf8').trim(),
-    `${path.join(app, 'scripts')}/../lib/indexer.py --build --no-global-prune`,
+    `${path.join(app, 'scripts')}/../lib/indexer.py --build --no-global-prune --only-repos fixture/demo`,
   );
 
   const status = fs.readFileSync(path.join(state, 'last_status'), 'utf8');
@@ -184,7 +184,7 @@ exit 1
 
   const partial = runCase(['-r', 'demo']);
   assert.equal(partial.result.status, 0, partial.result.stderr);
-  assert.equal(partial.call, `${indexer} --build --no-global-prune`);
+  assert.equal(partial.call, `${indexer} --build --no-global-prune --only-repos fixture/demo`);
 
   const degraded = runCase([], { GITQ_ENUM: 'auto' });
   assert.equal(degraded.result.status, 0, degraded.result.stderr);

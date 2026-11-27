@@ -1274,6 +1274,7 @@ ok=0
 total_repos=0
 sync_status=ok
 failed_repos=""
+target_repos_csv=""
 owners_failed_csv=""
 
 if [ "$MULTI_OWNER" -eq 1 ]; then
@@ -1296,7 +1297,7 @@ if [ "$MULTI_OWNER" -eq 1 ]; then
               [ -e "$_cand_d" ] || continue
               _cand_lc=$(basename "$_cand_d" .git | tr 'A-Z' 'a-z')
               if [ "$_cand_lc" = "$_item_lc" ]; then
-                _mo_only+=("$_item_r")
+                _mo_only+=("$(basename "$_cand_d" .git)")
                 break
               fi
             done
@@ -1306,6 +1307,7 @@ if [ "$MULTI_OWNER" -eq 1 ]; then
       [ "${#_mo_only[@]}" -gt 0 ] || continue
       for _mr in "${_mo_only[@]}"; do
         _child_args+=(-r "$_mr")
+        target_repos_csv="${target_repos_csv:+${target_repos_csv},}${_mo}/${_mr}"
       done
     fi
     _child_out=""
@@ -1368,6 +1370,11 @@ if [ "$MULTI_OWNER" -eq 1 ]; then
   done
   OWNER="$RAW_OWNER"
 else
+  if [ "${#ONLY[@]}" -gt 0 ]; then
+    for _only_r in "${ONLY[@]}"; do
+      target_repos_csv="${target_repos_csv:+${target_repos_csv},}${OWNER}/${_only_r}"
+    done
+  fi
   say "== 同步 $REMOTE:$OWNER —— ${#repos[@]} 个仓，并发 ${JOBS}，目标 $ROOT/$OWNER =="
   total_repos="${#repos[@]}"
   # 2026-10-08：临时文件改 mktemp + trap —— 原先固定写 $ROOT/.sync.out，
@@ -1441,6 +1448,9 @@ if [ -f "$INDEXER" ]; then
   # -r 局部同步、cache/disk 降级或部分仓失败都必须显式 fail closed。
   if [ ${#ONLY[@]} -gt 0 ] || [ "$DEGRADED" -ne 0 ] || [ "$fail" -gt 0 ] || [ "$sync_status" != ok ]; then
     INDEX_ARGS+=(--no-global-prune)
+  fi
+  if [ -n "$target_repos_csv" ]; then
+    INDEX_ARGS+=(--only-repos "$target_repos_csv")
   fi
   if [ -n "$failed_repos" ]; then
     INDEX_ARGS+=(--skip-repos "$failed_repos")

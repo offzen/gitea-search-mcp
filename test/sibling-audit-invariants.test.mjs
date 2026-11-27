@@ -292,14 +292,14 @@ test('SA-07 setup.sh and setup-macos.sh reject uppercase and multi-owner placeho
 });
 
 // ── SA-10: L1 static invariant gate runs clean on repository ──
-test('SA-10 L1 check-static-invariants.py passes all 18 structural invariants', () => {
+test('SA-10 L1 check-static-invariants.py passes all 22 structural invariants', () => {
   const r = spawnSync(PY, [path.join(ROOT, 'scripts', 'ci', 'check-static-invariants.py')], {
     encoding: 'utf8',
     env: cleanEnv,
     timeout: 15000,
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 18\/18/);
+  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 22\/22/);
 });
 
 // ── SA-11: bin/gts path (-p) & files-only (-l) modes use NUL-delimited Git output ──
@@ -411,16 +411,24 @@ test('SA-18 session-export-incremental.py extracts string data.message for assis
 });
 
 // ── SA-19: dsh-session-health.mjs preserves node:sqlite errors instead of masking via sqlite3 ENOENT ──
-test('SA-19 dsh-session-health.mjs preserves real SQLite schema error instead of masking behind sqlite3 fallback', () => {
+test('SA-19 dsh-session-health.mjs preserves real SQLite schema error instead of masking behind sqlite3 fallback', async () => {
+  let hasNodeSqlite = false;
+  try {
+    await import('node:sqlite');
+    hasNodeSqlite = true;
+  } catch {
+    hasNodeSqlite = false;
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa19-'));
   try {
     const dshHome = path.join(tmp, 'dsh');
     fs.mkdirSync(path.join(dshHome, 'sessions'), { recursive: true });
     fs.writeFileSync(path.join(dshHome, 'session-query.sqlite'), 'not a valid sqlite database', 'utf8');
-    // Strip PATH so sqlite3 CLI is unavailable; node:sqlite should report the actual DB error directly.
+    // When node:sqlite is built in (Node 22.5+), point PATH to empty tmp so sqlite3 CLI is guaranteed absent
+    // even when process.execPath lives in /usr/bin alongside /usr/bin/sqlite3.
     const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'dsh-session-health.mjs'), '--check', '--dsh-home', dshHome, '--json'], {
       encoding: 'utf8',
-      env: { ...cleanEnv, PATH: path.dirname(process.execPath) },
+      env: { ...cleanEnv, PATH: hasNodeSqlite ? tmp : cleanEnv.PATH },
       timeout: 15000,
     });
     assert.equal(r.status, 0, r.stderr);

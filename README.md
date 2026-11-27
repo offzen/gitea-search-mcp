@@ -109,7 +109,7 @@ codex mcp list   # 核对；codex mcp get gitea-search 查看详情（env 值会
 | `search_docs` | `search_gitea_docs` / `search_gitorca_docs` | 默认分支 SQLite FTS5 + `jieba` 文档、会话、配置、脚本检索 |
 | `read_file` | `read_gitea_file` / `read_gitorca_file` | 按 `owner/repo`、路径和可选 `ref` 按需切片精读 |
 | `list_repositories` | `list_gitea_repos` / `list_gitorca_repos` | 列出本地已镜像仓库（`owner/repo`） |
-| `sync_mirror` | — | 显式增量同步镜像与索引（唯一会写镜像的工具；其余四个严格只读） |
+| `sync_mirror` | — | 显式增量同步镜像与索引（唯一会写 Git 镜像与 FTS 索引的工具；其余四个不改镜像与索引，支持只读挂载） |
 
 ## 文档导航
 

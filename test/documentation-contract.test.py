@@ -152,6 +152,15 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIn("安装器有意不自动复制", post_install)
         self.assertIn("npm run test:all", contributing)
         self.assertIn("PyYAML", contributing)
+        handoff = self.read("docs/dev/DEVELOPER-HANDOFF.md")
+        boundaries = self.read("docs/BOUNDARIES.md")
+        upgrading = self.read("UPGRADING.md")
+        self.assertNotIn("PR 触发目标目前为 `main` 和 `release/**`", handoff)
+        self.assertIn("policy_fp", handoff)
+        self.assertIn("--only-repos", handoff)
+        self.assertIn("GITEA_PERF_LOG", operations)
+        self.assertIn("GITEA_PERF_LOG=0", boundaries)
+        self.assertIn("v2.0.4", upgrading)
 
     def test_package_python_suites_match_collect_test_counts_inventory(self) -> None:
         pkg = json.loads(self.read("package.json"))

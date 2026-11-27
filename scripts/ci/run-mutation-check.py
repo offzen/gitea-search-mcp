@@ -268,6 +268,55 @@ MUTANTS: tuple[Mutant, ...] = (
         test_cmd=(PY, "scripts/ci/check-static-invariants.py"),
         description="Reintroduce Python 3.9+ str.removeprefix() into Ubuntu 20.04 Python 3.8 runtime path",
     ),
+    # ── GS204 Audit Remediation mutants (GS204-M01..GS204-M06) ──
+    Mutant(
+        id="GS204-M01",
+        rel_path="lib/indexer.py",
+        target="    if not force and head_commit and prev_row and prev_row[0] == head_commit and prev_row[1] == policy_fp:",
+        replacement="    if not force and head_commit and prev_row and prev_row[0] == head_commit:",
+        test_cmd=("node", "--test", "--test-name-pattern=GS204 #1/#2", "test/gs204-audit.test.mjs"),
+        description="Ignore per-repo policy_fp on unchanged-HEAD fast skip in index_repo",
+    ),
+    Mutant(
+        id="GS204-M02",
+        rel_path="lib/indexer.py",
+        target="            if only_set:\n                only_lower = {item.lower() for item in only_set}\n                repos = [r for r in all_r if f\"{owner}/{r}\" in only_set or f\"{owner}/{r}\".lower() in only_lower]",
+        replacement="            if False and only_set:\n                repos = all_r",
+        test_cmd=("node", "--test", "--test-name-pattern=GS204 #3", "test/gs204-audit.test.mjs"),
+        description="Disable exact --only-repos repository scoping during targeted sync indexing",
+    ),
+    Mutant(
+        id="GS204-M03",
+        rel_path="lib/indexer.py",
+        target="    raw, _, _ = redact_secrets_text(raw)",
+        replacement="    raw = _mask_private_key_blocks(raw)",
+        test_cmd=("node", "--test", "--test-name-pattern=GS204 #4", "test/gs204-audit.test.mjs"),
+        description="Skip full-document single-line secret redaction before snippet windowing/highlighting",
+    ),
+    Mutant(
+        id="GS204-M04",
+        rel_path="lib/server.mjs",
+        target="    const fullLineRed = firstCandidateRed || redactSecrets(maskedAllLines[start], { enabled: sec.redactSecrets });\n    redCount += fullLineRed.count;\n    for (const id of fullLineRed.rules) allRules.add(id);\n    const lineBudget = Math.max(1, MAX_READ_BYTES - prefixBytes);\n    body = truncateUtf8(fullLineRed.text, lineBudget).toString('utf8');",
+        replacement="    const lineBudget = Math.max(1, MAX_READ_BYTES - prefixBytes);\n    const rawPrefix = truncateUtf8(maskedAllLines[start], lineBudget).toString('utf8');\n    const lateRed = redactSecrets(rawPrefix, { enabled: sec.redactSecrets });\n    body = lateRed.text;",
+        test_cmd=("node", "--test", "--test-name-pattern=GS204 #4", "test/gs204-audit.test.mjs"),
+        description="Truncate oversized single line before redactSecrets in read_file",
+    ),
+    Mutant(
+        id="GS204-M05",
+        rel_path="bin/gts",
+        target='                out, cap, error = _stream_grep_nz(cmd, oid, per_cap, "grep", ok_rcs=(0, 1))',
+        replacement='                out, cap, error = [split_grep(x, oid) for x in _stream(cmd, per_cap, "grep", ok_rcs=(0, 1))[0]], False, None',
+        test_cmd=(PY, "scripts/ci/check-static-invariants.py"),
+        description="Revert git grep -n -z framing back to LF-splitting _stream()",
+    ),
+    Mutant(
+        id="GS204-M06",
+        rel_path="lib/indexer.py",
+        target="                                hit_cnt = hit_counts.get(c_doc_id, 0)\n                                if hit_cnt >= 2:",
+        replacement="                                hit_cnt = hit_counts.get(c_doc_id, 0)\n                                if hit_cnt >= 1:",
+        test_cmd=("node", "--test", "--test-name-pattern=GS204 #6", "test/gs204-audit.test.mjs"),
+        description="Weaken FTS bounded OR fallback threshold from >=2 matched terms to >=1",
+    ),
 )
 
 

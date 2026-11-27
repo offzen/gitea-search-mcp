@@ -49,21 +49,21 @@ flowchart TD
 | [bin/mcp-server](../../bin/mcp-server) → [src/index.js](../../src/index.js) → [lib/server.mjs](../../lib/server.mjs) | 普通启动走 `startStdioServer`（通过 `initialize` 下发 `SERVER_INSTRUCTIONS`）。导出 schema 单独走 `dumpSchema`（支持 `--compact` 与 `--compact-desc`），读取包版本，有 Node 依赖即可运行。两种模式均使用 `getExposedTools()`。 |
 | [lib/config.mjs](../../lib/config.mjs) 和 [lib/config.py](../../lib/config.py) | 镜像根和 owner 分别按显式参数、环境、配置文件取值。缺省镜像根有平台默认值，owner 必须配置。显式配置文件无效会留下错误。Node 在首次初始化后缓存有效配置。 |
 | [bin/gts](../../bin/gts) 和 [gts_cli.py](../../gts_cli.py) | 前者解析参数、选择仓库、运行 Git 或调用索引器。后者是 Python 安装入口，负责找到随包安装的脚本。调仓库过滤从前者开始，调安装后找不到脚本从后者开始。 |
-| [lib/indexer.py](../../lib/indexer.py) | 拥有 SQLite 表结构、写锁、版本迁移、扩展名/会话路径指纹（`index_meta`）、分词和排序。镜像根下的 `state/gitea-fts.sqlite` 可被多个 owner 共享。 |
-| [scripts/sync.sh](../../scripts/sync.sh) | 枚举远端仓库、更新裸镜像、校验默认 HEAD、触发索引并记录状态。原生支持逗号分隔多 owner（共享同一把全局锁并在末尾统一跑一次增量索引）以及 `-r` 单仓局部同步。 |
-| [lib/security.mjs](../../lib/security.mjs)、[lib/audit.mjs](../../lib/audit.mjs)、[lib/next-actions.mjs](../../lib/next-actions.mjs) | Node 在返回前过滤敏感路径并脱敏，按配置记录审计事件、生成错误提示。索引端也有路径与摘要处理。调整策略时要同时检查 CLI 和 MCP 出口。 |
+| [lib/indexer.py](../../lib/indexer.py) | 拥有 SQLite 表结构、写锁、版本迁移、每仓索引策略指纹（`repo_heads.policy_fp`）、分词、全文前置脱敏和排序。镜像根下的 `state/gitea-fts.sqlite` 可被多个 owner 共享且只读查询路径不创建目录。 |
+| [scripts/sync.sh](../../scripts/sync.sh) | 枚举远端仓库、更新裸镜像、校验默认 HEAD、触发索引并记录状态。原生支持逗号分隔多 owner（共享同一把全局锁并在末尾统一跑一次增量索引）以及 `-r` 单仓局部同步（向索引器传 `--only-repos` 精确限定范围）。 |
+| [lib/security.mjs](../../lib/security.mjs)、[lib/audit.mjs](../../lib/audit.mjs)、[lib/next-actions.mjs](../../lib/next-actions.mjs) | Node 与索引端在截取摘要、高亮或超长行裁剪之前先完成全文/全行敏感内容脱敏与敏感路径过滤，按配置记录审计事件、生成错误提示。调整策略时要同时检查 `lib/security.mjs` 与 `lib/indexer.py` 双端一致性。 |
 
-`createServer` 在 MCP `initialize` 中通告使用准则 `instructions`，并通过 `tools/list` 公开五个标准工具名（设 `GITEA_COMPACT_TOOL_DESC=1` 可切换紧凑工具说明）。`tools/call` 将旧名映射到标准名，把取消信号传给处理函数，再把结果封装成 `content[0].text` 和可选的 `isError`。stdio 的 stdout 专供 JSON-RPC。定位时把协议输出、子进程的 JSON、诊断用的 stderr 分开看。搜索可产生性能记录或可选的审计日志，只有 `sync_mirror` 会通过 MCP 更新 Git 镜像。
+`createServer` 在 MCP `initialize` 中通告使用准则 `instructions`，并通过 `tools/list` 公开五个标准工具名（设 `GITEA_COMPACT_TOOL_DESC=1` 可切换紧凑工具说明）。`tools/call` 将旧名映射到标准名，把取消信号传给处理函数，再把结果封装成 `content[0].text` 和可选的 `isError`。stdio 的 stdout 专供 JSON-RPC。定位时把协议输出、子进程的 JSON、诊断用的 stderr 分开看。当 `<mirror_root>/state` 已存在且可写时，FTS 搜索默认追加本地 `perf-metrics.jsonl`（设 `GITEA_PERF_LOG=0` 可关），MCP 审计日志默认关闭（`GITEA_AUDIT_LOG` 开启），只有 `sync_mirror` 会通过 MCP 更新 Git 镜像与 FTS 索引。
 
 ## 从一次调用追到数据
 
 | 工具 | 调用路径 | 人工审核要确认的行为 |
 |---|---|---|
-| `search_code` | `searchCode → buildSearchArgs → gts → search_repo` | 默认枚举本地 heads，标签需 `include_tags`。先过滤 ref，再用对象 ID（OID）搜索。分支和标签同名时检查完整 ref。两个分支指向同一 OID 时只扫描一次，内容和路径命中仍保留各自的 ref。 |
-| `read_file` | `readFile → resolveRepo → resolveRefOid → git cat-file -s / git show` | 在一次调用内按同一 OID 测大小和读内容，首行返回 `(lines X-Y of Z)`，可选 `line_numbers: true` 输出带 `N→ ` 行号且计入 `MAX_READ_BYTES`。多 owner 同名仓裸名报 `AMBIGUOUS_REPO`。分页从零基行偏移开始，超长单行只给前缀，下一 offset 指向下一行。跨调用要复查同一快照，可显式传提交 OID。 |
-| `search_docs` | `searchDocs → gts -D --json → search_fts` | 查询已索引的默认分支与有效扩展名（安全模板如 `.env.example` 剥后缀入库，`GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` 变更通过指纹触发增量重扫）。`>= 3` 个有效词在 `AND` 零命中时有界回退 `OR`（至少命中 2 个不同词，标注 `partial_or_fallback`）。候选按命中词数、backup 路径、BM25 和 mtime 排序，同仓同 blob 去重，跨仓保留。 |
-| `list_repositories` | `listRepositories → gts --repos [--detail] --json → pick_repos` | 枚举配置 owner 的本地 `<owner>/<repo>.git`；`detail: true` 直接从 SQLite 读取 `default_branch`、`head_sha`、`doc_count`、`last_indexed_at` 与 `stale`（零额外 `git` 子进程）。远端新建仓是否已发现，要看同步枚举来源。 |
-| `sync_mirror` | `syncMirror → gts --sync-only [-r repo] --json → run_sync → sync.sh` | CLI 把解析后的 root、多 owner 列表与可选单仓 `repo` 传给脚本，以本轮 stdout 的 `SYNC_STATUS_RECORD` 生成 JSON，能区分完整成功、`PARTIAL_SYNC`（部分成功部分失败）、`SYNC_BUSY`、`SYNC_DEGRADED` 和彻底失败。 |
+| `search_code` | `searchCode → buildSearchArgs → gts → search_repo` | 默认枚举本地 heads，标签需 `include_tags`。先过滤 ref，再用对象 ID（OID）搜索；内容模式以 `_stream_grep_nz` 按 NUL/LF 严格分帧（支持含换行/制表符路径并在单行文本输出做可逆 JSON 表示）。两个分支指向同一 OID 时只扫描一次，内容和路径命中仍保留各自的 ref。 |
+| `read_file` | `readFile → resolveRepo → resolveRefOid → git cat-file -s / git show` | 在一次调用内按同一 OID 测大小和读内容，首行返回 `(lines X-Y of Z)`，可选 `line_numbers: true` 输出带 `N→ ` 行号且计入 `MAX_READ_BYTES`。先在完整行上完成凭据脱敏再按字节预算分页或裁剪超长单行。多 owner 同名仓裸名报 `AMBIGUOUS_REPO`。跨调用要复查同一快照，可显式传提交 OID。 |
+| `search_docs` | `searchDocs → gts -D --json → search_fts` | 以只读连接查询已索引的默认分支与有效扩展名（安全模板如 `.env.example` 剥后缀入库，`GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` 变更通过每仓 `repo_heads.policy_fp` 触发增量重扫）。`>= 3` 个有效词在 `AND` 零命中时有界回退 `OR`（按 FTS5 真实词项/前缀语义验证至少命中 2 个不同词，标注 `partial_or_fallback`）。全文先脱敏再截摘要和高亮。 |
+| `list_repositories` | `listRepositories → gts --repos [--detail] --json → pick_repos` | 枚举配置 owner 的本地 `<owner>/<repo>.git`；`detail: true` 以只读模式从 SQLite 读取 `default_branch`、`head_sha`、`doc_count`、`last_indexed_at` 与 `stale`（零额外 `git` 子进程，未建库时不创建 `state/`）。远端新建仓是否已发现，要看同步枚举来源。 |
+| `sync_mirror` | `syncMirror → gts --sync-only [-r repo] --json → run_sync → sync.sh` | CLI 把解析后的 root、多 owner 列表与可选单仓 `repo` 传给脚本，脚本对 `-r` 同时以 `--only-repos` 收窄增量索引范围，并以本轮 stdout 的 `SYNC_STATUS_RECORD` 生成 JSON，区分完整成功、`PARTIAL_SYNC`、`SYNC_BUSY`、`SYNC_DEGRADED` 和彻底失败。 |
 
 **代码搜索的退出码要和结果一起读。** CLI 正常命中为 0，普通 Git 搜索干净零命中为 1，显式 repo 筛选后无仓则返回 0 和 `repo_unmatched`。有仓读取失败时返回 2 并在 JSON 中附 `errors`。MCP 对“仍有命中且有结构化仓错误”返回命中并标记 `PARTIAL_RESULT`，无可用命中时报告失败。更改参数转发时保留 `--name=value` 与查询前的 `--`。
 
@@ -77,7 +77,7 @@ flowchart TD
 
 ## 写入、发布与失败恢复
 
-**同步先确定枚举范围，再决定清理权限。** API 分页积累到临时文件，读取终止空页后才接受完整结果。后页拉取失败、无效页、连续重复页或页数超限会使该次 API 枚举失败；脚本再按所选模式尝试其他来源。退到缓存或磁盘时，已知仓仍可刷新，但新仓可能缺席。局部同步、降级、单仓失败或作业计数异常都会向索引器传 `--no-global-prune`。可识别的 fetch、clone、HEAD 失败仓另外进入 `--skip-repos`。[同步阶段测试](../../test/sync-stage6-contract.test.mjs)
+**同步先确定枚举范围，再决定清理权限。** API 分页积累到临时文件，读取终止空页后才接受完整结果。后页拉取失败、无效页、连续重复页或页数超限会使该次 API 枚举失败；脚本再按所选模式尝试其他来源。退到缓存或磁盘时，已知仓仍可刷新，但新仓可能缺席。局部同步、降级、单仓失败或作业计数异常都会向索引器传 `--no-global-prune`；`-r` 局部同步进一步传 `--only-repos` 限定精确 `owner/repo` 集合，可识别的 fetch、clone、HEAD 失败仓另外进入 `--skip-repos`。[同步阶段测试](../../test/sync-stage6-contract.test.mjs)
 
 **Git 更新和索引发布有各自的成功条件。** 镜像可能已收到新提交，而 FTS 仍服务旧快照。先看 `<root>/state/last_status` 的 `sync_scope`、`enum_source`、`degraded`、`sync_status`、`index_status`。如索引失败，再看 `state/index-last.log`。`last_sync` 记录走到收尾的尝试；全范围已知作业成功且索引未报失败时才刷新 `state/last_ok`。缓存降级或索引器缺失而跳过时，也可能刷新该时间戳。同步锁冲突由脚本返回 75，上层显示 `SYNC_BUSY`。[同步状态解析](../../lib/mirror_state.py)
 
@@ -85,7 +85,7 @@ flowchart TD
 
 | 状态 | 发布或恢复行为 |
 |---|---|
-| 增量构建，某仓有文件变化 | `repo_heads` 按 ref 和 commit 跳过整仓（当 `GITEA_INDEX_EXTS` 或 `GITEA_SESSION_PATHS` 指纹变化时先失效 `repo_heads` 触发重扫），`file_blobs` 按路径和 blob 跳过相同内容。有变更时在一个仓的 savepoint 内更新 `docs_fts`、`doc_rowid`、`file_blobs` 和 `repo_heads`。树或 blob 读取失败会保留该仓先前可用数据，其他仓可继续。 |
+| 增量构建，某仓有文件变化或策略指纹变化 | `repo_heads` 按 `(ref, head_commit, policy_fp)` 联合门控跳过未变仓；`GITEA_INDEX_EXTS` 或 `GITEA_SESSION_PATHS` 变化时保留 `file_blobs` 原有清单并在单仓 savepoint 内重分类保留项、差集删除消失项、原子更新 `docs_fts`、`doc_rowid`、`file_blobs` 和 `repo_heads`。树或 blob 读取失败会回滚该仓 savepoint 并保留先前四表 1:1 对齐数据，其他仓可继续。 |
 | 旁路全量构建成功 | 正式库已存在时以 SQLite `backup` 发布，已打开的 WAL 读事务可读完旧快照；正式库尚不存在时关闭工作连接，再用 `os.replace` 发布。 |
 | 旁路构建缺少指定 owner 目录 | 放弃发布并清理旁路库。应先核对挂载和 owner 配置。 |
 | 旁路构建有单仓读取失败 | 若已有可用库则保留它；若没有可用旧库，可发布健康仓的结果，整轮仍以错误结束。下一轮修复输入后可重试。 |
@@ -134,4 +134,4 @@ npm run test:pack
 npm run test:hygiene
 ```
 
-[Linux 工作流](../../.github/workflows/ci.yml)包含指定 Git 2.25.1 的搜索/读取验证，[Windows 工作流](../../.github/workflows/windows-ci.yml)验证原生启动器和进程行为。两者的 PR 触发目标目前为 `main` 和 `release/**`。对 `dev/v2.0.4` 的 PR，审核记录应列出实际执行的命令、平台和跳过项。发行包与发布流程另见[维护者发版手册](RELEASE.md)。
+[GitHub Linux/macOS 工作流](../../.github/workflows/ci.yml)包含指定 Git 2.25.1 的搜索/读取验证，[GitHub Windows 工作流](../../.github/workflows/windows-ci.yml)验证原生启动器和进程行为：两者的自动 `push` / `pull_request` 触发目标均为 `main`（定稿分支如 `release/vX.Y.Z` 通过向 `main` 发起 PR 触发，推送 `v*` tag 时由 [`release.yml`](../../.github/workflows/release.yml) 经 `workflow_call` 在同一 tag SHA 上编排运行）；私有 Forgejo 的 [`gate2` Linux 工作流](../../.gitea/workflows/ci.yml)额外覆盖 `dev/**`、`release/**`、`fix/**` 推送及发往 `main` / `release/**` 的 PR。审核开发分支时应列出实际执行的命令、平台和跳过项。发行包与发布流程另见[维护者发版手册](RELEASE.md)。

@@ -167,12 +167,13 @@ pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
 | `GITEA_MAX_CONCURRENCY` | — | `4`（上限 `64`） | MCP 同时运行的 `gts` / `git` 子进程数，超出排队；取消的请求在排队期即退出（v2.0.3） |
 | `GITEA_SYNC_TIMEOUT` | — | `900`（秒） | `sync_mirror` / `gts --sync` / `gts --sync-only` 中同步脚本的超时；超时后整个进程组被终止（v2.0.3） |
 | `GITEA_READ_DEFAULT_LINES` | `GITQ_READ_DEFAULT_LINES` | `400` | `read_file` 默认返回行数 |
-| `GITEA_REDACT_SECRETS` | — | 开启 | 设 `0`/`false`/`off` 关闭「输出前自动脱敏疑似密钥」（`search_code` / `search_docs` / `read_file` 的返回文本；`lib/security.mjs`） |
+| `GITEA_REDACT_SECRETS` | — | 开启 | 设 `0`/`false`/`off` 关闭「输出前自动脱敏疑似密钥」（`search_code` / `search_docs` / `read_file` 均在截取摘要、关键词高亮或超长行字节裁剪之前对完整上下文执行脱敏；`lib/security.mjs` & `lib/indexer.py`） |
 | `GITEA_BLOCK_SENSITIVE_PATHS` | — | 开启 | 设 `0`/`false`/`off` 关闭敏感路径护栏：默认不索引、不返回 `.env*`、`id_rsa`、`*.pem`/`*.key`、`credentials.json`、`auth.json`、`.aws/credentials`、`.docker/config.json`、`.dockercfg`、`.kube/config`、`kubeconfig`、`.pgpass`、`.htpasswd`、`*.tfstate[.backup]`、归档（`*.tar*`/`*.zip`）等；`*.example`/`*.sample`/`*.template` 模板文件不受影响 |
 | `GITEA_EXCLUDE_REPOS` | — | — | 索引时排除的仓库（逗号分隔，`owner/repo`、裸名子串或 `*` 通配）；用于排除归档/噪声仓，仅影响 FTS 索引，`search_code` 仍可搜 |
-| `GITEA_INDEX_EXTS` | — | 默认文档/配置/脚本集 | 扩展或裁剪 FTS5 索引后缀（默认叠加，如 `+.py,+.ts,-.sql`；以 `=` 开头如 `=.md,.rst` 则替换默认集；变更后下次增量 `--reindex` 自动生效，无需 `--full`） |
-| `GITEA_SESSION_PATHS` | — | `sessions/,session-summaries.md` | 额外识别为 `kind="session"` 的目录名或通配列表（逗号分隔，如 `会话记录,复盘`；以 `=` 开头则替换默认规则） |
+| `GITEA_INDEX_EXTS` | — | 默认文档/配置/脚本集 | 扩展或裁剪 FTS5 索引后缀（默认叠加，如 `+.py,+.ts,-.sql`；以 `=` 开头如 `=.md,.rst` 则替换默认集；变更通过每仓 `repo_heads.policy_fp` 在下次增量 `--reindex` 时按仓原子生效，多组织共享索引互不干扰，无需 `--full`） |
+| `GITEA_SESSION_PATHS` | — | `sessions/,session-summaries.md` | 额外识别为 `kind="session"` 的目录名或通配列表（逗号分隔，如 `会话记录,复盘`；以 `=` 开头则替换默认规则；变更在每仓事务内保留清单重分类并同步清理已删文档） |
 | `GITEA_COMPACT_TOOL_DESC` | — | `0` | 设为 `1` 时 `tools/list` 返回精简版工具描述，为上下文极度敏感的宿主进一步节省工具表 Token |
+| `GITEA_PERF_LOG` | — | 开启（仅当 `state/` 已存在且可写） | 控制 FTS 检索与索引构建的本地 I/O 监测日志：设 `0`/`false`/`off` 关闭写入，或填显式 `.jsonl` 路径；未建库或只读挂载镜像根时自动跳过落盘，绝不创建目录 |
 | `GITEA_AUDIT_LOG` | — | 关闭（空 / `0`） | 可选审计埋点：设 `1`/`auto` 写入用户状态目录按月轮转 JSONL，或填显式 `.jsonl` 路径 |
 | `GITEA_AUDIT_INCLUDE_QUERY` | — | `0`（脱敏） | 设为 `1` 时才在服务端审计日志（`audit-YYYY-MM.jsonl`）和 FTS 性能日志（`state/perf-metrics.jsonl`）中记录截断后的原始 `query`/过滤词；默认两处均不落盘原始查询（审计日志仅记长度与 SHA-256 前 8 位，性能日志仅记 `query_len` 与聚合维度） |
 | `GITEA_AUDIT_CLIENT` / `GITEA_AUDIT_SESSION_ID` | — | 自动识别 | 可选覆写审计日志中的宿主客户端名称与进程会话关联 ID |
@@ -204,7 +205,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
 
 ### 5.1 索引性能与一致性机制
 
-- **高性能增量构建**：每个仓库复用单个常驻 `git cat-file --batch` 管道（`BlobReader`），通过 `head_commit` SHA 变更门控跳过未变动仓库（稳态增量扫描仅需秒级），并用独立 `doc_rowid` B-Tree 表将文档增删改定位压至 $O(\log N)$。升级后若新增了敏感路径排除规则，增量构建会通过 `index_meta.sensitive_filter_version` 自动清理旧库残留行，无需全量重建。
+- **高性能增量构建**：每个仓库复用单个常驻 `git cat-file --batch` 管道（`BlobReader`），通过每仓 `(head_commit, policy_fp)` 联合门控跳过未变动且索引规则未变的仓库（稳态增量扫描仅需秒级，多 owner 共享同一索引库时各自独立收敛规则变更），并用独立 `doc_rowid` B-Tree 表将文档增删改定位压至 $O(\log N)$。升级后若新增了敏感路径排除规则，增量构建会通过 `index_meta.sensitive_filter_version` 自动清理旧库残留行，无需全量重建；只读查询路径均以 SQLite 只读模式（`?mode=ro` / 只读挂载回退 `?immutable=1`）打开索引库，不在未建库目录创建 `state/`。
 - **容错构建（v2.0.3）**：空仓库（零 ref）被跳过并清理其旧索引行；`HEAD` 悬空时回退到第一个本地分支；单仓读取失败只隔离该仓，其余照常索引，整轮结束后以 `INDEX_READ_FAILED: N 个仓索引失败…` 非零退出。`gts --reindex --full` 先写 `gitea-fts.sqlite.new` 再原子替换，失败或被中断时旧索引原样保留、搜索不中断。
 - **四表 1:1 一致性自检**：健康索引满足 `file_blobs == docs_fts == docs_fts_docsize == doc_rowid`。随时可通过 `gts --fts-stats` 或 `gts --doctor --json` 检查；若异常或从 `≤ v1.2.2` 升级触发 `INDEX_REBUILD_REQUIRED`，执行 `gts --reindex --full` 即可全量重建。
 

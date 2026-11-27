@@ -328,16 +328,41 @@ def classify_kind(path_str):
     return "code"
 
 
-def get_db_path(mirror_root):
+def get_db_path(mirror_root, create_dir=True):
     state_dir = os.path.join(mirror_root, "state")
-    os.makedirs(state_dir, exist_ok=True)
+    if create_dir:
+        os.makedirs(state_dir, exist_ok=True)
     return os.path.join(state_dir, "gitea-fts.sqlite")
 
 
-def get_perf_log_path(mirror_root):
+def get_perf_log_path(mirror_root, create_dir=False):
+    custom = (os.environ.get("GITEA_PERF_LOG") or "").strip()
+    if custom and custom.lower() not in ("0", "false", "off", "no", "none", "1", "true", "on", "yes", "auto"):
+        parent = os.path.dirname(os.path.abspath(custom))
+        if create_dir and parent:
+            os.makedirs(parent, exist_ok=True)
+        return custom
     state_dir = os.path.join(mirror_root, "state")
-    os.makedirs(state_dir, exist_ok=True)
+    if create_dir:
+        os.makedirs(state_dir, exist_ok=True)
     return os.path.join(state_dir, "perf-metrics.jsonl")
+
+
+def _perf_log_enabled():
+    raw = (os.environ.get("GITEA_PERF_LOG") or "").strip().lower()
+    return raw not in ("0", "false", "off", "no", "none")
+
+
+def _connect_readonly_db(db_path, timeout=2.0):
+    """Open an existing SQLite index strictly read-only without creating directories or WAL/SHM files on ro mounts."""
+    uri_base = Path(db_path).resolve().as_uri()
+    try:
+        return sqlite3.connect(f"{uri_base}?mode=ro", uri=True, timeout=timeout)
+    except sqlite3.OperationalError:
+        parent = os.path.dirname(os.path.abspath(db_path)) or "."
+        if not os.access(parent, os.W_OK) or not os.access(db_path, os.W_OK):
+            return sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
+        raise
 
 
 def _read_proc_io():
@@ -544,8 +569,13 @@ def record_perf_event(mirror_root, judgment, quiet=False):
         )
         for h in judgment.get("hints", []):
             sys.stderr.write(f"  -> Hint: {h}\n")
+    if not _perf_log_enabled():
+        return judgment
     try:
-        log_path = get_perf_log_path(mirror_root)
+        log_path = get_perf_log_path(mirror_root, create_dir=False)
+        parent_dir = os.path.dirname(os.path.abspath(log_path)) or "."
+        if not os.path.isdir(parent_dir) or not os.access(parent_dir, os.W_OK):
+            return judgment
         line = json.dumps(judgment, ensure_ascii=False) + "\n"
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(line)
@@ -626,6 +656,32 @@ def _index_has_documents(conn):
         return False
 
 
+def _compute_policy_fp(exts):
+    session_pats, session_replace = _session_path_patterns()
+    sess_obj = {"pats": session_pats, "replace": bool(session_replace)}
+    sess_fp = json.dumps(sess_obj, ensure_ascii=False, sort_keys=True)
+    policy_fp = json.dumps(
+        {
+            "exts": sorted(exts),
+            "sess": sess_obj,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return policy_fp, sess_fp
+
+
+def _default_policy_fp():
+    return json.dumps(
+        {
+            "exts": sorted(DEFAULT_EXTS),
+            "sess": {"pats": [], "replace": False},
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+
+
 def init_db(conn, identity_version=INDEX_IDENTITY_VERSION):
     with conn:
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -641,16 +697,30 @@ def init_db(conn, identity_version=INDEX_IDENTITY_VERSION):
                 PRIMARY KEY (repo, ref, path)
             );
         """)
-        # 记录每个仓分支的最新 commit sha，实现毫秒级变更门控
+        # 记录每个仓分支的最新 commit sha 与已应用索引策略指纹，实现毫秒级每仓变更门控
         conn.execute("""
             CREATE TABLE IF NOT EXISTS repo_heads (
                 repo TEXT NOT NULL,
                 ref TEXT NOT NULL,
                 head_commit TEXT NOT NULL,
                 updated_at INTEGER,
+                policy_fp TEXT,
                 PRIMARY KEY (repo, ref)
             );
         """)
+        repo_head_cols = {r[1] for r in conn.execute("PRAGMA table_info(repo_heads)")}
+        if "policy_fp" not in repo_head_cols:
+            conn.execute("ALTER TABLE repo_heads ADD COLUMN policy_fp TEXT")
+            legacy_custom_fp = conn.execute(
+                "SELECT 1 FROM index_meta WHERE key IN ('index_exts_fp', 'session_paths_fp') LIMIT 1"
+            ).fetchone()
+            if legacy_custom_fp:
+                conn.execute("DELETE FROM index_meta WHERE key IN ('index_exts_fp', 'session_paths_fp')")
+            else:
+                conn.execute(
+                    "UPDATE repo_heads SET policy_fp = ? WHERE policy_fp IS NULL",
+                    (_default_policy_fp(),),
+                )
         # 2026-10-22 真实数据压测修复：FTS5 虚表没有 repo/ref/path 索引，
         # `DELETE ... WHERE repo/ref/path` 会全表扫描（每篇新文档都扫一遍全部 body，
         # 2.6 万文件单仓实测 O(n^2)：10 分钟才 1 万篇、300GB+ pread）。
@@ -1038,11 +1108,25 @@ def read_blob(gitdir, blob_sha):
         return None
 
 
-def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
+def _extract_sess_fp_from_policy(raw_policy_fp):
+    if not raw_policy_fp or not isinstance(raw_policy_fp, str):
+        return None
+    try:
+        parsed = json.loads(raw_policy_fp)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or "sess" not in parsed:
+        return None
+    return json.dumps(parsed["sess"], ensure_ascii=False, sort_keys=True)
+
+
+def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False, policy_fp=None, sess_fp=None):
     """Index one bare mirror using canonical owner/repo as its logical identity."""
     if not os.path.isdir(gitdir):
         return 0, 0, 0
     repo = repo_id
+    if policy_fp is None or sess_fp is None:
+        policy_fp, sess_fp = _compute_policy_fp(exts)
 
     ref, head_commit = get_head_ref_and_sha(gitdir)
 
@@ -1063,19 +1147,24 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
             print(f"[{repo}] 空仓库（无任何 ref），已跳过索引")
         return 0, 0, 0
 
-    # 2026-10-22 加固：head_commit 变更门控
-    # 若 commit sha 未改变且不是全量模式，直接跳过 ls-tree，将地板扫描耗时降低 10 倍
+    # 2026-10-22 / 2.0.4 GS204-#1/#2 加固：head_commit + 每仓 policy_fp 联合变更门控
+    # 仅当该仓默认分支 commit sha 与已应用的索引策略指纹均一致且非全量模式时才跳过 ls-tree；
+    # 绝不在进入事务前清空 file_blobs，避免会话分类变更或跨 owner 共享索引时漏删或误跳过。
     cursor = conn.cursor()
-    if not force and head_commit:
-        cursor.execute("SELECT head_commit FROM repo_heads WHERE repo=? AND ref=?", (repo, ref))
-        row = cursor.fetchone()
-        if row and row[0] == head_commit:
-            return 0, 0, 0
+    prev_row = cursor.execute(
+        "SELECT head_commit, policy_fp FROM repo_heads WHERE repo=? AND ref=?",
+        (repo, ref),
+    ).fetchone()
+    if not force and head_commit and prev_row and prev_row[0] == head_commit and prev_row[1] == policy_fp:
+        return 0, 0, 0
+
+    prev_sess_fp = _extract_sess_fp_from_policy(prev_row[1]) if prev_row else None
+    reclassify_all = bool(force or (prev_row is not None and prev_sess_fp != sess_fp))
 
     tree_entries = get_tree_entries(gitdir, head_commit, exts)
     now = int(time.time())
 
-    # 读取已有记录（必须在判空 tree_entries 之前查，防止“删光最后一篇可索引文档”时漏删）
+    # 读取已有记录（必须在判空 tree_entries 之前查，防止“删光最后一篇可索引文档”或规则变化时漏删）
     cursor.execute("SELECT path, blob_sha FROM file_blobs WHERE repo=? AND ref=?", (repo, ref))
     existing = dict(cursor.fetchall())
     stale_refs = [
@@ -1097,15 +1186,15 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
         if head_commit:
             with conn:
                 conn.execute(
-                    "INSERT OR REPLACE INTO repo_heads(repo, ref, head_commit, updated_at) VALUES (?, ?, ?, ?)",
-                    (repo, ref, head_commit, now)
+                    "INSERT OR REPLACE INTO repo_heads(repo, ref, head_commit, updated_at, policy_fp) VALUES (?, ?, ?, ?, ?)",
+                    (repo, ref, head_commit, now, policy_fp)
                 )
         return 0, 0, 0
 
     to_update = []
     unchanged = 0
     for fpath, blob_sha in tree_entries.items():
-        if not force and fpath in existing and existing[fpath] == blob_sha:
+        if not reclassify_all and fpath in existing and existing[fpath] == blob_sha:
             unchanged += 1
         else:
             to_update.append((fpath, blob_sha))
@@ -1117,8 +1206,8 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
         if head_commit:
             with conn:
                 conn.execute(
-                    "INSERT OR REPLACE INTO repo_heads(repo, ref, head_commit, updated_at) VALUES (?, ?, ?, ?)",
-                    (repo, ref, head_commit, now)
+                    "INSERT OR REPLACE INTO repo_heads(repo, ref, head_commit, updated_at, policy_fp) VALUES (?, ?, ?, ?, ?)",
+                    (repo, ref, head_commit, now, policy_fp)
                 )
         return 0, 0, unchanged
 
@@ -1213,8 +1302,8 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
 
         if head_commit:
             conn.execute(
-                "INSERT OR REPLACE INTO repo_heads(repo, ref, head_commit, updated_at) VALUES (?, ?, ?, ?)",
-                (repo, ref, head_commit, now)
+                "INSERT OR REPLACE INTO repo_heads(repo, ref, head_commit, updated_at, policy_fp) VALUES (?, ?, ?, ?, ?)",
+                (repo, ref, head_commit, now, policy_fp)
             )
         conn.execute(f"RELEASE {savepoint}")
     except BaseException:
@@ -1305,7 +1394,7 @@ def _extract_fts_or_parts(raw_query):
     """为长多词查询构造有界 OR 回退表达式（剔除纯语气虚词，保留核心技术词项）。"""
     q = (raw_query or "").strip()
     if not q:
-        return None, []
+        return None, [], []
     prefix_words = set(re.findall(r'([A-Za-z0-9_\u4e00-\u9fff]+)\*', q))
     raw_tokens = pretokenize(q).split()
     or_parts = []
@@ -1325,8 +1414,8 @@ def _extract_fts_or_parts(raw_query):
         or_parts.append(f'"{esc}"*' if is_prefix else f'"{esc}"')
         core_tokens.append(tok)
     if len(or_parts) < 3:
-        return None, core_tokens
-    return ' OR '.join(or_parts), core_tokens
+        return None, [], core_tokens
+    return ' OR '.join(or_parts), or_parts, core_tokens
 
 
 def _delete_indexed_repo(conn, repo_id):
@@ -1381,7 +1470,20 @@ def _prune_vanished_repos(conn, mirror_root, owners, seen_repo_ids, verbose=Fals
     return pruned_repos, pruned_docs
 
 
-def _prune_excluded_repos(conn, owners, exclude_pats, verbose=False):
+def _parse_exact_repo_set(only_repos):
+    """Parse exact canonical owner/repo identities (no substring or glob expansion)."""
+    if not only_repos:
+        return set()
+    items = only_repos.split(",") if isinstance(only_repos, str) else list(only_repos)
+    out = set()
+    for raw_item in items:
+        s = _normalize_repo_pattern(str(raw_item))
+        if s and "/" in s:
+            out.add(s)
+    return out
+
+
+def _prune_excluded_repos(conn, owners, exclude_pats, verbose=False, only_set=None):
     """GITEA_EXCLUDE_REPOS 是显式配置：已建索引的仓一旦命中排除清单，其旧行必须清掉
     （不同于「枚举缺失」——那只是不可信证据，要等目录确实消失才 prune）。移除排除项后下一轮增量会重新纳入。"""
     if not exclude_pats:
@@ -1394,6 +1496,8 @@ def _prune_excluded_repos(conn, owners, exclude_pats, verbose=False):
     }
     pruned_repos = pruned_docs = 0
     for repo_id in sorted(indexed):
+        if only_set is not None and repo_id not in only_set:
+            continue
         owner, sep, _name = repo_id.partition("/")
         if not sep or owner not in owner_scope or not _match_repo_any(repo_id, exclude_pats):
             continue
@@ -1420,7 +1524,7 @@ def _existing_index_is_usable(path):
     if not os.path.exists(path):
         return False
     try:
-        probe = sqlite3.connect(path)
+        probe = _connect_readonly_db(path)
     except sqlite3.Error:
         return False
     try:
@@ -1489,7 +1593,7 @@ def _retain_other_owners(conn, db_path, owners):
 
 
 def build_index(mirror_root, owners=None, repo_filter=None, exts=None, full=False,
-                verbose=True, allow_global_prune=True, skip_repos=None):
+                verbose=True, allow_global_prune=True, skip_repos=None, only_repos=None):
     # 缺 jieba 时默认 fail-closed：若无分词直接建库，中文会被当作整段连续字符写入 FTS5，
     # 且 repo_heads 仍会记录最新 commit sha，后续即使补装 jieba 增量索引也会因 sha 未变而跳过，
     # 造成持久化“伪空索引”。仅当显式设 GITEA_ALLOW_NO_JIEBA=1（兼容旧变量 GITQ_ALLOW_NO_JIEBA=1）时才允许降级建英文索引。
@@ -1500,12 +1604,12 @@ def build_index(mirror_root, owners=None, repo_filter=None, exts=None, full=Fals
         )
 
     effective_exts = resolve_index_exts() if exts is None else set(exts)
-    db_path = get_db_path(mirror_root)
+    db_path = get_db_path(mirror_root, create_dir=True)
 
     with IndexLock(mirror_root):
         # 2.0.3：全量重建先写旁路库 gitea-fts.sqlite.new，成功后原子替换；
         # 中途失败/被杀时旧库原样保留、搜索不中断（旧实现先删库再重建）。
-        atomic_full = bool(full and allow_global_prune and not repo_filter and not skip_repos)
+        atomic_full = bool(full and allow_global_prune and not repo_filter and not only_repos and not skip_repos)
         work_path = db_path + ".new" if atomic_full else db_path
         if atomic_full:
             _remove_db_files(work_path)
@@ -1514,7 +1618,8 @@ def build_index(mirror_root, owners=None, repo_filter=None, exts=None, full=Fals
         try:
             return _build_index_locked(
                 conn, work_path, db_path, atomic_full, mirror_root, owners, repo_filter,
-                effective_exts, full, verbose, allow_global_prune, skip_repos=skip_repos,
+                effective_exts, full, verbose, allow_global_prune,
+                skip_repos=skip_repos, only_repos=only_repos,
             )
         except BaseException:
             try:
@@ -1527,7 +1632,7 @@ def build_index(mirror_root, owners=None, repo_filter=None, exts=None, full=Fals
 
 
 def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owners, repo_filter,
-                        exts, full, verbose, allow_global_prune, skip_repos=None):
+                        exts, full, verbose, allow_global_prune, skip_repos=None, only_repos=None):
     # identity-v1 行已经丢失 owner，不能猜迁移。只有 --full 可替换旧库后建立 v2。
     init_db(conn, identity_version=None)
     try:
@@ -1577,28 +1682,13 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
     t0 = time.time()
     op_name = "index_build" if full else "index_incremental"
     total_mod = 0
-    total_del = _purge_sensitive_index_paths(conn)
-    # 2.0.4：记录索引扩展名与会话目录分类指纹；当用户修改 GITEA_INDEX_EXTS 或 GITEA_SESSION_PATHS 时，
-    # 自动失效受影响 owner 的 repo_heads（会话规则变化时一并失效 file_blobs 以重算 kind），免手工 --full。
-    session_pats, session_replace = _session_path_patterns()
-    exts_fp = json.dumps(sorted(exts), ensure_ascii=False)
-    sess_fp = json.dumps({"pats": session_pats, "replace": session_replace}, ensure_ascii=False, sort_keys=True)
-    is_default_exts = (set(exts) == DEFAULT_EXTS)
-    is_default_sess = (not session_pats and not session_replace)
-    prev_exts_row = conn.execute("SELECT value FROM index_meta WHERE key='index_exts_fp'").fetchone()
-    prev_sess_row = conn.execute("SELECT value FROM index_meta WHERE key='session_paths_fp'").fetchone()
-    exts_changed = (prev_exts_row is not None and prev_exts_row[0] != exts_fp) or (prev_exts_row is None and not is_default_exts)
-    sess_changed = (prev_sess_row is not None and prev_sess_row[0] != sess_fp) or (prev_sess_row is None and not is_default_sess)
-    if (exts_changed or sess_changed) and not full:
-        with conn:
-            for o in owners:
-                prefix = o + "/"
-                conn.execute("DELETE FROM repo_heads WHERE substr(repo, 1, ?) = ?", (len(prefix), prefix))
-                if sess_changed:
-                    conn.execute("DELETE FROM file_blobs WHERE substr(repo, 1, ?) = ?", (len(prefix), prefix))
+    only_set = _parse_exact_repo_set(only_repos)
+    only_owners = {r.partition("/")[0] for r in only_set} if only_set else None
+    total_del = 0 if only_set else _purge_sensitive_index_paths(conn)
+    policy_fp, sess_fp = _compute_policy_fp(exts)
     total_same = 0
     total_repos_scanned = 0
-    prune_trusted = bool(allow_global_prune) and not repo_filter and not skip_repos
+    prune_trusted = bool(allow_global_prune) and not repo_filter and not only_set and not skip_repos
     seen_repo_ids = set()
     failures = []
     missing_owners = []
@@ -1613,6 +1703,8 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
 
     with IoTracker(op_name) as tracker:
         for owner in owners:
+            if only_owners is not None and owner not in only_owners:
+                continue
             mirror_dir = os.path.join(mirror_root, owner)
             if not os.path.isdir(mirror_dir):
                 prune_trusted = False
@@ -1622,7 +1714,10 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
             if exclude_pats:
                 all_r = [r for r in all_r if not _match_repo_any(f"{owner}/{r}", exclude_pats)]
             seen_repo_ids.update(f"{owner}/{r}" for r in all_r)
-            if repo_filter:
+            if only_set:
+                only_lower = {item.lower() for item in only_set}
+                repos = [r for r in all_r if f"{owner}/{r}" in only_set or f"{owner}/{r}".lower() in only_lower]
+            elif repo_filter:
                 pats = [p for p in repo_filter.split(",") if p.strip()]
                 repos = [r for r in all_r if _match_repo_any(f"{owner}/{r}", pats)]
             else:
@@ -1636,7 +1731,8 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
                 gitdir = os.path.join(mirror_dir, r + ".git")
                 try:
                     mod, dele, same = index_repo(
-                        conn, gitdir, repo_id, exts, verbose=verbose, force=full
+                        conn, gitdir, repo_id, exts, verbose=verbose, force=full,
+                        policy_fp=policy_fp, sess_fp=sess_fp,
                     )
                 except IndexReadError as exc:
                     # 2.0.3：单仓读取失败只隔离该仓，其余仓继续索引；整轮结束后统一以非零状态上报。
@@ -1646,8 +1742,8 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
                 total_del += dele
                 total_same += same
 
-        # 显式排除清单：与枚举缺失不同，命中即清理既有行（不受 failures / prune_trusted 影响）。
-        _prune_excluded_repos(conn, owners, exclude_pats, verbose=verbose)
+        # 显式排除清单：与枚举缺失不同，命中即清理既有行（不受 failures / prune_trusted 影响；--only-repos 时仅作用于目标仓）。
+        _prune_excluded_repos(conn, owners, exclude_pats, verbose=verbose, only_set=only_set or None)
 
         # 有失败仓时不做全局 prune：失败不是「仓库已被删除」的证据。
         if prune_trusted and not failures:
@@ -1681,17 +1777,6 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
     # 「用户未完成的上一轮构建」卡死（2.0.2 的 F2）。
     with conn:
         conn.execute(f"PRAGMA user_version={INDEX_IDENTITY_VERSION}")
-        if not failures and not repo_filter and not skip_repos:
-            if is_default_exts:
-                if prev_exts_row is not None:
-                    conn.execute("DELETE FROM index_meta WHERE key='index_exts_fp'")
-            else:
-                conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('index_exts_fp', ?)", (exts_fp,))
-            if is_default_sess:
-                if prev_sess_row is not None:
-                    conn.execute("DELETE FROM index_meta WHERE key='session_paths_fp'")
-            else:
-                conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('session_paths_fp', ?)", (sess_fp,))
 
     if atomic_full:
         if missing_owners:
@@ -1910,31 +1995,228 @@ def _mask_private_key_blocks(raw):
     return "".join(out)
 
 
+_PLACEHOLDER_RE = re.compile(
+    r"^(?:REDACTED|SECRET_REDACTED|\[REDACTED[^\]]*\]|\[[A-Z0-9_:-]*REDACTED[^\]]*\]|<[^>]+>|\$\{?[\w.-]+\}?|\{\{[^}]+\}\}|your[_-]|changeme|placeholder|example|dummy|test[_-]?(?:key|token|secret|pass)|fake[_-]|null|none|true|false|x{6,}|\*{4,}|\.{3,})$",
+    re.I | re.ASCII,
+)
+_ROOT_MOUNT_RE = re.compile(r"^/(?=[a-z_-]{2,16}(?:\.|$))[a-z]{2,}(?:[-_][a-z]+)*(?:\.[a-z]{1,8})?$", re.ASCII)
+_REDACTED_MARKER_RE = re.compile(r"\[SECRET_REDACTED:([A-Za-z0-9_]+)\]")
+_MARKER_RULE_MAP = {
+    "private_key": "private_key_block",
+    "url_password": "url_credentials",
+    "jwt": "jwt_token",
+}
+
+
+def _looks_like_fs_path(trimmed, allow_root_mount):
+    if re.match(r"^(?:\.\.?/|~/|[A-Za-z]:\\)", trimmed, flags=re.ASCII):
+        return True
+    if not trimmed.startswith("/"):
+        return False
+    if "+" in trimmed or "=" in trimmed:
+        return False
+    segments = [seg for seg in trimmed.split("/") if seg]
+    if len(segments) < 2:
+        return bool(allow_root_mount and _ROOT_MOUNT_RE.match(trimmed))
+    first = segments[0]
+    if re.search(r"[A-Z]", first) and re.search(r"[a-z]", first) and re.search(r"[0-9]", first):
+        return False
+    for seg in segments:
+        if (
+            len(seg) >= 12
+            and re.search(r"[A-Z]", seg)
+            and re.search(r"[a-z]", seg)
+            and re.search(r"[0-9]", seg)
+            and not re.match(r"^[A-Z][a-z]+[A-Za-z]*[0-9]{1,4}$", seg, flags=re.ASCII)
+        ):
+            return False
+    return True
+
+
+def _looks_like_placeholder_or_path(val, allow_root_mount=False):
+    if not val:
+        return True
+    trimmed = val.strip(_PEM_WHITESPACE)
+    if not trimmed:
+        return True
+    if _PLACEHOLDER_RE.match(trimmed):
+        return True
+    if _looks_like_fs_path(trimmed, allow_root_mount):
+        return True
+    if re.match(r"^\$[A-Za-z_][A-Za-z0-9_]*$", trimmed, flags=re.ASCII):
+        return True
+    if re.match(r"^\[[A-Z0-9_:-]+\]$", trimmed, flags=re.ASCII):
+        return True
+    return False
+
+
+def _replace_auth_header(m):
+    prefix, secret = m.group(1), m.group(2)
+    if _looks_like_placeholder_or_path(secret, False):
+        return None
+    return f"{prefix}[SECRET_REDACTED:auth_header]"
+
+
+def _replace_url_creds(m):
+    prefix, secret, suffix = m.group(1), m.group(2), m.group(3)
+    if _looks_like_placeholder_or_path(secret, False):
+        return None
+    return f"{prefix}[SECRET_REDACTED:url_password]{suffix}"
+
+
+def _replace_kv_secret(m):
+    prefix = m.group(1)
+    quote = m.group(3)
+    quoted_val = m.group(4)
+    bare_val = m.group(5)
+    secret = quoted_val if quote else bare_val
+    if _looks_like_placeholder_or_path(secret, True):
+        return None
+    if not quote:
+        src = m.string
+        end_pos = m.end()
+        next_ch = src[end_pos] if end_pos < len(src) else ""
+        if next_ch in ("(", "["):
+            return None
+        if re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$", secret, flags=re.ASCII) and not re.search(r"\d", secret):
+            return None
+        if re.match(r"^[a-z]+(?:_[a-z]+)+$", secret, flags=re.ASCII):
+            return None
+        if (
+            re.match(r"^(?:token|pass|pwd|secret)[\"']?\s*[=:]\s*$", prefix, flags=re.I | re.ASCII)
+            and re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", secret, flags=re.ASCII)
+            and not re.search(r"\d", secret)
+        ):
+            return None
+    return f"{prefix}{quote}[SECRET_REDACTED:kv_secret]{quote}" if quote else f"{prefix}[SECRET_REDACTED:kv_secret]"
+
+
+_SINGLE_LINE_REDACT_RULES = (
+    ("private_key_header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.ASCII), lambda _m: "[SECRET_REDACTED:private_key_header]"),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", re.ASCII), lambda _m: "[SECRET_REDACTED:github_token]"),
+    ("gitlab_token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:gitlab_token]"),
+    ("sk_api_key", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:sk_api_key]"),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:aws_access_key]"),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:google_api_key]"),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:slack_token]"),
+    ("telegram_bot_token", re.compile(r"\b\d{8,11}:AA[0-9A-Za-z_-]{33}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:telegram_bot_token]"),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:jwt]"),
+    ("auth_header", re.compile(r"""(Authorization\s*:\s*(?:Bearer|token|Basic)\s+)([^\s'"`<>\\]{8,})""", re.I | re.ASCII), _replace_auth_header),
+    ("url_credentials", re.compile(r"""((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ftp)://[^/\s:@]{1,64}:)([^/\s@]{6,})(@)""", re.I | re.ASCII), _replace_url_creds),
+    (
+        "kv_secret",
+        re.compile(
+            r"""(?<![A-Za-z0-9])((?:[A-Za-z0-9]+[_-])*(api[_-]?key|secret[_-]?access[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|passphrase|passwd|password|pass|pwd|token|secret)["']?\s*[=:]\s*)(?:(["'])([^"'\r\n]{6,})\3|([^\s"'`,;<>}{()[\]\\]{8,}))""",
+            re.I | re.ASCII,
+        ),
+        _replace_kv_secret,
+    ),
+)
+
+
+def redact_secrets_text(raw):
+    """在完整源文本上执行多行私钥块与单行凭据脱敏（先于截取摘要与高亮，对齐 lib/security.mjs）。"""
+    s = "" if raw is None else str(raw)
+    if not s or not _redact_secrets_enabled():
+        return s, 0, []
+    out = _mask_private_key_blocks(s)
+    count = 0
+    rules = []
+    if out != s:
+        count += len(_REDACTED_MARKER_RE.findall(out)) or 1
+        rules.append("private_key_block")
+    for rule_id, rx, repl_fn in _SINGLE_LINE_REDACT_RULES:
+        hit_this = 0
+
+        def _sub(m, _fn=repl_fn):
+            nonlocal hit_this
+            replaced = _fn(m)
+            if replaced is None or replaced == m.group(0):
+                return m.group(0)
+            hit_this += 1
+            return replaced
+
+        out = rx.sub(_sub, out)
+        if hit_this > 0:
+            count += hit_this
+            if rule_id not in rules:
+                rules.append(rule_id)
+    return out, count, rules
+
+
+def _count_redacted_markers(*texts):
+    count = 0
+    rules = []
+    for txt in texts:
+        if not txt:
+            continue
+        for m in _REDACTED_MARKER_RE.finditer(txt):
+            count += 1
+            rid = _MARKER_RULE_MAP.get(m.group(1), m.group(1))
+            if rid not in rules:
+                rules.append(rid)
+    return count, rules
+
+
 def make_snippet(raw, tokens, width=120):
-    """从原文截取命中词附近的片段并加【】高亮（替代 FTS snippet，避免分词空格影响可读性）。"""
+    """先在完整原文上完成密钥脱敏，再折行、截取命中词附近片段并在非脱敏区加【】高亮。"""
     if not raw:
         return ""
-    raw = _mask_private_key_blocks(raw)
+    raw, _, _ = redact_secrets_text(raw)
     text = re.sub(r'[\r\n]+', ' ', raw)
+    marker_spans = [(m.start(), m.end()) for m in _REDACTED_MARKER_RE.finditer(text)]
+
+    def _overlaps_marker(a, b):
+        for ms, me in marker_spans:
+            if a < me and b > ms:
+                return True
+        return False
+
     low = text.lower()
     pos = -1
     hit_tok = ""
     for t in tokens:
         if not t:
             continue
-        i = low.find(t.lower())
-        if i >= 0 and (pos < 0 or i < pos):
-            pos, hit_tok = i, t
+        tl = t.lower()
+        search_from = 0
+        while True:
+            i = low.find(tl, search_from)
+            if i < 0:
+                break
+            if not _overlaps_marker(i, i + len(tl)):
+                if pos < 0 or i < pos:
+                    pos, hit_tok = i, t
+                break
+            search_from = i + 1
     if pos < 0:
-        return text[:width].strip()
+        end0 = min(len(text), width)
+        for ms, me in marker_spans:
+            if ms < end0 < me:
+                end0 = me
+        return text[:end0].strip()
     start = max(0, pos - width // 3)
     end = min(len(text), pos + len(hit_tok) + width)
+    for ms, me in marker_spans:
+        if ms < start < me:
+            start = ms
+        if ms < end < me:
+            end = me
     seg = text[start:end]
-    # 高亮所有命中 token
-    for t in tokens:
-        if not t:
+    # 仅在脱敏占位符之外的文本片段高亮命中 token，避免破坏 [SECRET_REDACTED:...] 标记
+    parts = _REDACTED_MARKER_RE.split(seg)
+    rebuilt = []
+    for idx, chunk in enumerate(parts):
+        if idx % 2 == 1:
+            rebuilt.append(f"[SECRET_REDACTED:{chunk}]")
             continue
-        seg = re.sub(re.escape(t), lambda m: "【" + m.group(0) + "】", seg, count=1, flags=re.IGNORECASE)
+        c = chunk
+        for t in tokens:
+            if not t:
+                continue
+            c = re.sub(re.escape(t), lambda m: "【" + m.group(0) + "】", c, count=1, flags=re.IGNORECASE)
+        rebuilt.append(c)
+    seg = "".join(rebuilt)
     return ("..." if start > 0 else "") + seg.strip() + ("..." if end < len(text) else "")
 
 
@@ -1950,12 +2232,12 @@ def _perf_search_context(raw_query, hits, repo, kind):
 
 def get_repos_metadata(mirror_root, repo_ids=None):
     """用单次只读 SQLite 查询批量返回仓库默认分支、HEAD 短 SHA、索引时间与文档数（零 git 子进程）。"""
-    db_path = get_db_path(mirror_root)
+    db_path = get_db_path(mirror_root, create_dir=False)
     if not os.path.exists(db_path):
         return {"index_exists": False, "repos": {}}
     out = {}
     try:
-        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        with contextlib.closing(_connect_readonly_db(db_path)) as conn:
             conn.execute("PRAGMA busy_timeout=2000;")
             for repo, ref, head_commit, updated_at in conn.execute(
                 "SELECT repo, ref, head_commit, updated_at FROM repo_heads"
@@ -1987,7 +2269,7 @@ def get_repos_metadata(mirror_root, repo_ids=None):
 def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
     """owners：当前宿主有效的 owner 集合。共享 mirror_root 的索引可能含其它 owner 的行，
     传入后查询必须与该集合取交集（与可选 repo 过滤叠加）；None 保持旧行为（不限 owner，仅供直接库调用）。"""
-    db_path = get_db_path(mirror_root)
+    db_path = get_db_path(mirror_root, create_dir=False)
     if not os.path.exists(db_path):
         return {"total": 0, "results": [], "error": "INDEX_NOT_BUILT: 索引尚未建立，请先执行 indexer.py 进行索引。"}
 
@@ -2002,7 +2284,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
         }
 
     try:
-        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        with contextlib.closing(_connect_readonly_db(db_path)) as conn:
             # 2026-10-21 / 2.0.4 SA-03：必须在任何 SQL/PRAGMA 读取（含 _require_current_index）之前
             # 设置 busy_timeout=2000，避免并发写入窗口立即抛 database is locked 并泄漏连接句柄。
             conn.execute("PRAGMA busy_timeout=2000;")
@@ -2032,7 +2314,8 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                     fb.blob_sha AS blob_sha,
                     %s,
                     %s,
-                    CASE WHEN docs_fts.path LIKE 'backup/%%' THEN 1 ELSE 0 END AS is_backup
+                    CASE WHEN docs_fts.path LIKE 'backup/%%' THEN 1 ELSE 0 END AS is_backup,
+                    docs_fts.rowid AS doc_id
                 FROM docs_fts
                 LEFT JOIN file_blobs fb
                   ON fb.repo = docs_fts.repo
@@ -2096,29 +2379,38 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                     except Exception as e:
                         return {"total": 0, "results": [], "error": f"FTS_QUERY_ERROR: FTS 查询错误: {e}"}
 
-                # 2.0.4 C1：严格 AND 返回 0 命中且有效词项 >= 3 时，自动走有界 OR 回退（要求至少命中 >= 2 个不同核心词）
+                # 2.0.4 C1 + GS204-#6：严格 AND 返回 0 命中且有效词项 >= 3 时，自动走有界 OR 回退；
+                # 直接在同一只读快照内按 FTS5 真实词项/前缀语义统计每个候选命中的不同核心词数（杜绝原文子串误计），
+                # 且保留 OperationalError 的 FTS_QUERY_ERROR 报错契约。
                 if not rows:
-                    or_expr, core_tokens = _extract_fts_or_parts(raw_query)
-                    if or_expr and len(core_tokens) >= 3:
+                    or_expr, or_parts, core_tokens = _extract_fts_or_parts(raw_query)
+                    if or_expr and len(or_parts) >= 3:
                         or_params = list(params)
                         or_params[0] = or_expr
                         or_params[-1] = min(max(fetch_n * 2, 60), 500)
                         try:
                             cursor.execute(sql, or_params)
                             cand_rows = cursor.fetchall()
-                        except sqlite3.OperationalError:
-                            cand_rows = []
+                        except sqlite3.OperationalError as exc:
+                            return {"total": 0, "results": [], "error": f"FTS_QUERY_ERROR: FTS 查询错误: {exc}"}
                         if cand_rows:
+                            cand_ids = [int(crow[10]) for crow in cand_rows]
+                            id_placeholders = ",".join("?" * len(cand_ids))
+                            term_sql = f"SELECT rowid FROM docs_fts WHERE docs_fts MATCH ? AND rowid IN ({id_placeholders})"
+                            hit_counts = {}
+                            try:
+                                for part_expr in or_parts:
+                                    for (matched_id,) in cursor.execute(term_sql, [part_expr, *cand_ids]):
+                                        hit_counts[int(matched_id)] = hit_counts.get(int(matched_id), 0) + 1
+                            except sqlite3.OperationalError as exc:
+                                return {"total": 0, "results": [], "error": f"FTS_QUERY_ERROR: FTS 查询错误: {exc}"}
                             scored_rows = []
-                            low_core = [t.lower() for t in core_tokens if t]
                             for crow in cand_rows:
-                                c_repo, c_ref, c_path, c_title, c_snip, c_rank, c_bsha, c_kind, c_mtime, c_bkp = crow
-                                if has_body_raw:
-                                    raw_r = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (c_snip,)).fetchone()
-                                    hay = f"{c_title or ''}\n{(raw_r[0] if raw_r and raw_r[0] else '')}".lower()
-                                else:
-                                    hay = f"{c_title or ''}\n{c_snip or ''}".lower()
-                                hit_cnt = sum(1 for tok in low_core if tok in hay)
+                                c_bkp = crow[9]
+                                c_rank = crow[5]
+                                c_mtime = crow[8]
+                                c_doc_id = int(crow[10])
+                                hit_cnt = hit_counts.get(c_doc_id, 0)
                                 if hit_cnt >= 2:
                                     scored_rows.append((-hit_cnt, c_bkp, c_rank, -(c_mtime or 0), crow))
                             if scored_rows:
@@ -2131,7 +2423,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                 seen_blobs = set()
                 has_more_seen = False
                 q_tokens = [t for t in qtok if t]
-                for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup in rows:
+                for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup, _doc_id in rows:
                     # 内容级去重只在同一仓内折叠副本；相同 blob 出现在不同仓时仍须保留仓身份。
                     if blob_sha:
                         blob_key = (r, blob_sha)
@@ -2142,6 +2434,8 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         # 只需在既有 candidate window 内确认存在下一条唯一结果；不改变 legacy total/page。
                         has_more_seen = True
                         break
+                    raw_title_before = title or ""
+                    safe_title, _, _ = redact_secrets_text(raw_title_before)
                     if has_body_raw:
                         raw_row = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (snip,)).fetchone()
                         snip = raw_row[0] if raw_row else None
@@ -2150,23 +2444,28 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                     elif not has_body_raw and not _redact_secrets_enabled():
                         rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip()
                     else:
-                        # 审计 #5：旧版 FTS 库无 body_raw 列时，SQLite snippet() 缺少多行私钥完整上下文；
-                        # 尝试从本地裸镜像读取完整文件并按整块脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
+                        # 审计 #5：旧版 FTS 库无 body_raw 列时，SQLite snippet() 缺少多行私钥与完整上下文；
+                        # 尝试从本地裸镜像读取完整文件并按全文脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
                         legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
                         if legacy_raw is not None:
                             rendered_snippet = make_snippet(legacy_raw, q_tokens)
                         else:
                             rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
-                    results.append({
+                    red_cnt, red_rules = _count_redacted_markers(safe_title, rendered_snippet) if _redact_secrets_enabled() else (0, [])
+                    rec_item = {
                         "repo": r,
                         "ref": ref,
                         "path": p,
-                        "title": title,
+                        "title": safe_title,
                         "snippet": rendered_snippet,
                         "score": round(rank, 4),
                         "kind": kind_v,
                         "is_backup": bool(is_backup),
-                    })
+                    }
+                    if red_cnt > 0:
+                        rec_item["redacted_count"] = red_cnt
+                        rec_item["redacted_rules"] = red_rules
+                    results.append(rec_item)
     except RuntimeError as exc:
         return {"total": 0, "results": [], "error": str(exc)}
     except sqlite3.Error as exc:
@@ -2201,10 +2500,10 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
 
 
 def get_stats(mirror_root):
-    db_path = get_db_path(mirror_root)
+    db_path = get_db_path(mirror_root, create_dir=False)
     if not os.path.exists(db_path):
         return "索引库不存在。"
-    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+    with contextlib.closing(_connect_readonly_db(db_path)) as conn:
         conn.execute("PRAGMA busy_timeout=2000;")
         cur = conn.cursor()
         cur.execute("SELECT COUNT(*) FROM file_blobs;")
@@ -2223,7 +2522,7 @@ def _percentile(sorted_vals, pct):
 
 
 def get_perf_stats(mirror_root, limit=100, as_json=False):
-    log_path = get_perf_log_path(mirror_root)
+    log_path = get_perf_log_path(mirror_root, create_dir=False)
     events = []
     if os.path.exists(log_path):
         try:
@@ -2411,7 +2710,7 @@ def run_doctor(mirror_root, dsh_home=None, as_json=False):
       3. 检查宿主 DSH 会话格式版本分布 (<v4 预警) 与 session-query.sqlite 状态；
       4. 汇总近期 perf-metrics.jsonl 异常。
     """
-    db_path = get_db_path(mirror_root)
+    db_path = get_db_path(mirror_root, create_dir=False)
     fts_health = {
         "exists": os.path.exists(db_path),
         "db_path": db_path,
@@ -2427,7 +2726,7 @@ def run_doctor(mirror_root, dsh_home=None, as_json=False):
         if os.path.exists(db_path + "-wal"):
             fts_health["wal_mb"] = round(os.path.getsize(db_path + "-wal") / (1024 * 1024), 2)
         try:
-            with contextlib.closing(sqlite3.connect(db_path, timeout=2.0)) as con:
+            with contextlib.closing(_connect_readonly_db(db_path, timeout=2.0)) as con:
                 con.execute("PRAGMA busy_timeout=2000;")
                 c_blobs = con.execute("SELECT COUNT(*) FROM file_blobs").fetchone()[0]
                 c_fts = con.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0]
@@ -2525,6 +2824,10 @@ def main():
         "--skip-repos", default=None,
         help="逗号分隔的本轮同步/校验失败仓（owner/repo 或裸名），跳过索引并保留其旧索引行",
     )
+    parser.add_argument(
+        "--only-repos", default=None,
+        help="逗号分隔的精确 owner/repo 列表（供单仓同步/导入使用，不做子串或通配扩展）",
+    )
     parser.add_argument("--stats", action="store_true", help="查看索引库状态统计")
     parser.add_argument("--perf-stats", action="store_true", help="查看性能与磁盘 I/O 监测统计")
     parser.add_argument("--doctor", action="store_true", help="运行索引与宿主 DSH 会话健康及 I/O 诊断")
@@ -2592,7 +2895,7 @@ def main():
             build_index(
                 mirror_root, owners=owners, repo_filter=args.repo, full=args.full,
                 verbose=True, allow_global_prune=not args.no_global_prune,
-                skip_repos=args.skip_repos,
+                skip_repos=args.skip_repos, only_repos=args.only_repos,
             )
         except (IndexReadError, RuntimeError, ValueError) as exc:
             print(f"indexer: {exc}", file=sys.stderr)

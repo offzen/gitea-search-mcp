@@ -107,10 +107,11 @@ MCP 裸工具名为 `search_code`、`search_docs`、`read_file`、`list_reposito
 
 查看更多：[`OPERATIONS.md`](OPERATIONS.md)、[`USAGE.md`](USAGE.md)、[`TOOL-NAMING.md`](TOOL-NAMING.md)。
 
-## 常见返回与处置（v2.0.3）
+## 常见返回与处置（v2.0.3+）
 
 - `sync.sh` 退出 `75` / 结果里出现 `SYNC_BUSY`：另一轮同步正在进行，属正常让路，稍后重试即可。
 - `sync_mirror` 返回 `SYNC_DEGRADED`：已知仓已同步成功，但本轮枚举回退到了缓存或本地目录；确认宿主 MCP `env` 已提供 `GITEA_URL`（及 Token / SSH 配置）后再试。
+- `sync_mirror` 返回 `PARTIAL_SYNC`：多仓库或多 owner 同步中部分成功、部分失败；已成功仓库可正常检索，按返回尾部日志排查失败仓库或凭据。
 - `search_code` 返回 `SYNC_MOVED`：旧调用方仍传了已移除的 `sync: true`，`search_code` 保持只读未执行同步，改调 `sync_mirror` 即可。
 - 同步日志之外，索引更新的输出在 `<镜像根>/state/index-last.log`；`INDEX_UPDATE_FAILED` 时先看它的末尾。
 - 空仓库（尚无任何提交）不会出现在检索结果中，也不会导致同步或索引失败；首次提交后下一轮自动纳入。
