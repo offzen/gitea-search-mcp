@@ -177,6 +177,12 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIn("GITEA_PERF_LOG", operations)
         self.assertIn("GITEA_PERF_LOG=0", boundaries)
         self.assertIn("v2.0.4", upgrading)
+        changelog = self.read("CHANGELOG.md")
+        self.assertIn('leading-`"` paths reversibly', changelog)
+        self.assertIn("FTS_DB_BUSY:", changelog)
+        self.assertIn('以双引号 `"` 开头', usage)
+        self.assertIn("FTS_DB_BUSY", usage)
+        self.assertIn('以双引号 `"` 开头', upgrading)
 
     def test_package_python_suites_match_collect_test_counts_inventory(self) -> None:
         pkg = json.loads(self.read("package.json"))

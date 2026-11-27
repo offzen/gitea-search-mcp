@@ -861,3 +861,100 @@ test('GPT second-opinion RC3: boundary-clipped secret redaction, username-only U
     assert.equal(trunkHit.total, 1, 're-import must update bare mirror HEAD and index new default branch');
   }
 });
+
+test('SA01-03 audit closure (SA-01..SA-03): get_stats locked/corrupt guard, YAML dash-list redaction parity, and leading-quote display path', { timeout: 45000 }, async (t) => {
+  const secMod = await import('../lib/security.mjs');
+  const srvMod = await import('../lib/server.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-sa0103-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const mirror = path.join(dir, 'mirror');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(mirror, 'acme'), { recursive: true });
+
+  const env = makeEnv(home, dir, {
+    GITEA_MIRROR_ROOT: mirror,
+    GITEA_OWNERS: 'acme',
+    GITEA_ALLOW_NO_JIEBA: '1',
+  });
+
+  // SA-01: unbuilt index exits 0; locked or corrupt/table-less SQLite returns clean FTS_DB_BUSY / FTS_QUERY_ERROR without Python traceback
+  const unbuiltGts = spawnSync(PY, [GTS, '--fts-stats'], { env, encoding: 'utf8' });
+  assert.equal(unbuiltGts.status, 0, unbuiltGts.stderr);
+  assert.match(unbuiltGts.stdout, /索引库不存在/);
+
+  const stateDir = path.join(mirror, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const dbPath = path.join(stateDir, 'gitea-fts.sqlite');
+  fs.writeFileSync(dbPath, 'not a valid sqlite3 database header');
+
+  const corruptGts = spawnSync(PY, [GTS, '--fts-stats'], { env, encoding: 'utf8' });
+  assert.equal(corruptGts.status, 1, 'gts --fts-stats must exit 1 on unreadable/corrupt SQLite index');
+  assert.doesNotMatch(corruptGts.stderr + corruptGts.stdout, /Traceback/);
+  assert.match(corruptGts.stderr, /FTS_QUERY_ERROR:/);
+
+  const corruptIdx = spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '--stats'], { env, encoding: 'utf8' });
+  assert.equal(corruptIdx.status, 1, 'indexer.py --stats must exit 1 on unreadable/corrupt SQLite index');
+  assert.doesNotMatch(corruptIdx.stderr + corruptIdx.stdout, /Traceback/);
+  assert.match(corruptIdx.stderr, /FTS_QUERY_ERROR:/);
+
+  // SA-01 + SA-02 + SA-03 Python & cross-language parity verification
+  const yamlRedactCases = [
+    ['- token: abcdefgh1', '- token: [SECRET_REDACTED:kv_secret]', 1],
+    ['- token: "abcdefgh"', '- token: "[SECRET_REDACTED:kv_secret]"', 1],
+    ['- api_key: abcdefgh', '- api_key: [SECRET_REDACTED:kv_secret]', 1],
+    ['- password: abcdefgh', '- password: [SECRET_REDACTED:kv_secret]', 1],
+    ['  - GITHUB_TOKEN: abcdefgh', '  - GITHUB_TOKEN: [SECRET_REDACTED:kv_secret]', 1],
+    ['- "token": "abcdefgh"', '- "token": "[SECRET_REDACTED:kv_secret]"', 1],
+    // Intentional code-identifier exemption: unprefixed ambiguous key + unquoted pure-alpha identifier without digits
+    ['- token: authToken', '- token: authToken', 0],
+    ['token: authToken', 'token: authToken', 0],
+  ];
+  for (const [input, expected, expCount] of yamlRedactCases) {
+    const r = secMod.redactSecrets(input);
+    assert.equal(r.count, expCount, `JS redactSecrets count mismatch for ${JSON.stringify(input)}`);
+    assert.equal(r.text, expected, `JS redactSecrets output mismatch for ${JSON.stringify(input)}`);
+  }
+
+  // SA-03: leading-quote and control-char display paths encode as reversible JSON strings; inner quotes stay literal
+  assert.equal(srvMod._internal.formatDisplayPath('"leading-quote.md'), '"\\"leading-quote.md"');
+  assert.equal(JSON.parse(srvMod._internal.formatDisplayPath('"leading-quote.md')), '"leading-quote.md');
+  assert.equal(srvMod._internal.formatDisplayPath('docs/inner"quote.md'), 'docs/inner"quote.md');
+
+  const pySaCheck = spawnSync(PY, ['-c', [
+    'import importlib.machinery, importlib.util, json, sqlite3, sys',
+    `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})`,
+    `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'scripts'))})`,
+    'import indexer',
+    `spec_sei = importlib.util.spec_from_file_location("sei_mod", ${JSON.stringify(path.join(ROOT, 'scripts', 'session-export-incremental.py'))})`,
+    'sei_mod = importlib.util.module_from_spec(spec_sei)',
+    'spec_sei.loader.exec_module(sei_mod)',
+    `loader_gts = importlib.machinery.SourceFileLoader("_gts_sa03", ${JSON.stringify(GTS)})`,
+    'spec_gts = importlib.util.spec_from_loader("_gts_sa03", loader_gts)',
+    'gts_mod = importlib.util.module_from_spec(spec_gts)',
+    'loader_gts.exec_module(gts_mod)',
+    // 1) SA-01 locked DB simulation in get_stats()
+    'orig_ro = indexer._connect_readonly_db',
+    'def _raise_locked(*_a, **_kw):',
+    '    raise sqlite3.OperationalError("database is locked")',
+    'indexer._connect_readonly_db = _raise_locked',
+    'try:',
+    `    locked_out = indexer.get_stats(${JSON.stringify(mirror)})`,
+    'finally:',
+    '    indexer._connect_readonly_db = orig_ro',
+    'assert locked_out.startswith("FTS_DB_BUSY:"), f"expected FTS_DB_BUSY prefix, got: {locked_out!r}"',
+    // 2) SA-02 Python indexer + session-export parity on YAML dash-list items
+    `cases = ${JSON.stringify(yamlRedactCases)}`,
+    'for inp, exp_txt, exp_cnt in cases:',
+    '    out, cnt, _ = indexer.redact_secrets_text(inp)',
+    '    assert cnt == exp_cnt and out == exp_txt, f"Python mismatch for {inp!r}: cnt={cnt} out={out!r}"',
+    '    if exp_cnt > 0:',
+    '        sei_out = sei_mod.redact(inp)',
+    '        assert "abcdefgh" not in sei_out, f"session-export leaked YAML dash secret: {sei_out!r}"',
+    // 3) SA-03 Python fmt_display_path parity with JS formatDisplayPath
+    'assert gts_mod.fmt_display_path(\'"leading-quote.md\') == \'"\\\\"leading-quote.md"\'',
+    'assert json.loads(gts_mod.fmt_display_path(\'"leading-quote.md\')) == \'"leading-quote.md\'',
+    'assert gts_mod.fmt_display_path(\'docs/inner"quote.md\') == \'docs/inner"quote.md\'',
+  ].join('\n')], { env, encoding: 'utf8' });
+  assert.equal(pySaCheck.status, 0, pySaCheck.stderr);
+});

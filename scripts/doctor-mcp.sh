@@ -71,8 +71,12 @@ def _open_ro(p):
         wal_nonempty and (shm_exists or not is_root or not parent_ro)
     ):
         c = sqlite3.connect(u + "?immutable=1", uri=True, timeout=2.0)
-        c.execute("PRAGMA schema_version").fetchone()
-        return c
+        try:
+            c.execute("PRAGMA schema_version").fetchone()
+            return c
+        except Exception:
+            c.close()
+            raise
     c = None
     try:
         c = sqlite3.connect(u + "?mode=ro", uri=True, timeout=2.0)
@@ -87,8 +91,12 @@ def _open_ro(p):
             raise
         if "readonly" in low or "read-only" in low or "unable to open database file" in low:
             imm = sqlite3.connect(u + "?immutable=1", uri=True, timeout=2.0)
-            imm.execute("PRAGMA schema_version").fetchone()
-            return imm
+            try:
+                imm.execute("PRAGMA schema_version").fetchone()
+                return imm
+            except Exception:
+                imm.close()
+                raise
         raise
 try:
     with contextlib.closing(_open_ro(db_path)) as con:

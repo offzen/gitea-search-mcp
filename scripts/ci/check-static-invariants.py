@@ -146,7 +146,7 @@ def check_invariants() -> list[tuple[str, str]]:
             fail("INV-07", "lib/indexer.py: search_fts() must set PRAGMA busy_timeout before _require_current_index()")
         if "contextlib.closing(sqlite3.connect(" not in body and "contextlib.closing(_connect_readonly_db(" not in body:
             fail("INV-07", "lib/indexer.py: search_fts() must wrap DB connection in contextlib.closing()")
-    for fn_name in ("get_repos_metadata", "get_stats", "inspect_dsh_sessions_health", "run_doctor"):
+    for fn_name in ("_existing_index_is_usable", "get_repos_metadata", "get_stats", "inspect_dsh_sessions_health", "run_doctor"):
         m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
         if not m or (
             "contextlib.closing(sqlite3.connect(" not in m.group(0)
@@ -362,6 +362,41 @@ def check_invariants() -> list[tuple[str, str]]:
         m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
         if not m or "_connect_readonly_db(" not in m.group(0):
             fail("INV-22", f"lib/indexer.py: {fn_name}() must open SQLite via _connect_readonly_db()")
+    indexer_tree = ast.parse(indexer_src, filename="lib/indexer.py")
+    for fn_node in indexer_tree.body:
+        if not isinstance(fn_node, ast.FunctionDef) or fn_node.name == "_connect_readonly_db":
+            continue
+        has_ro_call = any(
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id == "_connect_readonly_db"
+            for sub in ast.walk(fn_node)
+        )
+        if not has_ro_call:
+            continue
+        guarded = False
+        for try_node in (n for n in ast.walk(fn_node) if isinstance(n, ast.Try)):
+            call_in_try = any(
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "_connect_readonly_db"
+                for stmt in try_node.body
+                for sub in ast.walk(stmt)
+            )
+            if not call_in_try:
+                continue
+            for handler in try_node.handlers:
+                htype_src = ast.unparse(handler.type) if handler.type is not None else "BaseException"
+                if any(tok in htype_src for tok in ("sqlite3.Error", "Exception", "BaseException")):
+                    guarded = True
+                    break
+            if guarded:
+                break
+        if not guarded:
+            fail(
+                "INV-22",
+                f"lib/indexer.py: {fn_node.name}() calls _connect_readonly_db() without catching sqlite3.Error/Exception",
+            )
     for helper_rel in ("scripts/doctor-mcp.sh", "scripts/doctor-mcp.ps1"):
         htxt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
         if "locked" not in htxt or "?immutable=1" not in htxt:

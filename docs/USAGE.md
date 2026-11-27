@@ -80,7 +80,7 @@
 
 > **文件大小与行号**：单个文件超过 `GITEA_MAX_BLOB_BYTES`（默认 32 MiB）返回 `FILE_TOO_LARGE`，不会读入内存；「共 N 行」不含结尾换行产生的空行；`offset` 超出末尾或文件为空时返回明确提示而不是空正文。
 >
-> **内置安全护栏**：单次读取受 `GITEA_MAX_READ_BYTES`（默认 60KB，兼容旧 `GITQ_MAX_READ_BYTES`）强约束，并在字节截断前先对完整行完成凭据脱敏，超出部分自动截断并附带状态标注。文件路径严格区分大小写（若路径包含换行或制表符等控制字符，单行展示头中会以可逆 JSON 字符串表示，调用 `read_file` 时仍传原始路径），遇路径疑义可先通过 `search_code(mode: "path")` 探路。
+> **内置安全护栏**：单次读取受 `GITEA_MAX_READ_BYTES`（默认 60KB，兼容旧 `GITQ_MAX_READ_BYTES`）强约束，并在字节截断前先对完整行完成凭据脱敏，超出部分自动截断并附带状态标注。文件路径严格区分大小写（若路径包含换行、制表符等控制字符或以双引号 `"` 开头，单行展示头中会以可逆 JSON 字符串表示，调用 `read_file` 时仍传原始路径），遇路径疑义可先通过 `search_code(mode: "path")` 探路。
 
 ---
 
@@ -118,7 +118,7 @@
 | `SYNC_BUSY` | 调用 `sync_mirror` 时另一轮同步正在进行，本次未同步 | 结果基于当前镜像（可能略旧）；稍后重试或查看 `state/last_status` |
 | `SYNC_DEGRADED` | `sync_mirror` 更新了已知仓，但枚举降级为缓存/本地目录，未取得完整仓单 | 新创建的仓库可能暂未被发现；检查远端 API/SSH 连通性后再调用 `sync_mirror` |
 | `PARTIAL_SYNC` | `sync_mirror` 部分仓库同步成功、部分仓库或 owner 失败 | 已成功仓库可正常检索；按返回尾部错误排查失败仓或远端权限 |
-| `INDEX_NOT_BUILT` / `FTS_QUERY_ERROR` | FTS5 索引库尚未创建或查询执行异常 | 执行 `gts --reindex` 建库，或用 `gts --doctor` 排查 SQLite 状态 |
+| `INDEX_NOT_BUILT` / `FTS_QUERY_ERROR` / `FTS_DB_BUSY` | FTS5 索引库尚未创建、当前被并发写锁占用或查询/统计读取异常 | 执行 `gts --reindex` 建库，遇短暂写锁稍后重试，或用 `gts --doctor` 排查 SQLite 状态 |
 | `SYNC_MOVED` | 旧调用方向只读 `search_code` 传入了已移除的 `sync: true` 参数 | 本次未同步，仅基于当前镜像检索；需要刷新镜像请改调 `sync_mirror` |
 | `FILE_TOO_LARGE` | `read_file` 目标超过 `GITEA_MAX_BLOB_BYTES` | 用 `search_code` 定位片段；确需读取可调大该变量 |
 | `OUTPUT_TOO_LARGE` | 子进程输出超过 `GITEA_MAX_CHILD_OUTPUT_BYTES`，已终止 | 缩小 query、限定 `repo`、降低 `max_results` |

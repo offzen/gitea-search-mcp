@@ -341,6 +341,14 @@ MUTANTS: tuple[Mutant, ...] = (
         test_cmd=("node", "--test", "--test-name-pattern=GS204 #6|Multi-dim v2.0.4 RC2", "test/gs204-audit.test.mjs"),
         description="Break standalone '*' prefix reattachment after jieba tokenization",
     ),
+    Mutant(
+        id="SA01-M01",
+        rel_path="lib/indexer.py",
+        target="    except (sqlite3.Error, OSError) as exc:\n        if _is_sqlite_locked_error(exc):",
+        replacement="    except () as exc:\n        if _is_sqlite_locked_error(exc):",
+        test_cmd=("node", "--test", "--test-name-pattern=SA01-03 audit closure", "test/gs204-audit.test.mjs"),
+        description="Drop sqlite3.Error/locked handler in get_stats (--fts-stats / --stats)",
+    ),
 )
 
 

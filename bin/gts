@@ -1148,7 +1148,10 @@ def main():
     if a.fts_stats:
         if not indexer:
             die("未找到 indexer 模块，无法查看索引统计")
-        print(indexer.get_stats(ROOT))
+        stats_out = indexer.get_stats(ROOT)
+        if stats_out.startswith(("FTS_DB_BUSY:", "FTS_QUERY_ERROR:")):
+            die(stats_out, code=1)
+        print(stats_out)
         return
 
     if a.repos:

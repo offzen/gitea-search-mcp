@@ -1616,16 +1616,11 @@ def _existing_index_is_usable(path):
     if not os.path.exists(path):
         return False
     try:
-        probe = _connect_readonly_db(path)
-    except sqlite3.Error:
+        with contextlib.closing(_connect_readonly_db(path)) as probe:
+            _require_current_index(probe)
+            return _index_has_documents(probe)
+    except (sqlite3.Error, OSError, Exception):
         return False
-    try:
-        _require_current_index(probe)
-        return _index_has_documents(probe)
-    except Exception:
-        return False
-    finally:
-        probe.close()
 
 
 def _is_sqlite_locked_error(exc):
@@ -2711,14 +2706,19 @@ def get_stats(mirror_root):
     db_path = get_db_path(mirror_root, create_dir=False)
     if not os.path.exists(db_path):
         return "索引库不存在。"
-    with contextlib.closing(_connect_readonly_db(db_path)) as conn:
-        conn.execute("PRAGMA busy_timeout=2000;")
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM file_blobs;")
-        cnt_files = cur.fetchone()[0]
-        cur.execute("SELECT COUNT(DISTINCT repo) FROM file_blobs;")
-        cnt_repos = cur.fetchone()[0]
-    db_size = os.path.getsize(db_path) / (1024 * 1024)
+    try:
+        with contextlib.closing(_connect_readonly_db(db_path)) as conn:
+            conn.execute("PRAGMA busy_timeout=2000;")
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) FROM file_blobs;")
+            cnt_files = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(DISTINCT repo) FROM file_blobs;")
+            cnt_repos = cur.fetchone()[0]
+        db_size = os.path.getsize(db_path) / (1024 * 1024)
+    except (sqlite3.Error, OSError) as exc:
+        if _is_sqlite_locked_error(exc):
+            return f"FTS_DB_BUSY: 索引库当前被占用/锁住，请稍后重试 ({exc})"
+        return f"FTS_QUERY_ERROR: 索引库状态读取异常: {exc}"
     return f"索引库状态: 共索引 {cnt_repos} 个仓库, {cnt_files} 篇文档 | 库文件大小: {db_size:.2f} MB"
 
 
@@ -3082,7 +3082,11 @@ def main():
         return
 
     if args.stats:
-        print(get_stats(mirror_root))
+        stats_out = get_stats(mirror_root)
+        if stats_out.startswith(("FTS_DB_BUSY:", "FTS_QUERY_ERROR:")):
+            print(f"错误: {stats_out}", file=sys.stderr)
+            sys.exit(1)
+        print(stats_out)
         return
 
     if args.query:

@@ -59,7 +59,7 @@ flowchart TD
 
 | 工具 | 调用路径 | 人工审核要确认的行为 |
 |---|---|---|
-| `search_code` | `searchCode → buildSearchArgs → gts → search_repo` | 默认枚举本地 heads，标签需 `include_tags`。先过滤 ref，再用对象 ID（OID）搜索；内容模式以 `_stream_grep_nz` 按 NUL/LF 严格分帧（支持含换行/制表符路径并在单行文本输出做可逆 JSON 表示）。两个分支指向同一 OID 时只扫描一次，内容和路径命中仍保留各自的 ref。 |
+| `search_code` | `searchCode → buildSearchArgs → gts → search_repo` | 默认枚举本地 heads，标签需 `include_tags`。先过滤 ref，再用对象 ID（OID）搜索；内容模式以 `_stream_grep_nz` 按 NUL/LF 严格分帧（支持含换行/制表符路径，并对含控制字符或以 `"` 开头的路径在单行文本输出做可逆 JSON 表示）。两个分支指向同一 OID 时只扫描一次，内容和路径命中仍保留各自的 ref。 |
 | `read_file` | `readFile → resolveRepo → resolveRefOid → git cat-file -s / git show` | 在一次调用内按同一 OID 测大小和读内容，首行返回 `(lines X-Y of Z)`，可选 `line_numbers: true` 输出带 `N→ ` 行号且计入 `MAX_READ_BYTES`。先在完整行上完成凭据脱敏再按字节预算分页或裁剪超长单行。多 owner 同名仓裸名报 `AMBIGUOUS_REPO`。跨调用要复查同一快照，可显式传提交 OID。 |
 | `search_docs` | `searchDocs → gts -D --json → search_fts` | 以只读连接查询已索引的默认分支与有效扩展名（安全模板如 `.env.example` 剥后缀入库，`GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` 变更通过每仓 `repo_heads.policy_fp` 触发增量重扫）。`>= 3` 个有效词在 `AND` 零命中时有界回退 `OR`（按 FTS5 真实词项/前缀语义验证至少命中 2 个不同词，标注 `partial_or_fallback`）。全文先脱敏再截摘要和高亮。 |
 | `list_repositories` | `listRepositories → gts --repos [--detail] --json → pick_repos` | 枚举配置 owner 的本地 `<owner>/<repo>.git`；`detail: true` 以只读模式从 SQLite 读取 `default_branch`、`head_sha`、`doc_count`、`last_indexed_at` 与 `stale`（零额外 `git` 子进程，未建库时不创建 `state/`）。远端新建仓是否已发现，要看同步枚举来源。 |

@@ -2,7 +2,7 @@
 
 `v2.0+` 将项目从 DeepSeek Harness (DSH) 专属插件演进为**面向任意 MCP 宿主的通用 Gitea / Forgejo / 本地 Git 裸镜像检索引擎**（支持 Claude Desktop、Cursor、Cline、Windsurf、Codex、DSH 等），同时完整继承 `v1.2.3` 的跨平台（Linux / macOS / 原生 Windows）可靠性修复。
 
-> 注（v2.0.4）：从 `v2.0.3` 升级无需改配置、无需 `--full` 全量重建索引（首次增量 `--reindex` 会自动为 `repo_heads` 补齐每仓 `policy_fp` 列并增量纳入新增 `.env.example` / `*.sample` 等配置模板，既有未变文档按 `blob_sha` 免重读）。新增内置 MCP `initialize.instructions`、`sync_mirror({ repo })` 单仓精确同步与多 owner 原生同步、`read_file(line_numbers: true)`、`list_repositories(detail: true)`、`scripts/import-local.sh`、`extras/clients/` 与 `extras/systemd/` 模板，以及可配置的 `GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` / `GITEA_COMPACT_TOOL_DESC` / `GITEA_PERF_LOG`（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。
+> 注（v2.0.4）：从 `v2.0.3` 升级无需改配置、无需 `--full` 全量重建索引（首次增量 `--reindex` 会自动为 `repo_heads` 补齐每仓 `policy_fp` 列并增量纳入新增 `.env.example` / `*.sample` 等配置模板，既有未变文档按 `blob_sha` 免重读）。新增内置 MCP `initialize.instructions`、`sync_mirror({ repo })` 单仓精确同步与多 owner 原生同步、`read_file(line_numbers: true)`、`list_repositories(detail: true)`、`scripts/import-local.sh`、`extras/clients/` 与 `extras/systemd/` 模板，以及可配置的 `GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` / `GITEA_COMPACT_TOOL_DESC` / `GITEA_PERF_LOG`；单行文本输出中若路径含控制字符或以双引号 `"` 开头，统一以可逆 JSON 字符串表示以消除转义歧义（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。
 
 > 注（v2.0.3）：从 `v2.0.2` 升级无需改配置、无需重建索引；`2.0.2` 因中途失败而卡在 `INDEX_REBUILD_REQUIRED` 的索引（行均为 `owner/repo`）会在下一次增量构建时自愈。需留意的行为变化：`branch` 过滤改为精确匹配（要前缀请写 `main*`）；`search_docs` 的 `repo` 与 `gts --repos` 语义统一；`sync.sh` 新增全局锁（并发时退出码 75 / `SYNC_BUSY`）；新增环境变量 `GITEA_MAX_BLOB_BYTES`、`GITEA_MAX_CHILD_OUTPUT_BYTES`、`GITEA_MAX_CONCURRENCY`、`GITEA_SYNC_TIMEOUT`（见 `docs/OPERATIONS.md`）。
 
