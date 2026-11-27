@@ -76,7 +76,7 @@ jobs:
           set -euo pipefail
           git clone -q --depth 1 --branch v2.25.1 https://github.com/git/git.git "$RUNNER_TEMP/git225"
           test "$(git -C "$RUNNER_TEMP/git225" rev-parse HEAD)" = c522f061d551c9bb8684a7c3859b2ece4499b56b
-          make -s -C "$RUNNER_TEMP/git225" -j2 NO_GETTEXT=1 NO_TCLTK=1 NO_OPENSSL=1 NO_CURL=1 NO_PERL=1 git
+          make -s -C "$RUNNER_TEMP/git225" -j2 CFLAGS='-std=gnu11 -O2' NO_GETTEXT=1 NO_TCLTK=1 NO_OPENSSL=1 NO_CURL=1 NO_PERL=1 git
           export PATH="$RUNNER_TEMP/git225:$PATH"
           test "$(git --version)" = "git version 2.25.1"
           node --test --test-name-pattern='v2.0.4 search' test/audit-203-core.test.mjs

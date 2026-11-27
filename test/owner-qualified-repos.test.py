@@ -81,6 +81,7 @@ class OwnerQualifiedReposTest(unittest.TestCase):
         self.gts("--owners", "team", "--reindex", "--full")
         self.assertEqual(db.execute("SELECT repo, body FROM docs_fts ORDER BY repo").fetchall(), old)
         db.rollback()
+        db.close()
         self.assertEqual(json.loads(self.gts("--owners", "other", "-D", "--json", "beta_unique").stdout)["total"], 1)
         self.assertEqual(json.loads(self.gts("--owners", "team", "-D", "--json", "brandnewmarker").stdout)["total"], 1)
         failed = self.gts("--owners", "team,missing", "--reindex", "--full", check=False)
