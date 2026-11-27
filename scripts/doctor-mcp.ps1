@@ -86,31 +86,55 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 db_path = pathlib.Path(os.path.expanduser(sys.argv[1])).resolve()
+def _snap_sigs(db_p, wal_p):
+    st_db = os.stat(db_p)
+    db_sig = (st_db.st_ino, st_db.st_size, getattr(st_db, 'st_mtime_ns', int(st_db.st_mtime * 1e9)))
+    try:
+        st_w = os.stat(wal_p)
+    except FileNotFoundError:
+        return db_sig, ('absent', 0, 0)
+    except OSError as exc:
+        raise sqlite3.OperationalError(f'FTS_WAL_UNCHECKPOINTED: unverifiable -wal ({exc})') from exc
+    if st_w.st_size != 0:
+        raise sqlite3.OperationalError('FTS_WAL_UNCHECKPOINTED: non-empty -wal on read-only mount without -shm')
+    return db_sig, ('empty', st_w.st_ino, getattr(st_w, 'st_mtime_ns', int(st_w.st_mtime * 1e9)))
+class _ImmCur:
+    def __init__(self, cur, v):
+        self._c, self._v = cur, v
+    def fetchone(self):
+        r = self._c.fetchone(); self._v(); return r
+    def fetchall(self):
+        r = self._c.fetchall(); self._v(); return r
+class _ImmCon:
+    def __init__(self, con, v):
+        self._c, self._v = con, v
+    def execute(self, *a, **kw):
+        self._v(); cur = self._c.execute(*a, **kw); self._v(); return _ImmCur(cur, self._v)
+    def close(self):
+        return self._c.close()
+def _open_imm(u, p, wal):
+    sig0 = _snap_sigs(p, wal)
+    def _v():
+        if _snap_sigs(p, wal) != sig0:
+            raise sqlite3.OperationalError('FTS_WAL_UNCHECKPOINTED: concurrent write or -wal mutation during immutable read')
+    imm = sqlite3.connect(u + '?immutable=1', uri=True, timeout=2.0)
+    try:
+        imm.execute('PRAGMA schema_version').fetchone()
+        _v()
+        return _ImmCon(imm, _v)
+    except Exception:
+        imm.close()
+        raise
 def _open_ro(p):
     u = p.as_uri()
     wal = pathlib.Path(str(p) + '-wal')
     shm = pathlib.Path(str(p) + '-shm')
     try:
         parent_ro = (os.stat(p.parent).st_mode & 0o222) == 0
-        ro_bits = (os.stat(p).st_mode & 0o222) == 0 or parent_ro
-        wal_nonempty = wal.is_file() and wal.stat().st_size > 0
-        shm_exists = shm.is_file()
     except OSError:
         parent_ro = False
-        ro_bits = False
-        wal_nonempty = False
-        shm_exists = False
-    is_root = getattr(os, 'geteuid', lambda: -1)() == 0
-    if (ro_bits or not os.access(p.parent, os.W_OK) or not os.access(p, os.W_OK)) and not (
-        wal_nonempty and (shm_exists or not is_root or not parent_ro)
-    ):
-        c = sqlite3.connect(u + '?immutable=1', uri=True, timeout=2.0)
-        try:
-            c.execute('PRAGMA schema_version').fetchone()
-            return c
-        except Exception:
-            c.close()
-            raise
+    if (parent_ro or not os.access(p.parent, os.W_OK)) and not shm.exists():
+        return _open_imm(u, p, wal)
     c = None
     try:
         c = sqlite3.connect(u + '?mode=ro', uri=True, timeout=2.0)
@@ -124,20 +148,20 @@ def _open_ro(p):
         if 'locked' in low or 'busy' in low:
             raise
         if 'readonly' in low or 'read-only' in low or 'unable to open database file' in low:
-            imm = sqlite3.connect(u + '?immutable=1', uri=True, timeout=2.0)
-            try:
-                imm.execute('PRAGMA schema_version').fetchone()
-                return imm
-            except Exception:
-                imm.close()
-                raise
+            return _open_imm(u, p, wal)
+        raise
+    except Exception:
+        if c is not None:
+            c.close()
         raise
 try:
     with contextlib.closing(_open_ro(db_path)) as con:
         version = int(con.execute('PRAGMA user_version').fetchone()[0])
         try:
             has_docs = con.execute('SELECT 1 FROM docs_fts LIMIT 1').fetchone() is not None
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as _oe:
+            if 'FTS_WAL_UNCHECKPOINTED' in str(_oe) or 'locked' in str(_oe).lower() or 'busy' in str(_oe).lower():
+                raise
             has_docs = False
         inferred_v2 = False
         if version == 0 and has_docs:
@@ -146,8 +170,11 @@ try:
                     'SELECT repo FROM doc_rowid UNION SELECT repo FROM file_blobs UNION SELECT repo FROM repo_heads'
                 ).fetchall()
                 inferred_v2 = bool(rows) and all('/' in (r[0] or '') for r in rows)
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as _oe:
+                if 'FTS_WAL_UNCHECKPOINTED' in str(_oe) or 'locked' in str(_oe).lower() or 'busy' in str(_oe).lower():
+                    raise
                 inferred_v2 = False
+        con.execute('PRAGMA schema_version').fetchone()
     if version != 2 and has_docs and not inferred_v2:
         print(f'WARN: SQLite FTS5 index {db_path} has PRAGMA user_version={version} (expected 2); 需执行一次全量重建：gts --reindex --full')
     else:

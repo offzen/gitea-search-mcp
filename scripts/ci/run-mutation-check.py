@@ -12,6 +12,7 @@ import argparse
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -349,7 +350,242 @@ MUTANTS: tuple[Mutant, ...] = (
         test_cmd=("node", "--test", "--test-name-pattern=SA01-03 audit closure", "test/gs204-audit.test.mjs"),
         description="Drop sqlite3.Error/locked handler in get_stats (--fts-stats / --stats)",
     ),
+    Mutant(
+        id="RC4-M01",
+        rel_path="lib/indexer.py",
+        target="        self.last_truncated = was_truncated",
+        replacement="        self.last_truncated = False",
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Drop explicit truncation marker on >500 KiB blobs in BlobReader.read()",
+    ),
+    Mutant(
+        id="RC4-M02",
+        rel_path="lib/server.mjs",
+        target="    if (typeof a.repo !== 'string') {",
+        replacement="    if (false && typeof a.repo !== 'string') {",
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Allow non-string sync_mirror({ repo: false/null/0 }) to bypass INVALID_REPO guard",
+    ),
+    Mutant(
+        id="RC4-M03",
+        rel_path="bin/gts",
+        target='            if is_clipped:\n                rec["clipped"] = True\n                if oid:',
+        replacement='            if False and is_clipped:\n                rec["clipped"] = True\n                if oid:',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Drop clipped marker and commit_oid on >64 KiB commit subjects in fmt_json()",
+    ),
+    Mutant(
+        id="RC8-M01",
+        rel_path="lib/indexer.py",
+        target="                        verified_complete = (not explicit_trunc) and _body_matches_blob_oid(clean_snip, blob_sha)",
+        replacement="                        verified_complete = (not explicit_trunc) and (len(clean_snip.encode(\"utf-8\")) < MAX_FILE_BYTES - 4)",
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Revert legacy FTS blob OID completeness verification back to MAX_FILE_BYTES - 4 byte-length heuristic",
+    ),
+    Mutant(
+        id="RC8-M02",
+        rel_path="scripts/sync.sh",
+        target='      if ! _restore_mirror_refs "$d" "$local_refs_snap" "$prev_sym_head" "$prev_head_oid"; then\n        _safe_fetch_out="${_safe_fetch_out};ROLLBACK_FAILED"\n      fi',
+        replacement="      true",
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Skip pre-fetch ref snapshot rollback when non-atomic remote update --prune fails",
+    ),
+    Mutant(
+        id="RC9-M01",
+        rel_path="scripts/sync.sh",
+        target='      git --git-dir="$gitdir" symbolic-ref "$snap_ref" "$snap_sym" >/dev/null 2>&1 || rb_rc=1',
+        replacement='      true',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Drop symbolic-ref restoration during sync.sh failed-fetch rollback",
+    ),
+    Mutant(
+        id="RC18-M01",
+        rel_path="scripts/import-local.sh",
+        target='    _IMP_TXN_MODE="update"',
+        replacement='    _IMP_TXN_MODE=""',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Disable SIGTERM/SIGINT config+ref rollback transaction in import-local.sh",
+    ),
+    Mutant(
+        id="RC18-M02",
+        rel_path="scripts/sync.sh",
+        target='    _SYNC_TXN_MODE="fetch"',
+        replacement='    _SYNC_TXN_MODE=""',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Disable SIGTERM/SIGINT ref rollback transaction in sync.sh worker",
+    ),
+    Mutant(
+        id="RC19-M01",
+        rel_path="lib/server.mjs",
+        target="    gracefulCancelMs: 3500,",
+        replacement="    gracefulCancelMs: 0,",
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Revert MCP sync_mirror cancellation back to immediate SIGKILL (bypassing sync.sh rollback trap)",
+    ),
+    Mutant(
+        id="RC19-M02",
+        rel_path="scripts/sync.sh",
+        target='    _SYNC_TXN_MODE="clone"',
+        replacement='    _SYNC_TXN_MODE=""',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Disable post-clone SIGTERM unverified bare directory cleanup in sync.sh worker",
+    ),
+    Mutant(
+        id="RC20-M01",
+        rel_path="scripts/sync.sh",
+        target='  if [ ! -d "$d" ] && { [ -e "$d" ] || [ -L "$d" ]; }; then',
+        replacement='  if false; then',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Bypass pre-existing non-directory guard before sync.sh clone",
+    ),
+    Mutant(
+        id="RC20-M02",
+        rel_path="scripts/import-local.sh",
+        target='  if [ ! -d "$dest" ] && { [ -e "$dest" ] || [ -L "$dest" ]; }; then',
+        replacement='  if false; then',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Bypass pre-existing non-directory guard before import-local.sh clone",
+    ),
+    Mutant(
+        id="RC21-M01",
+        rel_path="scripts/sync.sh",
+        target='        if ! _publish_staged_clone "$clone_dest" "$d"; then',
+        replacement='        if ! mv "$clone_dest" "$d" 2>/dev/null; then',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Revert sync.sh clone publication back to directory-descending mv",
+    ),
+    Mutant(
+        id="RC21-M02",
+        rel_path="scripts/import-local.sh",
+        target='    if ! _publish_staged_clone "$clone_dest" "$dest"; then',
+        replacement='    if ! mv "$clone_dest" "$dest" 2>/dev/null; then',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Revert import-local.sh clone publication back to directory-descending mv",
+    ),
+    Mutant(
+        id="RC22-M01",
+        rel_path="scripts/sync.sh",
+        target='  mv -n -T "$src" "$dst" 2>/dev/null || true\n  if [ ! -e "$src" ] && [ ! -L "$src" ]; then\n    dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)\n    if [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then',
+        replacement='  mv -n -T "$src" "$dst" 2>/dev/null || true\n  if [ ! -e "$src" ] && [ ! -L "$src" ]; then\n    if [ ! -e "$dst/$base" ] && [ -d "$dst" ]; then',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Replace inode identity verification with filename check that falsely rejects GIT_TEMPLATE_DIR/repo.tmp",
+    ),
 )
+
+
+_TAP_NOT_OK_RE = re.compile(r"^([ \t]*)not ok \d+(?: - (.*))?$")
+_TAP_FILE_TITLE_RE = re.compile(r"^(?:\S+[/\\])?test[/\\]\S+\.m?js$")
+_TAP_SCALAR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*?)\s*$")
+
+
+def _parse_tap_failed_cases(stdout: str) -> list[dict[str, str]]:
+    lines = (stdout or "").splitlines()
+    cases: list[dict[str, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = _TAP_NOT_OK_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        indent = m.group(1)
+        title = (m.group(2) or "").strip()
+        fields: dict[str, str] = {"title": title}
+        i += 1
+        yaml_start = f"{indent}  ---"
+        yaml_end = f"{indent}  ..."
+        key_prefix = f"{indent}  "
+        if i < n and lines[i].rstrip("\r") == yaml_start:
+            i += 1
+            while i < n and lines[i].rstrip("\r") != yaml_end:
+                raw_ln = lines[i].rstrip("\r")
+                if raw_ln.startswith(key_prefix) and (
+                    len(raw_ln) == len(key_prefix) or raw_ln[len(key_prefix)] not in (" ", "\t")
+                ):
+                    km = _TAP_SCALAR_RE.match(raw_ln[len(key_prefix):])
+                    if km:
+                        val = km.group(2)
+                        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                            val = val[1:-1]
+                        fields[km.group(1)] = val
+                i += 1
+            if i < n and lines[i].rstrip("\r") == yaml_end:
+                i += 1
+        cases.append(fields)
+    return cases
+
+
+def classify_nonzero_test_output(stdout: str, stderr: str, test_cmd: tuple[str, ...]) -> str:
+    combined = (stdout or "") + "\n" + (stderr or "")
+    is_node_runner = len(test_cmd) >= 2 and test_cmd[0] == "node" and "--test" in test_cmd
+    is_static_gate = any("check-static-invariants.py" in part for part in test_cmd)
+    has_loader_err = any(
+        tok in combined
+        for tok in (
+            "SyntaxError:",
+            "IndentationError:",
+            "ImportError:",
+            "ModuleNotFoundError:",
+            "ERR_MODULE_NOT_FOUND",
+            "ERR_INVALID_PACKAGE_CONFIG",
+            "Cannot find module",
+        )
+    )
+    if is_node_runner:
+        cases = _parse_tap_failed_cases(stdout or "")
+        if any(c.get("failureType") in ("testTimeoutFailure", "hookTimeoutFailure") for c in cases) or re.search(
+            r"failureType:\s*['\"]?testTimeoutFailure['\"]?|ERR_TEST_TIMEOUT|test timed out after \d+ms",
+            combined,
+        ):
+            return "TIMEOUT"
+        for c in cases:
+            sig = (c.get("signal") or "").strip()
+            if sig and sig not in ("~", "null", "None", "0"):
+                return f"INVALID(child_signal={sig})"
+        raw_sig_m = re.search(r"^\s*signal:\s*['\"]?(SIG[A-Z0-9]+)['\"]?\s*$", stdout or "", re.MULTILINE)
+        if raw_sig_m:
+            return f"INVALID(child_signal={raw_sig_m.group(1)})"
+        if has_loader_err:
+            return "INVALID(loader_or_syntax_error)"
+        file_cases = [c for c in cases if _TAP_FILE_TITLE_RE.match(c.get("title", ""))]
+        leaf_cases = [
+            c
+            for c in cases
+            if c.get("failureType") != "subtestsFailed"
+            and not _TAP_FILE_TITLE_RE.match(c.get("title", ""))
+        ]
+        if any(c.get("failureType") != "subtestsFailed" for c in file_cases):
+            return "INVALID(worker_failure)" if leaf_cases else "INVALID(no_case_tap_failure)"
+        if not leaf_cases:
+            return "INVALID(no_case_tap_failure)"
+        if any(
+            not (c.get("code") == "ERR_ASSERTION" or c.get("name") == "AssertionError")
+            for c in leaf_cases
+        ):
+            return "INVALID(non_assertion_failure)"
+        return "KILLED"
+
+    if has_loader_err:
+        return "INVALID(loader_or_syntax_error)"
+
+    if is_static_gate:
+        if re.search(r"^FAIL \[INV-\d+\] ", stderr or "", re.MULTILINE) and "STATIC_INVARIANTS_FAILED:" in (stderr or ""):
+            return "KILLED"
+        return "INVALID(non_assertion_failure)"
+
+    ut_m = re.search(r"^FAILED \(([^)]+)\)\s*$", stderr or combined, re.MULTILINE)
+    if ut_m:
+        fail_m = re.search(r"\bfailures=(\d+)\b", ut_m.group(1))
+        err_m = re.search(r"\berrors=(\d+)\b", ut_m.group(1))
+        ut_failures = int(fail_m.group(1)) if fail_m else 0
+        ut_errors = int(err_m.group(1)) if err_m else 0
+        return "KILLED" if (ut_failures > 0 and ut_errors == 0) else "INVALID(non_assertion_failure)"
+
+    tb_excs = re.findall(
+        r"Traceback \(most recent call last\):\r?\n(?:  .*\r?\n)*([A-Za-z_][A-Za-z0-9_.]*)(?::|\r?\n|$)",
+        stderr or combined,
+    )
+    return "KILLED" if (tb_excs and all(name.endswith("AssertionError") for name in tb_excs)) else "INVALID(non_assertion_failure)"
 
 
 def copy_repo_sandbox(dest: Path) -> None:
@@ -377,11 +613,17 @@ def run_mutant(sandbox: Path, mutant: Mutant, timeout_s: int) -> tuple[str, floa
                 list(mutant.test_cmd),
                 cwd=sandbox,
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
                 timeout=timeout_s,
             )
-            status = "KILLED" if proc.returncode != 0 else "SURVIVED"
+            if proc.returncode == 0:
+                status = "SURVIVED"
+            elif proc.returncode < 0:
+                status = f"INVALID(signal={-proc.returncode})"
+            else:
+                status = classify_nonzero_test_output(proc.stdout or "", proc.stderr or "", mutant.test_cmd)
         except subprocess.TimeoutExpired:
             status = "TIMEOUT"
     finally:

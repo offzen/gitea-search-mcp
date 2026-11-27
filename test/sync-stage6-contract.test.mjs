@@ -192,6 +192,10 @@ exit 0
 `);
   writeExecutable(path.join(fx.fakeBin, 'git'), `#!/bin/sh
 case " $* " in
+  *" config gc.autoDetach false "*) exit 0 ;;
+  *" symbolic-ref -q HEAD "*) printf 'refs/heads/main\n'; exit 0 ;;
+  *" for-each-ref "*) exit 0 ;;
+  *" count-objects -v "*) printf 'count: 0\nin-pack: 0\n'; exit 0 ;;
   *" remote update --prune "*) exit 0 ;;
   *" remote ") printf '%s\n' origin; exit 0 ;;
   *" ls-remote --symref -- origin HEAD "*)
@@ -249,6 +253,10 @@ case " $* " in
     printf '[remote "origin"]\n\turl = %s\n' "$url" > "$dest/config"
     exit 0
     ;;
+  *" config gc.autoDetach false "*) exit 0 ;;
+  *" symbolic-ref -q HEAD "*) printf 'refs/heads/main\n'; exit 0 ;;
+  *" for-each-ref "*) exit 0 ;;
+  *" count-objects -v "*) printf 'count: 0\nin-pack: 0\n'; exit 0 ;;
   *" remote update --prune "*) [ -z "${'$'}{GIT_ASKPASS:-}" ] || auth fetch; exit 0 ;;
   *" remote ") printf '%s\n' origin; exit 0 ;;
   *" ls-remote --symref -- origin HEAD "*)

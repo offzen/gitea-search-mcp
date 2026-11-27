@@ -169,7 +169,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
 | `GITEA_INDEX_PUBLISH_TIMEOUT_MS` | — | `5000`（毫秒，下限 `200`） | `--reindex --full` 发布新索引时等待获取 SQLite 写锁的超时上限；超时返回 `INDEX_PUBLISH_LOCKED`（保留其它 owner 旧行阶段遇锁返回 `INDEX_LOCKED`）并完整保留原索引库 |
 | `GITEA_READ_DEFAULT_LINES` | `GITQ_READ_DEFAULT_LINES` | `400` | `read_file` 默认返回行数 |
 | `GITEA_REDACT_SECRETS` | — | 开启 | 设 `0`/`false`/`off` 关闭「输出前自动脱敏疑似密钥」（`search_code` / `search_docs` / `read_file` 均在截取摘要、关键词高亮或超长行字节裁剪之前对完整上下文执行脱敏；`lib/security.mjs` & `lib/indexer.py`） |
-| `GITEA_BLOCK_SENSITIVE_PATHS` | — | 开启 | 设 `0`/`false`/`off` 关闭敏感路径护栏：默认不索引、不返回 `.env*`、`id_rsa`、`*.pem`/`*.key`、`credentials.json`、`auth.json`、`.aws/credentials`、`.docker/config.json`、`.dockercfg`、`.kube/config`、`kubeconfig`、`.pgpass`、`.htpasswd`、`*.tfstate[.backup]`、归档（`*.tar*`/`*.zip`）等；`*.example`/`*.sample`/`*.template` 模板文件不受影响 |
+| `GITEA_BLOCK_SENSITIVE_PATHS` | — | 开启 | 设 `0`/`false`/`off` 关闭敏感路径护栏：默认不索引、不返回 `.env*`、`id_rsa`、`*.pem`/`*.key`、`credentials.json`、`auth.json`、`.mcp.json`、`claude_desktop_config.json`、`archive-viewer.local.json`、`.aws/credentials`、`.docker/config.json`、`.dockercfg`、`.kube/config`、`kubeconfig`、`.pgpass`、`.htpasswd`、`*.tfstate[.backup]`、归档（`*.tar*`/`*.zip`）等；`*.example`/`*.sample`/`*.template` 模板文件不受影响（开关变更纳入每仓 `repo_heads.policy_fp`，下次增量 `--reindex` 自动收敛） |
 | `GITEA_EXCLUDE_REPOS` | — | — | 索引时排除的仓库（逗号分隔，`owner/repo`、裸名子串或 `*` 通配）；用于排除归档/噪声仓，仅影响 FTS 索引，`search_code` 仍可搜 |
 | `GITEA_INDEX_EXTS` | — | 默认文档/配置/脚本集 | 扩展或裁剪 FTS5 索引后缀（默认叠加，如 `+.py,+.ts,-.sql`；以 `=` 开头如 `=.md,.rst` 则替换默认集；变更通过每仓 `repo_heads.policy_fp` 在下次增量 `--reindex` 时按仓原子生效，多组织共享索引互不干扰，无需 `--full`） |
 | `GITEA_SESSION_PATHS` | — | `sessions/,session-summaries.md` | 额外识别为 `kind="session"` 的目录名或通配列表（逗号分隔，如 `会话记录,复盘`；以 `=` 开头则替换默认规则；变更在每仓事务内保留清单重分类并同步清理已删文档） |
@@ -188,7 +188,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
    - 单行 UTF-8 字节安全截断（默认 2000B，退续位不产生 `U+FFFD` 乱码）；
    - 单次搜索总字节预算熔断（默认 128 KiB）；
    - `read_file` 窗口化切片读取（默认 400 行 / 60 KB 上限）。
-2. **凭据泄露护栏（默认开启，`lib/security.mjs`）**：返回给 MCP 客户端的文本先做高置信度密钥脱敏（含跨分页/单行命中的多行私钥块上下文识别，命中处替换并在结果里标注 `已自动脱敏 N 处`；`search_code` 按 `git grep` 实际命中的固定 commit OID 核查整文件，旧 FTS 索引按已记录的 `blob_sha` 核查，无法核实时自动省略正文/摘要），敏感路径（见 `GITEA_BLOCK_SENSITIVE_PATHS`）既不进 FTS 索引也不在搜索/读取中返回；`search_code` / `read_file` / `list_repositories` / `search_docs` 声明 `readOnlyHint: true, destructiveHint: false, openWorldHint: false`（Codex 等宿主因此可免审批自动放行）；唯一会写镜像的 `sync_mirror` 声明 `readOnlyHint: false, destructiveHint: true, openWorldHint: true`（`remote update --prune` 会修剪上游已删除的本地 ref）。单行规则覆盖 `*_PASSWORD` / `*_SECRET` / `*_TOKEN` / `*_PASS` 形态的键、JSON 带引号键与 PGP 私钥块；赋值语境下会放行多段本地路径及短小写根挂载名/文件名（如 `private_key=/identity`、`/tls.key`），其余前导斜杠高熵或歧义字符串按保守策略脱敏。覆盖是“尽力而为”的高置信度规则，不是完备的 DLP。`GITEA_REDACT_SECRETS=0` / `GITEA_BLOCK_SENSITIVE_PATHS=0` 可分别关闭。
+2. **凭据泄露护栏（默认开启，`lib/security.mjs`）**：返回给 MCP 客户端的文本先做高置信度密钥脱敏（含跨分页/单行命中的多行私钥块上下文识别，命中处替换并在结果里标注 `已自动脱敏 N 处`；`search_code` 按 `git grep` 实际命中的固定 commit OID 核查整文件，旧 FTS 索引按已记录的 `blob_sha` 核查，无法核实时自动省略正文/摘要），敏感路径（见 `GITEA_BLOCK_SENSITIVE_PATHS`）既不进 FTS 索引也不在搜索/读取中返回；`search_code` / `read_file` / `list_repositories` / `search_docs` 声明 `readOnlyHint: true, destructiveHint: false, openWorldHint: false`（Codex 等宿主因此可免审批自动放行）；唯一会写镜像的 `sync_mirror` 声明 `readOnlyHint: false, destructiveHint: true, openWorldHint: true`（`remote update --prune` 会修剪上游已删除的本地 ref）。单行规则覆盖 `*_PASSWORD` / `*_SECRET` / `*_TOKEN` / `*_PASS` 形态的键、JSON 带引号键（含 `"Authorization": "Bearer ..."`）与 PGP 私钥块，且 `search_docs` 在整篇文档完成脱敏后再提取标题与摘要窗口；赋值语境下会放行多段本地路径及短小写根挂载名/文件名（如 `private_key=/identity`、`/tls.key`），其余前导斜杠高熵或歧义字符串按保守策略脱敏。覆盖是“尽力而为”的高置信度规则，不是完备的 DLP。`GITEA_REDACT_SECRETS=0` / `GITEA_BLOCK_SENSITIVE_PATHS=0` 可分别关闭。
 3. **资源与生命周期护栏（v2.0.3）**：
    - `read_file` 先取对象大小，超过 `GITEA_MAX_BLOB_BYTES` 直接 `FILE_TOO_LARGE`；任一子进程输出超过 `GITEA_MAX_CHILD_OUTPUT_BYTES` 即终止并返回 `OUTPUT_TOO_LARGE`，不再整块读入 Node 内存；
    - 工具调用并发受 `GITEA_MAX_CONCURRENCY` 限制（超出排队，排队中被取消的请求不会启动子进程）；
@@ -226,6 +226,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
 | **Windows 报 `找不到可执行的 gts CLI`** | 执行 `python -m pip install ".[fts]"` 生成 `Scripts\gts.exe`，或将 `$env:GITEA_SEARCH_CLI` 设为单个 `.exe` 完整路径。 |
 | **修改配置或升级代码后宿主未生效** | MCP 为宿主常驻子进程：重载宿主（Linux 下亦可运行 `bash scripts/respawn-mcp.sh` 平滑重启子进程）。 |
 | **DSH `session-query.sqlite-wal` 体积过大** | 运行 `node scripts/dsh-session-health.mjs --fix` 执行在线 `PRAGMA wal_checkpoint(TRUNCATE)`。 |
+| **只读挂载（`0555`/`ro`）下的 FTS5 WAL 索引读取** | `indexer.py` 每次构建结束执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并核验 `(busy, log, checkpointed)`；仅当 `-wal` 不存在或已截断为 `0` 字节时，只读挂载（无 `-shm`）才会使用 `?immutable=1` 零写盘读取主库快照。若存在非空 `-wal` 且只读环境无法建立 `-shm` 共享内存，读取端与 `doctor-mcp` 均严格 fail-closed 报错 `FTS_WAL_UNCHECKPOINTED`（绝不返回可能过期的旧主库快照），请先在写入端待并发读结束后执行 `sqlite3 gitea-fts.sqlite "PRAGMA wal_checkpoint(TRUNCATE);"`。 |
 
 ### 5.3 本地回归验证命令（源码仓库内执行）
 

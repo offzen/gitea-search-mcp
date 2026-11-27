@@ -108,8 +108,8 @@ def sync_timeout_seconds():
     return v if v > 0 else 900.0
 
 
-def _kill_descendants_posix(root_pid):
-    """按父子关系终止 root_pid 及其全部后代（在 MCP 共享进程组模式下用于内部超时清理）。"""
+def _signal_descendants_posix(root_pid, sig=9):
+    """按父子关系向 root_pid 的全部后代发送信号（在 MCP 共享进程组模式下用于超时/取消清理）。"""
     try:
         out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, stderr=subprocess.DEVNULL)
     except Exception:
@@ -127,20 +127,87 @@ def _kill_descendants_posix(root_pid):
         if cur in seen:
             continue
         seen.add(cur)
-        order.append(cur)
+        if cur != root_pid:
+            order.append(cur)
         stack.extend(children.get(cur, ()))
     for pid in reversed(order):
         try:
-            os.kill(pid, 9)
+            os.kill(pid, sig)
         except OSError:
             pass
+
+
+def _kill_descendants_posix(root_pid):
+    _signal_descendants_posix(root_pid, 9)
+    try:
+        os.kill(root_pid, 9)
+    except OSError:
+        pass
+
+
+def _pgroup_has_other_members_posix(pgid, self_pid):
+    try:
+        out = subprocess.check_output(["ps", "-eo", "pid=,pgid="], text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return False
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            pid_i, pgid_i = int(parts[0]), int(parts[1])
+            if pgid_i == pgid and pid_i != self_pid:
+                return True
+    return False
+
+
+def _terminate_sync_proc_posix(p, own_session, first_sig, grace_sec=3.0):
+    import errno
+    import signal as _sig_mod
+    if p.poll() is None:
+        try:
+            if own_session:
+                os.killpg(p.pid, first_sig)
+            else:
+                _signal_descendants_posix(p.pid, first_sig)
+                os.kill(p.pid, first_sig)
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace_sec
+    my_pid = os.getpid()
+    my_pgid = os.getpgrp() if not own_session else p.pid
+    while time.monotonic() < deadline:
+        p.poll()
+        if own_session:
+            try:
+                os.kill(-p.pid, 0)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    return
+        else:
+            if p.poll() is not None and not _pgroup_has_other_members_posix(my_pgid, my_pid):
+                return
+        time.sleep(0.02)
+    try:
+        if own_session:
+            os.killpg(p.pid, _sig_mod.SIGKILL)
+        else:
+            _kill_descendants_posix(p.pid)
+            p.kill()
+    except OSError:
+        try:
+            p.kill()
+        except OSError:
+            pass
+    try:
+        p.wait(timeout=2.0)
+    except Exception:
+        pass
 
 
 def run_sync(argv, env, timeout, capture_status=False):
     """运行 sync.sh：
     - 当由 MCP server（detached 进程组）托管启动时（GITEA_MANAGED_PGROUP=1），不再另建新会话，
-      确保客户端取消 MCP 请求时 kill(-gts_pid) 能原子终止 sync.sh 及其全部子进程；
-    - 独立 CLI 调用时保持 start_new_session=True，在超时或 SIGTERM/SIGINT 时整组终止。"""
+      确保客户端取消 MCP 请求时先发 SIGTERM 等待 sync.sh 完成事务回滚，超时再升级 SIGKILL；
+    - 独立 CLI 调用时保持 start_new_session=True，在超时或 SIGTERM/SIGINT/SIGHUP 时先优雅回滚再兜底强杀。"""
     managed_pgroup = (not IS_WINDOWS) and os.environ.get("GITEA_MANAGED_PGROUP") == "1"
     own_session = (not IS_WINDOWS) and (not managed_pgroup)
     kwargs = {"start_new_session": True} if own_session else {}
@@ -148,15 +215,24 @@ def run_sync(argv, env, timeout, capture_status=False):
         kwargs["stdout"] = subprocess.PIPE
     p = subprocess.Popen(argv, env=env, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **kwargs)
     prev_handlers = {}
-    if own_session:
+    if not IS_WINDOWS:
         import signal
+        handled_sigs = tuple(
+            s for s in (
+                getattr(signal, "SIGTERM", None),
+                getattr(signal, "SIGINT", None),
+                getattr(signal, "SIGHUP", None),
+            ) if s is not None
+        )
         def _forward_term(signum, _frame):
-            try:
-                os.killpg(p.pid, 9)
-            except OSError:
-                pass
+            for _s in handled_sigs:
+                try:
+                    signal.signal(_s, signal.SIG_IGN)
+                except (ValueError, OSError):
+                    pass
+            _terminate_sync_proc_posix(p, own_session, signum, grace_sec=3.0)
             sys.exit(128 + signum)
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in handled_sigs:
             try:
                 prev_handlers[sig] = signal.signal(sig, _forward_term)
             except (ValueError, OSError):
@@ -173,10 +249,9 @@ def run_sync(argv, env, timeout, capture_status=False):
                 )
                 if tk.returncode != 0:
                     p.kill()
-            elif own_session:
-                os.killpg(p.pid, 9)
             else:
-                _kill_descendants_posix(p.pid)
+                import signal
+                _terminate_sync_proc_posix(p, own_session, signal.SIGTERM, grace_sec=3.0)
         except OSError:
             try:
                 p.kill()
@@ -344,7 +419,7 @@ def _decode_utf8_prefix(raw_bytes):
     return b.decode("utf-8", "replace")
 
 
-def _stream(cmd, cap, stage, ok_rcs=(0,)):
+def _stream(cmd, cap, stage, ok_rcs=(0,), line_cap=STREAM_LINE_CAP):
     """逐行读取 stdout；返回 (lines, capped, error)，并保留 Git 的退出语义。"""
     with tempfile.TemporaryFile() as stderr_file:
         try:
@@ -363,10 +438,10 @@ def _stream(cmd, cap, stage, ok_rcs=(0,)):
                     s = s[:-1]
                 if s.endswith("\r"):
                     s = s[:-1]
-                if len(s) > STREAM_LINE_CAP:
-                    # 2.0.3 + 2.0.4 GPT-01：保留 STREAM_LINE_CAP + 1 作为「发生过截断」的精确标记，
+                if len(s) > line_cap:
+                    # 2.0.3 + 2.0.4 GPT-01：保留 line_cap + 1 作为「发生过截断」的精确标记，
                     # 供 fmt_json 输出 clipped=true 由 MCP 在裁剪前执行完整原文脱敏。
-                    s = s[: STREAM_LINE_CAP + 1]
+                    s = s[: line_cap + 1]
                 lines.append(s)
                 if len(lines) >= cap:
                     capped = True
@@ -779,9 +854,10 @@ def search_repo(repo, a, and_words=None):
             if len(hits) > per_cap:
                 capped = True
         else:  # message
+            msg_line_cap = STREAM_LINE_CAP + 192
             cmd = git_cmd + ["log", oid, "--no-color",
-                             "--date=short", "--format=%h\t%ad\t%s"]
-            out, cap, error = _stream(cmd, 200000, "log")
+                             "--date=short", "--format=%H\t%h\t%ad\t%s"]
+            out, cap, error = _stream(cmd, 200000, "log", line_cap=msg_line_cap)
             capped = capped or cap
             if error:
                 return recs, capped, error
@@ -793,15 +869,18 @@ def search_repo(repo, a, and_words=None):
                 except re.error as e:
                     return recs, capped, _git_error("regex", None, f"正则不合法：{e}")
             for line in out:
-                parts = line.split("\t", 2)
-                if len(parts) < 3:
+                raw_clipped = len(line) > msg_line_cap
+                parts = line.split("\t", 3)
+                if len(parts) < 4:
                     continue
-                h, d, subj = parts
-                target = subj if a.regex else (f"{d} {subj}")
-                if (rx.search(subj) if a.regex else
+                full_h, h, d, subj = parts
+                if raw_clipped or len(subj) > STREAM_LINE_CAP:
+                    subj = subj[:STREAM_LINE_CAP] + ("_" if len(subj) <= STREAM_LINE_CAP else subj[STREAM_LINE_CAP])
+                target = subj[:STREAM_LINE_CAP] if a.regex else (f"{d} {subj[:STREAM_LINE_CAP]}")
+                if (rx.search(target) if a.regex else
                         (a.pattern.lower() in target.lower() if not a.case_sensitive
                          else a.pattern in target)):
-                    recs.append((repo, "-", h, d, subj, None))
+                    recs.append((repo, "-", h, d, subj, full_h))
                     if len(recs) >= per_cap:
                         capped = True
                         break
@@ -890,6 +969,8 @@ def fmt_json(recs, a, stats):
             rec = {"repo": repo, "commit": path, "date": lineno, "subject": disp_text}
             if is_clipped:
                 rec["clipped"] = True
+                if oid:
+                    rec["commit_oid"] = oid
             results.append(rec)
     if a.mode == "message":
         results.sort(key=lambda r: r.get("repo", ""))  # 稳定排序：保留 git log 的时间倒序

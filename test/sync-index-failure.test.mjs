@@ -34,6 +34,10 @@ test('R1 sync.sh exposes indexer rc=42 without refreshing last_ok', { skip: !POS
   writeExecutable(path.join(fakeBin, 'git'), `#!/bin/sh
 printf '%s\\n' "$*" >> "$R1_GIT_CALLS"
 case " $* " in
+  *" config gc.autoDetach false "*) exit 0 ;;
+  *" symbolic-ref -q HEAD "*) printf 'refs/heads/main\n'; exit 0 ;;
+  *" for-each-ref "*) exit 0 ;;
+  *" count-objects -v "*) printf 'count: 0\nin-pack: 0\n'; exit 0 ;;
   *" remote update --prune "*) exit 0 ;;
   *" remote ") printf '%s\\n' origin; exit 0 ;;
   *" ls-remote --symref -- origin HEAD "*)
@@ -137,6 +141,10 @@ printf '%s\\n' /srv/git/repositories/fixture/demo.git
 `);
   writeExecutable(path.join(fakeBin, 'git'), `#!/bin/sh
 case " $* " in
+  *" config gc.autoDetach false "*) exit 0 ;;
+  *" symbolic-ref -q HEAD "*) printf 'refs/heads/main\n'; exit 0 ;;
+  *" for-each-ref "*) exit 0 ;;
+  *" count-objects -v "*) printf 'count: 0\nin-pack: 0\n'; exit 0 ;;
   *" remote update --prune "*) [ "${'$'}{R2_FETCH_FAIL:-0}" = 1 ] && exit 1; exit 0 ;;
   *" remote ") printf '%s\\n' origin; exit 0 ;;
   *" ls-remote --symref -- origin HEAD "*)

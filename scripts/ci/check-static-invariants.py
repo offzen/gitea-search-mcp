@@ -7,6 +7,7 @@ structural invariant distilled across multi-round audits (v0.1.1–v2.0.4).
 from __future__ import annotations
 
 import ast
+import os
 import pathlib
 import re
 import shutil
@@ -111,6 +112,7 @@ def check_invariants() -> list[tuple[str, str]]:
         if quad_pem_re.search(fp.read_text(encoding="utf-8")):
             fail("INV-06", f"{rel(fp)}: quadratic PRIVATE KEY.*?/[\\s\\S]*?END regex (use linear-time block masker)")
     node_bin = shutil.which("node")
+    probe_env = {**os.environ, "GITEA_REDACT_SECRETS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
     if node_bin:
         pem_probe = subprocess.run(
             [
@@ -121,17 +123,58 @@ def check_invariants() -> list[tuple[str, str]]:
                     "import { performance } from 'node:perf_hooks'; "
                     "import { redactSecrets } from './lib/security.mjs'; "
                     "const s = ('-----BEGIN ' + 'PRIVATE KEY-----\\n').repeat(1500); "
-                    "const t0 = performance.now(); redactSecrets(s); const dt = performance.now() - t0; "
-                    "if (dt > 120) { console.error('slow_pem_ms=' + dt.toFixed(1)); process.exit(1); }"
+                    "const t0 = performance.now(); const u0 = process.cpuUsage(); "
+                    "const r = redactSecrets(s, { enabled: true }); "
+                    "const cpuMs = (process.cpuUsage(u0).user + process.cpuUsage(u0).system) / 1000; const dt = performance.now() - t0; "
+                    "if (r.count !== 1500) { console.error('unexpected_count=' + r.count); process.exit(1); } "
+                    "if (cpuMs > 120 || dt > 1000) { console.error('slow_pem_cpu_ms=' + cpuMs.toFixed(1) + ' wall_ms=' + dt.toFixed(1)); process.exit(1); }"
                 ),
             ],
             cwd=ROOT,
+            env=probe_env,
             capture_output=True,
             text=True,
             check=False,
         )
         if pem_probe.returncode != 0:
-            fail("INV-06", f"lib/security.mjs: redactSecrets quadratic on unclosed BEGIN flood ({pem_probe.stderr.strip()})")
+            fail("INV-06", f"lib/security.mjs: redactSecrets quadratic or disabled on unclosed BEGIN flood ({pem_probe.stderr.strip()})")
+    snip_probe = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "\n".join([
+                "import importlib.util, sys, time",
+                "sys.path.insert(0, 'lib')",
+                "import indexer",
+                "doc = ('[SECRET_REDACTED:kv_secret] hitword ' * 3000) + ' password=real_probe_secret_998877'",
+                "t0 = time.process_time(); w0 = time.monotonic()",
+                "snip, cnt, _ = indexer.make_snippet(doc, ['real_probe_secret_998877', 'hitword'], return_meta=True)",
+                "dt = (time.process_time() - t0) * 1000.0; wdt = (time.monotonic() - w0) * 1000.0",
+                "assert 'real_probe_secret_998877' not in snip, snip",
+                "assert dt < 200.0 and wdt < 1500.0, f'slow_make_snippet_cpu_ms={dt:.1f} wall_ms={wdt:.1f}'",
+                "sp = importlib.util.spec_from_file_location('sei', 'scripts/session-export-incremental.py')",
+                "sei = importlib.util.module_from_spec(sp); sp.loader.exec_module(sei)",
+                "vecs = [('a_' * 8000) + 'x', (';' * 8000) + 'a;', ('-----BEGIN SYNTHETIC PRIVATE KEY-----\\n' * 500)]",
+                "for mode in ('shared', 'fallback'):",
+                "    if mode == 'fallback': sei._indexer = None",
+                "    cov = sei.redact('{\"password\":\"ab12\", \"Authorization\": \"Bearer\\u00a0qtok,with;punct!\"} Authorization: Bearer\\u00a0unqtoken12,tail99} password=\\u00a0/sec/p1/p2 https://u:pw@example.com')",
+                "    for leak in ('ab12', 'qtok', 'punct!', 'unqtoken12', 'tail99}', '/sec/p1/p2', ':pw@'):",
+                "        assert leak not in cov, (mode, leak, cov)",
+                "    for v in vecs:",
+                "        tc = time.process_time(); tw = time.monotonic(); _ = sei.redact(v)",
+                "        cms = (time.process_time() - tc) * 1000.0; wms = (time.monotonic() - tw) * 1000.0",
+                "        assert cms < 50.0 and wms < 500.0, f'session_export_red10_{mode}_cpu_ms={cms:.1f} wall_ms={wms:.1f}'",
+            ]),
+        ],
+        cwd=ROOT,
+        env=probe_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if snip_probe.returncode != 0:
+        fail("INV-06", f"lib/indexer.py: make_snippet non-linear on dense redaction markers ({snip_probe.stderr.strip()})")
 
     # INV-07: lib/indexer.py sqlite3.connect safety & busy_timeout before _require_current_index in search_fts.
     indexer_src = (ROOT / "lib" / "indexer.py").read_text(encoding="utf-8")
@@ -193,10 +236,16 @@ def check_invariants() -> list[tuple[str, str]]:
         if not m or ("!== 'read_file'" not in m.group(0)) or ("!== 'sync_mirror'" not in m.group(0)):
             fail("INV-09", f"scripts/audit-usage.mjs: {fn_name}() must exclude read_file and sync_mirror from isZeroHit")
 
-    # INV-10: bin/gts run_sync uses taskkill /t /f on Windows timeout, and no Bash function ends in bare [[ ... ]] && ...
+    # INV-10: bin/gts run_sync uses taskkill /t /f on Windows timeout, graceful _terminate_sync_proc_posix on POSIX,
+    # lib/server.mjs syncMirror sets gracefulCancelMs, and no Bash function ends in bare [[ ... ]] && ...
     gts_src = (ROOT / "bin" / "gts").read_text(encoding="utf-8")
-    if '"taskkill"' not in gts_src or '"/t"' not in gts_src:
-        fail("INV-10", "bin/gts: run_sync() must use taskkill /t /f on Windows timeout")
+    if '"taskkill"' not in gts_src or '"/t"' not in gts_src or "_terminate_sync_proc_posix" not in gts_src:
+        fail("INV-10", "bin/gts: run_sync() must use taskkill /t /f on Windows and _terminate_sync_proc_posix() on POSIX")
+    if re.search(r"_forward_term[\s\S]{0,200}?killpg\([^\n]*,\s*9\s*\)", gts_src):
+        fail("INV-10", "bin/gts: _forward_term() must not send immediate SIGKILL (9) before sync.sh rollback completes")
+    sync_mirror_m = re.search(r"async function syncMirror\([\s\S]*?\n\}", server_src)
+    if not sync_mirror_m or "gracefulCancelMs:" not in sync_mirror_m.group(0):
+        fail("INV-10", "lib/server.mjs: syncMirror() must pass gracefulCancelMs so cancellation sends SIGTERM before SIGKILL")
     for sh in SHELL_SCRIPTS:
         lines = sh.read_text(encoding="utf-8").splitlines()
         for idx, line in enumerate(lines):
@@ -246,6 +295,8 @@ def check_invariants() -> list[tuple[str, str]]:
                 fail("INV-15", f"{rel(sh)}:{lineno}: Bash 4+ syntax incompatible with macOS Bash 3.2")
             if unbraced_utf8_re.search(line):
                 fail("INV-15", f"{rel(sh)}:{lineno}: unbraced $VAR adjacent to non-ASCII character (Bash 3.2 hazard)")
+            if "--no-overwrite-dir" in line:
+                fail("INV-15", f"{rel(sh)}:{lineno}: GNU-only tar --no-overwrite-dir breaks macOS bsdtar")
     for sh_name in ("scripts/setup.sh", "scripts/setup-macos.sh"):
         sh_txt = (ROOT / sh_name).read_text(encoding="utf-8")
         if re.search(r'(?<!\+)"\$\{(?:_owner_items|FOUND|TARGETS|_valid_owners)\[@\]\}"', sh_txt):
@@ -329,12 +380,70 @@ def check_invariants() -> list[tuple[str, str]]:
     if "policy_fp TEXT" not in indexer_src or (not build_locked_m or "index_exts_fp" in build_locked_m.group(0)):
         fail("INV-19", "lib/indexer.py: repo_heads must persist per-repo policy_fp instead of DB-global index_meta fingerprints")
 
-    # INV-20 (GS204-#3): sync.sh and import-local.sh pass exact --only-repos to lib/indexer.py on targeted/imported runs.
+    # INV-20 (GS204-#3 & SA-01a/b/c): sync.sh and import-local.sh pass exact --only-repos to lib/indexer.py on targeted/imported runs
+    # and never use SIGPIPE-prone `| grep -q` / bare `#REFTABLE_B64#` / trailing `[ -n "$resolved" ] &&` in ref snapshot/preflight paths.
     import_src = (ROOT / "scripts" / "import-local.sh").read_text(encoding="utf-8")
     if "--only-repos" not in sync_src:
         fail("INV-20", "scripts/sync.sh: targeted -r sync must scope indexer.py with --only-repos")
     if "--only-repos" not in import_src or "--no-global-prune" not in import_src:
         fail("INV-20", "scripts/import-local.sh: local import must invoke indexer.py with --no-global-prune --only-repos")
+    if (
+        "bash -uo pipefail -c 'sync_one \"$@\"'" not in sync_src
+        or "_sync_worker_trap" not in sync_src
+        or '_SYNC_TXN_MODE="fetch"' not in sync_src
+        or '_SYNC_TXN_MODE="clone"' not in sync_src
+        or ".clone-stage-" not in sync_src
+        or '_SYNC_TXN_DIR="$clone_stage_dir"' not in sync_src
+        or "_publish_staged_clone" not in sync_src
+        or "mv -n -T" not in sync_src
+        or 'mv "$clone_dest"' in sync_src
+        or 'rm -rf "$d"' in sync_src
+    ):
+        fail("INV-20", "scripts/sync.sh: worker clone must stage into `.clone-stage-*`, publish via `_publish_staged_clone` (`mv -n -T`), and never `rm -rf \"$d\"`")
+    if (
+        re.search(r"remote\s+add\b", import_src)
+        or "config --replace-all remote.origin.url" not in import_src
+        or "config --replace-all remote.origin.fetch '+refs/*:refs/*'" not in import_src
+        or "config --replace-all --bool remote.origin.mirror true" not in import_src
+        or "_restore_import_config" not in import_src
+        or "_IMP_TXN_MODE" not in import_src
+        or ".imp-clone-" not in import_src
+        or '_IMP_TXN_DEST="$clone_stage_dir"' not in import_src
+        or "_publish_staged_clone" not in import_src
+        or "mv -n -T" not in import_src
+        or 'mv "$clone_dest"' in import_src
+        or 'rm -rf "$dest"' in import_src
+    ):
+        fail("INV-20", "scripts/import-local.sh: origin setup must use `config --replace-all`, stage clones into `.imp-clone-*`, publish via `_publish_staged_clone` (`mv -n -T`), and never `rm -rf \"$dest\"`")
+    for sh_rel, sh_body in (("scripts/sync.sh", sync_src), ("scripts/import-local.sh", import_src)):
+        if "fs.renameSync" in sh_body or "os.rename(" in sh_body:
+            fail("INV-20", f"{sh_rel}: `_publish_staged_clone` must use exclusive kernel rename (`mv -n -T` / `renamex_np` / `renameat2`), never non-exclusive `os.rename`/`fs.renameSync`")
+        if '_path_dev_ino "$src"' not in sh_body or '"$dst_ino" = "$src_ino"' not in sh_body:
+            fail("INV-20", f"{sh_rel}: `_publish_staged_clone` must verify destination directory inode equality (`_path_dev_ino`) rather than filename heuristics")
+        if "&& printf '%s\\n' \"$resolved\"" in sh_body:
+            fail("INV-20", f"{sh_rel}: `[ -n \"$resolved\" ] && printf` fails under pipefail when mirror has zero resolved refs")
+        if "^(#REFTABLE_B64#|)$" in sh_body:
+            fail("INV-20", f"{sh_rel}: bare `#REFTABLE_B64#` regex misclassifies empty reftable mirrors as populated")
+        if re.search(r"tar\s+-C[^\n]*-cf\s+-\s+reftable[^\n]*\|\s*base64", sh_body):
+            fail("INV-20", f"{sh_rel}: reftable snapshot must write tar to a verified temp file before base64 encoding")
+        if "'ref: '*" in sh_body:
+            fail("INV-20", f"{sh_rel}: `_read_direct_symref_file` must accept arbitrary whitespace (including tabs/none) after `ref:`")
+        if re.search(r"pre_refs\"?\s*\|\s*grep\s+-[A-Za-z]*q", sh_body) or re.search(r"local_refs_snap\"?\s*\|\s*grep\s+-[A-Za-z]*q", sh_body):
+            fail("INV-20", f"{sh_rel}: piping large ref lists into `grep -q` triggers SIGPIPE (141) under pipefail")
+        if re.search(r"find\s+\"\$(?:gitdir|d)/refs\"[^\n]*\|\s*while\b", sh_body):
+            fail("INV-20", f"{sh_rel}: piping `find .../refs` into `while` inside compound group masks `find` failures under `if !`")
+        if not re.search(r"find\s+\"\$(?:gitdir|d)/refs\"\s+\\\(\s+-type\s+f\s+-o\s+-type\s+l\s+\\\)", sh_body):
+            fail("INV-20", f"{sh_rel}: `find .../refs` must enumerate both `-type f` and `-type l` (legacy symlink-backed symrefs)")
+        restore_m = re.search(r"_restore_(?:mirror|import)_refs\(\)\s*\{[\s\S]*?\n\}", sh_body)
+        if not restore_m:
+            fail("INV-20", f"{sh_rel}: missing _restore_*_refs() helper")
+        else:
+            restore_body = restore_m.group(0)
+            for var_name in ("rt_b64", "direct_updates", "sym_pairs"):
+                if not re.search(rf"^\s*{var_name}=[^\n]*\|\|", restore_body, re.MULTILINE):
+                    fail("INV-20", f"{sh_rel}: `{var_name}=$(...)` inside _restore_*_refs must fail closed with `||` (errexit is disabled under `if !`)")
+            if not re.search(r"^\s*to_delete=\"?\$\([\s\S]*?\n\s*\)\"?\s*\|\|", restore_body, re.MULTILINE):
+                fail("INV-20", f"{sh_rel}: `to_delete=$(...)` inside _restore_*_refs must fail closed with `||` (errexit is disabled under `if !`)")
 
     # INV-21 (GS204-#5): bin/gts must frame git grep -n -z via _stream_grep_nz, never line-splitting _stream.
     search_repo_m = re.search(r"def search_repo\([\s\S]*?(?=\ndef |\Z)", gts_src)
@@ -401,6 +510,8 @@ def check_invariants() -> list[tuple[str, str]]:
         htxt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
         if "locked" not in htxt or "?immutable=1" not in htxt:
             fail("INV-22", f"{helper_rel}: _open_ro() must re-raise locked/busy errors before ?immutable=1 fallback")
+        if "except Exception:\n        if c is not None:\n            c.close()\n        raise" not in htxt:
+            fail("INV-22", f"{helper_rel}: _open_ro() must close mode=ro handle on non-OperationalError (e.g. corrupt DatabaseError)")
 
     return failures
 

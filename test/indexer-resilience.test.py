@@ -199,15 +199,6 @@ class PartialAndAtomicBuildTests(IndexerResilienceBase):
         conn.close()
         self.assertEqual(indexer.get_head_ref_and_sha(str(bare))[1], head)
         with mock.patch.object(indexer, "get_tree_entries", side_effect=AssertionError("unchanged HEAD was rescanned")):
-            self.env["GITEA_BLOCK_SENSITIVE_PATHS"] = "0"
-            self.build()
-            conn = sqlite3.connect(indexer.get_db_path(str(self.root)))
-            try:
-                self.assertEqual(conn.execute("SELECT count(*) FROM doc_rowid").fetchone()[0], 4)
-                self.assertEqual(conn.execute("SELECT count(*) FROM index_meta").fetchone()[0], 0)
-            finally:
-                conn.close()
-            self.env["GITEA_BLOCK_SENSITIVE_PATHS"] = "1"
             self.assertEqual(self.build(), (0, 3, 0))
         conn = sqlite3.connect(indexer.get_db_path(str(self.root)))
         try:
@@ -218,6 +209,57 @@ class PartialAndAtomicBuildTests(IndexerResilienceBase):
         finally:
             conn.close()
         self.assertEqual(self.search("KeepOrdinaryDocument")["total"], 1)
+
+    def test_toggling_sensitive_paths_policy_rescans_unchanged_head_and_keeps_meta_unstamped(self):
+        work = self.root / "work-toggle-sens"
+        work.mkdir(parents=True)
+        run("git", "init", "-q", "-b", "main", cwd=work)
+        (work / "README.md").write_text("# Demo\nKeepOrdinaryDocument\n", encoding="utf-8")
+        (work / ".mcp.json").write_text('{"mcpServers": {"demo": {"note": "OptOutIndexedConfig"}}}\n', encoding="utf-8")
+        run("git", "add", "README.md", ".mcp.json", cwd=work)
+        run("git", "commit", "-q", "-m", "init", cwd=work)
+        (self.root / "team").mkdir(parents=True, exist_ok=True)
+        bare = self.root / "team" / "demo.git"
+        run("git", "clone", "-q", "--bare", str(work), str(bare))
+
+        self.env["GITEA_INDEX_EXTS"] = "+.json"
+        self.env["GITEA_BLOCK_SENSITIVE_PATHS"] = "1"
+        self.assertEqual(self.build(), (1, 0, 0))
+        self.assertEqual(self.search("OptOutIndexedConfig")["total"], 0)
+
+        # Switching 1 -> 0 on unchanged HEAD must rescan so previously excluded .mcp.json enters FTS,
+        # and index_meta must clear sensitive_filter_version markers.
+        self.env["GITEA_BLOCK_SENSITIVE_PATHS"] = "0"
+        self.assertEqual(self.build(), (1, 0, 1))
+        conn = sqlite3.connect(indexer.get_db_path(str(self.root)))
+        try:
+            self.assertEqual(conn.execute("SELECT count(*) FROM doc_rowid").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT count(*) FROM index_meta").fetchone()[0], 0)
+            fp_optout = conn.execute("SELECT policy_fp FROM repo_heads WHERE repo='team/demo'").fetchone()[0]
+            self.assertIn('"block_sensitive": false', fp_optout)
+        finally:
+            conn.close()
+
+        # Repeated opted-out build on unchanged HEAD does not rescan.
+        with mock.patch.object(indexer, "get_tree_entries", side_effect=AssertionError("unchanged HEAD was rescanned")):
+            self.assertEqual(self.build(), (0, 0, 0))
+
+        # Pre-seed index_meta so _purge_sensitive_index_paths is a no-op; switching 0 -> 1 must still
+        # trigger index_repo's policy_fp rescan to remove .mcp.json and update policy_fp.
+        ver = str(indexer.SENSITIVE_FILTER_VERSION)
+        with sqlite3.connect(indexer.get_db_path(str(self.root))) as conn:
+            conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES ('sensitive_filter_version', ?)", (ver,))
+            conn.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES ('sensitive_filter_version:team', ?)", (ver,))
+        conn.close()
+        self.env["GITEA_BLOCK_SENSITIVE_PATHS"] = "1"
+        self.assertEqual(self.build(), (0, 1, 1))
+        conn = sqlite3.connect(indexer.get_db_path(str(self.root)))
+        try:
+            self.assertEqual(conn.execute("SELECT path FROM doc_rowid").fetchall(), [("README.md",)])
+            fp_default = conn.execute("SELECT policy_fp FROM repo_heads WHERE repo='team/demo'").fetchone()[0]
+            self.assertNotIn("block_sensitive", fp_default)
+        finally:
+            conn.close()
 
     def test_replace_refs_are_ignored_across_indexing_and_legacy_snippet(self):
         bare = make_bare(self.root, "team", "snap", "OriginalIndexedDoc33")

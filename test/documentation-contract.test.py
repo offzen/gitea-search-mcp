@@ -6,6 +6,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -183,6 +184,17 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIn('以双引号 `"` 开头', usage)
         self.assertIn("FTS_DB_BUSY", usage)
         self.assertIn('以双引号 `"` 开头', upgrading)
+        self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", operations)
+        ledger = self.read("docs/dev/SIBLING-AUDIT-LEDGER.md")
+        self.assertIn("T-01..T-09", ledger)
+        rmc_spec = importlib.util.spec_from_file_location("rmc_doc_chk", ROOT / "scripts/ci/run-mutation-check.py")
+        assert rmc_spec and rmc_spec.loader
+        rmc_mod = importlib.util.module_from_spec(rmc_spec)
+        sys.modules["rmc_doc_chk"] = rmc_mod
+        rmc_spec.loader.exec_module(rmc_mod)
+        mutant_count = len(rmc_mod.MUTANTS)
+        self.assertIn(f"{mutant_count} 个靶向变异体", ledger)
+        self.assertIn(f"{mutant_count} targeted mutants", changelog)
 
     def test_package_python_suites_match_collect_test_counts_inventory(self) -> None:
         pkg = json.loads(self.read("package.json"))

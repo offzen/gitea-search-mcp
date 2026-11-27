@@ -71,16 +71,19 @@ function diffIo(before, after, t0) {
 
 function resolveDshHome(explicitHome) {
   const defaultHome = path.join(os.homedir(), '.dsh');
-  const cands = [
-    expandHome(explicitHome),
-    expandHome(process.env.DSH_HOME),
-    defaultHome,
-    '/var/lib/dsh/.dsh',
-  ].filter(Boolean);
-  for (const c of cands) {
-    if (fs.existsSync(path.join(c, 'sessions'))) return c;
+  const expandedExplicit = expandHome(explicitHome);
+  if (expandedExplicit) return expandedExplicit;
+  const expandedEnv = expandHome(process.env.DSH_HOME);
+  if (expandedEnv) return expandedEnv;
+  for (const c of [defaultHome, '/var/lib/dsh/.dsh']) {
+    try {
+      fs.readdirSync(path.join(c, 'sessions'));
+      return c;
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') return c;
+    }
   }
-  return expandHome(explicitHome) || expandHome(process.env.DSH_HOME) || defaultHome;
+  return defaultHome;
 }
 
 function detectSessionVersion(files) {
@@ -105,15 +108,15 @@ function scanSessionsDir(sessionsRoot) {
   const legacyItems = [];
   const allById = new Map();
   const scanErrors = [];
-  if (!fs.existsSync(sessionsRoot)) {
-    return { counts, legacyItems, allById, total: 0, scanErrors };
-  }
   let projEntries;
   try {
     projEntries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
   } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { counts, legacyItems, allById, total: 0, scanErrors };
+    }
     scanErrors.push(`${sessionsRoot}: ${err instanceof Error ? err.message : String(err)}`);
-    projEntries = [];
+    return { counts, legacyItems, allById, total: 0, scanErrors };
   }
   for (const projEnt of projEntries) {
     // 跳过符号链接，防止软链环或目录逃逸（withFileTypes 下 symlink 的 isDirectory() 为 false）。
@@ -497,7 +500,11 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
   const reasons = [];
   const hints = [];
 
-  const scanErrorCount = (beforeScan.scanErrors?.length || 0) + (doFix ? (afterScan.scanErrors?.length || 0) : 0);
+  const allScanErrors = new Set([
+    ...(beforeScan.scanErrors || []),
+    ...(doFix ? (afterScan.scanErrors || []) : []),
+  ]);
+  const scanErrorCount = allScanErrors.size;
   if (legacyRemaining >= 50 || sqliteInfo.long_revisions >= 50 || sqliteInfo.wal_mb > 256) {
     status = 'CRITICAL';
     reasons.push(`存在 ${legacyRemaining} 个旧版 (<v4) 会话、${sqliteInfo.long_revisions} 条长 revision 记录，WAL=${sqliteInfo.wal_mb}MB`);
@@ -543,7 +550,7 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
       migrated: migratedCount,
       migration_failed: migrationFailed,
       skipped_active: skippedActive.length,
-      scan_errors: afterScan.scanErrors?.length || 0,
+      scan_errors: scanErrorCount,
       migration_engine: migrationEngine,
     },
     sqlite: {

@@ -59,32 +59,78 @@ _SECRET_KEYS = (r'(?:[A-Za-z0-9]+[_-]+)*'
                 r'(?:api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|'
                 r'auth[_-]?token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|passphrase|passwd|password|pass|pwd|token|secret)')
 
+
+_EXACT_MARKER_RE = re.compile(r'^\[(?:REDACTED|SECRET_REDACTED:[A-Za-z0-9_]+)\]$', re.ASCII)
+
+
+def _replace_fallback_kv(m):
+    lead, prefix, dq, dq_val, sq, sq_val, bare_val = (
+        m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7)
+    )
+    quote = dq or sq or ''
+    val = dq_val if dq else (sq_val if sq else bare_val)
+    if val and _EXACT_MARKER_RE.match(val):
+        return m.group(0)
+    return f'{lead}{prefix}{quote}[REDACTED]{quote}' if quote else f'{lead}{prefix}[REDACTED]'
+
+
+def _replace_fallback_auth(m):
+    key_part = m.group(1)
+    if m.group(2):
+        quote, scheme, val = m.group(2), m.group(3), m.group(4)
+    elif m.group(5):
+        quote, scheme, val = m.group(5), m.group(6), m.group(7)
+    else:
+        quote, scheme, val = '', m.group(8), m.group(9)
+    if _EXACT_MARKER_RE.match(val):
+        return m.group(0)
+    return f'{key_part}{quote}{scheme}[REDACTED]{quote}' if quote else f'{key_part}{scheme}[REDACTED]'
+
+
+def _replace_fallback_url(m):
+    prefix, val = m.group(1), m.group(2)
+    if _EXACT_MARKER_RE.match(val):
+        return m.group(0)
+    return f'{prefix}[REDACTED]@'
+
+
+# 锚定前导边界（禁止 O(n²) 子串回溯）并预编译，完整保留 Unicode 空白语义（含 NBSP）、短引号密码、未加引号含标点 Authorization 值（\S+）、带引号 JSON 头、路径形态密码与 URL 凭据覆盖面。
 REDACT = [
-    # 2.0.3 / 2.0.4 SA-02 + F-01/F-05：引号包裹的 JSON / YAML 与带前缀配置键（如 MYSQL_ROOT_PASSWORD、AWS_SECRET_ACCESS_KEY）。
-    (r'(?i)(?<![A-Za-z0-9_-])([_-]*["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)(")(?:\\.|[^"\\\r\n])*"', r'\1\2[REDACTED]\2'),
-    (r'(?i)(?<![A-Za-z0-9_-])([_-]*["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)(\')(?:\\.|[^\'\\\r\n])*\'', r'\1\2[REDACTED]\2'),
-    (r'(?i)(?<![A-Za-z0-9_-])([_-]*["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)([^\s"\'`,;<>}{()[\]\\]{8,})', r'\1[REDACTED]'),
-    (r'(?i)(Authorization\s*:\s*(?:Bearer|token|Basic)\s+)\S+', r'\1[REDACTED]'),
-    (r'(?i)([\w./-]*)\.admin-token', r'\1/[ADMIN_TOKEN]'),
-    (r'token=[A-Za-z0-9_-]{20,}', 'token=[REDACTED]'),
+    (
+        re.compile(
+            r'(?<![A-Za-z0-9_-])([_-]*["\']?)(' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)'
+            r'(?:(")((?:\\.|[^"\\\r\n])*)"|(\')((?:\\.|[^\'\\\r\n])*)\'|([^\s"\'`,;<>}{()[\]\\]{8,}))',
+            re.I,
+        ),
+        _replace_fallback_kv,
+    ),
+    (
+        re.compile(
+            r'((?:Proxy-)?Authorization["\']?\s*[:=]\s*)'
+            r'(?:(")((?:Bearer|token|Basic)\s+)((?:\\.|[^"\\\r\n])+)"'
+            r'|(\')((?:Bearer|token|Basic)\s+)((?:\\.|[^\'\\\r\n])+)\''
+            r'|((?:Bearer|token|Basic)\s+)(\S+))',
+            re.I,
+        ),
+        _replace_fallback_auth,
+    ),
+    (re.compile(r'(?<![\w./-])([\w./-]*)\.admin-token', re.I), r'\1/[ADMIN_TOKEN]'),
+    (re.compile(r'token=[A-Za-z0-9_-]{20,}'), 'token=[REDACTED]'),
     # 2.0.4 SA-02：多行/未闭合/PGP 私钥块统一先由 O(n) 状态机 _mask_private_key_blocks 遮蔽（消除 O(n²) 贪婪回溯与未闭合泄漏）；
-    # 以下仅兜底非 PRIVATE KEY 的普通 KEY 头尾（如 PUBLIC KEY 误标以外的孤立头尾）。
-    (r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', '[KEY_HEADER_REDACTED]'),
-    (r'-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', '[KEY_FOOTER_REDACTED]'),
-    # 2026-10-22 修：原规则写成 `ssh-rsAAAA`（少空格）永远匹配不到。
-    (r'ssh-rsa AAAA[A-Za-z0-9+/=]+', 'ssh-rsa [REDACTED]'),
-    # 裸 Token 签名（涵盖 GitHub PAT、经典 Token、GitLab 等）
-    (r'gh[pousr]_[A-Za-z0-9]{20,}', '[GITHUB_TOKEN_REDACTED]'),
-    (r'github_pat_[A-Za-z0-9_]{20,}', '[GITHUB_PAT_REDACTED]'),
-    (r'glpat-[A-Za-z0-9_-]{20,}', '[GITLAB_TOKEN_REDACTED]'),
-    # 2.0.3 / 2.0.4：常见云/模型厂商与通用凭据形态（裸出现在正文里、没有 key= 前缀的情况）。
-    (r'\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}', '[API_KEY_REDACTED]'),
-    (r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b', '[AWS_KEY_REDACTED]'),
-    (r'\bAIza[0-9A-Za-z_-]{35}\b', '[GOOGLE_API_KEY_REDACTED]'),
-    (r'\bxox[abprs]-[A-Za-z0-9-]{10,}', '[SLACK_TOKEN_REDACTED]'),
-    (r'\b\d{8,11}:AA[0-9A-Za-z_-]{33}\b', '[TELEGRAM_TOKEN_REDACTED]'),
-    (r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}', '[JWT_REDACTED]'),
-    (r'(?i)(://[^/\s:@]+:)[^@\s/]+@', r'\1[REDACTED]@'),
+    # 以下仅兜底孤立头尾。
+    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'), '[KEY_HEADER_REDACTED]'),
+    (re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'), '[KEY_FOOTER_REDACTED]'),
+    (re.compile(r'ssh-rsa AAAA[A-Za-z0-9+/=]+'), 'ssh-rsa [REDACTED]'),
+    (re.compile(r'gh[pousr]_[A-Za-z0-9]{20,}'), '[GITHUB_TOKEN_REDACTED]'),
+    (re.compile(r'github_pat_[A-Za-z0-9_]{20,}'), '[GITHUB_PAT_REDACTED]'),
+    (re.compile(r'glpat-[A-Za-z0-9_-]{20,}'), '[GITLAB_TOKEN_REDACTED]'),
+    (re.compile(r'\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}'), '[API_KEY_REDACTED]'),
+    (re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'), '[AWS_KEY_REDACTED]'),
+    (re.compile(r'\bAIza[0-9A-Za-z_-]{35}\b'), '[GOOGLE_API_KEY_REDACTED]'),
+    (re.compile(r'\bxox[abprs]-[A-Za-z0-9-]{10,}'), '[SLACK_TOKEN_REDACTED]'),
+    (re.compile(r'\b\d{8,11}:AA[0-9A-Za-z_-]{33}\b'), '[TELEGRAM_TOKEN_REDACTED]'),
+    (re.compile(r'\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'), '[JWT_REDACTED]'),
+    (re.compile(r'(://[^/\s:@]+:)([^@\s/]+)@', re.I), _replace_fallback_url),
 ]
 
 
@@ -154,7 +200,7 @@ def _mask_pem_linear_fallback(raw):
 def redact(text):
     if _indexer and hasattr(_indexer, '_mask_private_key_blocks'):
         # 始终启用脱敏（导出落盘提交到 Git，不受检索侧 GITEA_REDACT_SECRETS=0 影响），
-        # 并复用 lib/indexer.py 的完整单行豁免（路径/占位符/函数调用）规则后再跑会话补充规则。
+        # 先跑 lib/indexer.py 规则，再统一叠加会话归档专属严苛规则（含短引号密码、短 Authorization、路径密码与 URL 凭据）。
         prev = os.environ.get('GITEA_REDACT_SECRETS')
         forced = prev is not None and prev.strip().lower() in ('0', 'false', 'off', 'no', 'none')
         try:
@@ -172,7 +218,7 @@ def redact(text):
     else:
         text = _mask_pem_linear_fallback(text)
     for pat, repl in REDACT:
-        text = re.sub(pat, repl, text)
+        text = pat.sub(repl, text) if hasattr(pat, 'sub') else re.sub(pat, repl, text)
     return text
 
 

@@ -106,10 +106,15 @@ class OwnerQualifiedReposTest(unittest.TestCase):
         reader.execute("BEGIN")
         reader.execute("SELECT COUNT(*) FROM docs_fts").fetchall()
         env = {**self.env, "GITEA_INDEX_PUBLISH_TIMEOUT_MS": "300"}
-        blocked = subprocess.run(
-            [sys.executable, str(ROOT / "bin" / "gts"), "--owners", "team", "--reindex", "--full"],
-            env=env, text=True, capture_output=True, timeout=10,
-        )
+        try:
+            blocked = subprocess.run(
+                [sys.executable, str(ROOT / "bin" / "gts"), "--owners", "team", "--reindex", "--full"],
+                env=env, text=True, capture_output=True, timeout=10,
+            )
+        except subprocess.TimeoutExpired as exc:
+            reader.rollback()
+            reader.close()
+            self.fail(f"scoped full build hung past 10s instead of failing boundedly: {exc}")
         reader.rollback()
         reader.close()
         self.assertNotEqual(blocked.returncode, 0)

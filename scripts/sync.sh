@@ -531,7 +531,7 @@ if [ "$MULTI_OWNER" -eq 1 ] && [ "${#ONLY[@]}" -gt 0 ]; then
         _item_lc=$(printf '%s' "$_item_r" | tr 'A-Z' 'a-z')
         for _mo in "${_parsed_owners[@]}"; do
           for _cand_d in "$ROOT/$_mo"/*.git; do
-            [ -e "$_cand_d" ] || continue
+            [ -e "$_cand_d" ] || [ -L "$_cand_d" ] || continue
             _cand_lc=$(basename "$_cand_d" .git | tr 'A-Z' 'a-z')
             if [ "$_cand_lc" = "$_item_lc" ]; then
               _disk_hits+=("$_mo")
@@ -599,6 +599,7 @@ SYNC_RECLAIM_DIR_HELD=""
 SYNC_TAKEOVER_DIR_HELD=""
 GITQ_ASKPASS=""
 OUT=""
+_OWN_WORKER_DIR=0
 SYNC_LOCK_OWNER="$$:$(date +%s 2>/dev/null || echo 0):$RANDOM:$RANDOM"
 _release_sync_takeover_dir() {
   if [ -n "$SYNC_TAKEOVER_DIR_HELD" ]; then
@@ -630,6 +631,36 @@ _release_sync_lock_dir() {
   _release_sync_takeover_dir
 }
 _cleanup_sync_resources() {
+  trap '' INT TERM HUP
+  if [ -n "${GITQ_WORKER_DIR:-}" ] && [ -d "${GITQ_WORKER_DIR}" ]; then
+    local _w_iter=0 _w_alive=0 _w_step=1 _wf="" _wpid=""
+    while [ "$_w_iter" -lt 60 ]; do
+      _w_alive=0
+      for _wf in "$GITQ_WORKER_DIR"/*; do
+        [ -e "$_wf" ] || continue
+        _wpid="${_wf##*/}"
+        if kill -0 "$_wpid" 2>/dev/null; then
+          _w_alive=1
+          break
+        else
+          rm -f "$_wf" 2>/dev/null || true
+        fi
+      done
+      [ "$_w_alive" -eq 0 ] && break
+      if sleep 0.05 2>/dev/null; then
+        _w_step=1
+      else
+        sleep 1 2>/dev/null || true
+        _w_step=20
+      fi
+      _w_iter=$((_w_iter + _w_step))
+    done
+    if [ "${_OWN_WORKER_DIR:-0}" -eq 1 ]; then
+      rm -rf "$GITQ_WORKER_DIR" 2>/dev/null || true
+      GITQ_WORKER_DIR=""
+      _OWN_WORKER_DIR=0
+    fi
+  fi
   [ -n "${OUT:-}" ] && rm -f "$OUT"
   [ -n "${GITQ_ASKPASS:-}" ] && rm -f "$GITQ_ASKPASS"
   _release_sync_lock_dir
@@ -637,6 +668,7 @@ _cleanup_sync_resources() {
 trap '_cleanup_sync_resources' EXIT
 trap '_cleanup_sync_resources; exit 130' INT
 trap '_cleanup_sync_resources; exit 143' TERM
+trap '_cleanup_sync_resources; exit 129' HUP
 mkdir -p "$ROOT/state" 2>/dev/null || true
 _lock_acquired=0
 if [ "${GITQ_PARENT_LOCK_HELD:-0}" = "1" ]; then
@@ -1043,7 +1075,15 @@ converge_default_head() {
       # 仅当本地镜像从未有过任何对象（全新空仓库）才放行；若镜像里已有历史、而远端突然变空
       # （被清空 / 指错实例），仍然 fail closed 并保留原 HEAD（见 test/sync-default-head.test.mjs C4）。
       # GITQ_EMPTY_REMOTE=fail 可恢复 2.0.2 的「空远端一律失败」行为。
-      local_objects=$(git --git-dir="$d" count-objects -v 2>/dev/null | awk '/^(count|in-pack):/ { s += $2 } END { print s + 0 }')
+      local cnt_raw=""
+      cnt_raw=$(git --git-dir="$d" count-objects -v 2>/dev/null) || {
+        echo "HEAD_UNVERIFIED_LOCAL_SNAPSHOT"
+        return 1
+      }
+      local_objects=$(printf '%s\n' "$cnt_raw" | awk '/^(count|in-pack):/ { s += $2 } END { print s + 0 }') || {
+        echo "HEAD_UNVERIFIED_LOCAL_SNAPSHOT"
+        return 1
+      }
       [ "${local_objects:-1}" = 0 ] && return 0
     fi
   fi
@@ -1100,34 +1140,318 @@ run_git_with_https_auth() {
   fi
 }
 
+_read_direct_symref_file() {
+  local f="$1" raw="" sym_val="" link_target=""
+  if [ -L "$f" ]; then
+    link_target=$(readlink "$f" 2>/dev/null) || return 2
+    case "$link_target" in
+      refs/heads/.invalid) return 1 ;;
+      refs/*)
+        if git check-ref-format "$link_target" >/dev/null 2>&1; then
+          printf '%s\n' "$link_target"
+          return 0
+        fi
+        return 1
+        ;;
+    esac
+    if [ -e "$f" ] && [ ! -r "$f" ]; then
+      return 2
+    fi
+    return 1
+  fi
+  [ -e "$f" ] || return 1
+  [ -f "$f" ] && [ -r "$f" ] || return 2
+  raw=$(cat "$f" 2>/dev/null) || return 2
+  case "$raw" in
+    ref:*)
+      sym_val="${raw#ref:}"
+      sym_val="${sym_val#"${sym_val%%[![:space:]]*}"}"
+      sym_val="${sym_val%"${sym_val##*[![:space:]]}"}"
+      case "$sym_val" in
+        ""|refs/heads/.invalid) return 1 ;;
+      esac
+      if git check-ref-format "$sym_val" >/dev/null 2>&1; then
+        printf '%s\n' "$sym_val"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+_snapshot_mirror_refs() {
+  local gitdir="$1" resolved="" loose_files="" loose_syms="" loose_file="" refs_prefix="" rel_part="" rel_ref="" sym_t="" sym_rc=0 rt_b64="" rt_snap_tmp="" rt_b64_raw=""
+  resolved=$(git --git-dir="$gitdir" for-each-ref --format='%(refname)	%(objectname)	%(symref)' 2>/dev/null) || return 1
+  if [ -d "$gitdir/reftable" ]; then
+    rt_snap_tmp=$(mktemp "${TMPDIR:-/tmp}/gts-rt-snap.XXXXXX") || return 1
+    if ! tar -C "$gitdir" -cf "$rt_snap_tmp" reftable 2>/dev/null || [ ! -s "$rt_snap_tmp" ]; then
+      rm -f "$rt_snap_tmp"
+      return 1
+    fi
+    rt_b64_raw=$(base64 < "$rt_snap_tmp" 2>/dev/null) || { rm -f "$rt_snap_tmp"; return 1; }
+    rm -f "$rt_snap_tmp"
+    rt_b64=$(printf '%s' "$rt_b64_raw" | tr -d '\r\n') || return 1
+    [ -n "$rt_b64" ] || return 1
+    printf '#REFTABLE_B64#\t%s\n' "$rt_b64"
+    if [ -n "$resolved" ]; then
+      printf '%s\n' "$resolved"
+    fi
+    return 0
+  fi
+  if [ -d "$gitdir/refs" ]; then
+    refs_prefix="$gitdir/refs/"
+    loose_files=$(find "$gitdir/refs" \( -type f -o -type l \) 2>/dev/null) || return 1
+    if [ -n "$loose_files" ]; then
+      while IFS= read -r loose_file; do
+        [ -n "$loose_file" ] || continue
+        if [ ! -L "$loose_file" ] && [ -e "$loose_file" ] && [ ! -r "$loose_file" ]; then
+          return 1
+        fi
+        rel_part=${loose_file#"$refs_prefix"}
+        rel_ref="refs/$rel_part"
+        git check-ref-format "$rel_ref" >/dev/null 2>&1 || continue
+        sym_rc=0
+        sym_t=$(_read_direct_symref_file "$loose_file") || sym_rc=$?
+        [ "$sym_rc" -eq 2 ] && return 1
+        [ -n "$sym_t" ] || continue
+        loose_syms="${loose_syms}${loose_syms:+
+}${rel_ref}	-	${sym_t}"
+      done <<< "$loose_files"
+    fi
+  fi
+  {
+    if [ -n "$loose_syms" ]; then
+      printf '%s\n' "$loose_syms"
+    fi
+    printf '%s\n' "---RESOLVED---"
+    if [ -n "$resolved" ]; then
+      printf '%s\n' "$resolved"
+    fi
+  } | awk -F '\t' '
+    $0 == "---RESOLVED---" { in_res = 1; next }
+    !in_res && $1 != "" { seen_sym[$1] = 1; print $0; next }
+    in_res && $1 != "" && !($1 in seen_sym) { print $0 }
+  ' || return 1
+}
+
+_restore_mirror_refs() {
+  local gitdir="$1" snap="$2" sym_head="$3" head_oid="$4"
+  local rb_rc=0 post_refs="" to_delete="" cur_ref="" direct_updates="" sym_pairs="" snap_ref="" snap_sym="" rt_b64="" rt_tmp=""
+  local tab_ch
+  tab_ch=$(printf '\t') || return 1
+  rt_b64=$(awk -F '\t' '!done && $1 == "#REFTABLE_B64#" { print $2; done = 1 }' <<< "$snap") || return 1
+  if [ -n "$rt_b64" ] || [ -d "$gitdir/reftable" ]; then
+    [ -n "$rt_b64" ] || return 1
+    rt_tmp=$(mktemp -d "${TMPDIR:-/tmp}/gts-rt-rb.XXXXXX") || return 1
+    printf '%s' "$rt_b64" > "$rt_tmp/reftable.b64" || { rm -rf "$rt_tmp"; return 1; }
+    if ! (base64 -d < "$rt_tmp/reftable.b64" > "$rt_tmp/reftable.tar" 2>/dev/null || base64 -D < "$rt_tmp/reftable.b64" > "$rt_tmp/reftable.tar" 2>/dev/null) \
+      || ! tar -xf "$rt_tmp/reftable.tar" -C "$rt_tmp" 2>/dev/null \
+      || [ ! -d "$rt_tmp/reftable" ]; then
+      rm -rf "$rt_tmp"
+      return 1
+    fi
+    rm -f "$rt_tmp/reftable.b64" "$rt_tmp/reftable.tar" 2>/dev/null || true
+    rm -rf "$gitdir/reftable.rb_old" 2>/dev/null || true
+    if [ -e "$gitdir/reftable" ] && ! mv "$gitdir/reftable" "$gitdir/reftable.rb_old" 2>/dev/null; then
+      rm -rf "$rt_tmp"
+      return 1
+    fi
+    if ! mv "$rt_tmp/reftable" "$gitdir/reftable" 2>/dev/null; then
+      [ -d "$gitdir/reftable.rb_old" ] && mv "$gitdir/reftable.rb_old" "$gitdir/reftable" 2>/dev/null || true
+      rm -rf "$rt_tmp"
+      return 1
+    fi
+    rm -rf "$rt_tmp" "$gitdir/reftable.rb_old" 2>/dev/null || true
+    git --git-dir="$gitdir" refs verify >/dev/null 2>&1 || return 1
+    return 0
+  fi
+  post_refs=$(_snapshot_mirror_refs "$gitdir") || return 1
+  to_delete=$(
+    {
+      if [ -n "$snap" ]; then
+        printf '%s\n' "$snap"
+      fi
+      printf '%s\n' "---POST---"
+      if [ -n "$post_refs" ]; then
+        printf '%s\n' "$post_refs"
+      fi
+    } | awk -F '\t' '
+      $0 == "---POST---" { in_post = 1; next }
+      !in_post && $1 != "" && $1 != "#REFTABLE_B64#" {
+        snap_kind[$1] = ($3 != "" ? "sym" : "dir")
+        next
+      }
+      in_post && $1 != "" && $1 != "#REFTABLE_B64#" {
+        cur_kind = ($3 != "" ? "sym" : "dir")
+        sk = ($1 in snap_kind) ? snap_kind[$1] : "none"
+        if (sk == "none" || sk != cur_kind) print $1
+      }
+    '
+  ) || { rb_rc=1; to_delete=""; }
+  if [ -n "$to_delete" ]; then
+    while IFS= read -r cur_ref; do
+      [ -n "$cur_ref" ] || continue
+      git --git-dir="$gitdir" update-ref --no-deref -d "$cur_ref" >/dev/null 2>&1 || rb_rc=1
+    done <<< "$to_delete"
+  fi
+  direct_updates=$(awk -F '\t' '$1 != "" && $1 != "#REFTABLE_B64#" && $2 != "" && $2 != "-" && $3 == "" { printf "update %s %s\n", $1, $2 }' <<< "$snap") || { rb_rc=1; direct_updates=""; }
+  if [ -n "$direct_updates" ]; then
+    printf '%s\n' "$direct_updates" | git --git-dir="$gitdir" update-ref --no-deref --stdin >/dev/null 2>&1 || rb_rc=1
+  fi
+  sym_pairs=$(awk -F '\t' '$1 != "" && $1 != "#REFTABLE_B64#" && $3 != "" { printf "%s\t%s\n", $1, $3 }' <<< "$snap") || { rb_rc=1; sym_pairs=""; }
+  if [ -n "$sym_pairs" ]; then
+    while IFS="$tab_ch" read -r snap_ref snap_sym; do
+      [ -n "$snap_ref" ] && [ -n "$snap_sym" ] || continue
+      git --git-dir="$gitdir" symbolic-ref "$snap_ref" "$snap_sym" >/dev/null 2>&1 || rb_rc=1
+    done <<< "$sym_pairs"
+  fi
+  if [ -n "$sym_head" ]; then
+    git --git-dir="$gitdir" symbolic-ref HEAD "$sym_head" >/dev/null 2>&1 || rb_rc=1
+  elif [ -n "$head_oid" ]; then
+    git --git-dir="$gitdir" update-ref --no-deref HEAD "$head_oid" >/dev/null 2>&1 || rb_rc=1
+  fi
+  return "$rb_rc"
+}
+
+_path_dev_ino() {
+  local p="$1" out=""
+  out=$(stat -c '%d:%i' -- "$p" 2>/dev/null || stat -f '%d:%i' -- "$p" 2>/dev/null || ls -di -- "$p" 2>/dev/null | awk 'NR==1 { print $1 }') || return 1
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  return 1
+}
+
+_publish_staged_clone() {
+  local src="$1" dst="$2" base="" src_ino="" dst_ino="" nested_ino="" _rem_path="" _pdir=""
+  base=$(basename "$src")
+  [ -d "$src" ] && [ ! -L "$src" ] || return 1
+  src_ino=$(_path_dev_ino "$src") || return 1
+  [ ! -e "$dst" ] && [ ! -L "$dst" ] || return 1
+
+  mv -n -T "$src" "$dst" 2>/dev/null || true
+  if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+    dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)
+    if [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then
+      return 0
+    fi
+    if [ -d "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+      nested_ino=$(_path_dev_ino "$dst/$base" 2>/dev/null || true)
+      if [ -n "$nested_ino" ] && [ "$nested_ino" = "$src_ino" ]; then
+        mv "$dst/$base" "$src" 2>/dev/null || true
+      fi
+    fi
+    return 1
+  fi
+  if [ -e "$dst" ] || [ -L "$dst" ]; then
+    return 1
+  fi
+
+  _rem_path="${PATH:-}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:"
+  while [ -n "$_rem_path" ]; do
+    _pdir="${_rem_path%%:*}"
+    _rem_path="${_rem_path#*:}"
+    case "$_pdir" in
+      /*) ;;
+      *) continue ;;
+    esac
+    [ -x "$_pdir/python3" ] || continue
+    "$_pdir/python3" -c '
+import ctypes, os, sys
+s, d = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2])
+libc = ctypes.CDLL(None, use_errno=True)
+if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+    fn = libc.renamex_np
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(s, d, 4) != 0:
+        sys.exit(1)
+elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+    fn = libc.renameat2
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(-100, s, -100, d, 1) != 0:
+        sys.exit(1)
+else:
+    sys.exit(2)
+' "$src" "$dst" >/dev/null 2>&1 || true
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+      dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)
+      if [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then
+        return 0
+      fi
+      return 1
+    fi
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+      return 1
+    fi
+  done
+  return 1
+}
+
+_sync_worker_trap() {
+  local _sig_rc="${1:-0}"
+  trap '' INT TERM HUP EXIT
+  if [ "${_SYNC_TXN_MODE:-}" = "fetch" ] && [ -n "${_SYNC_TXN_DIR:-}" ] && [ -d "${_SYNC_TXN_DIR}" ]; then
+    local _rb_msg="INTERRUPTED"
+    if ! _restore_mirror_refs "$_SYNC_TXN_DIR" "${_SYNC_TXN_SNAP:-}" "${_SYNC_TXN_SYM_HEAD:-}" "${_SYNC_TXN_HEAD_OID:-}"; then
+      _rb_msg="INTERRUPTED;ROLLBACK_FAILED"
+    fi
+    _SYNC_TXN_MODE=""
+    [ -n "${_SYNC_TXN_REPO:-}" ] && echo "FAIL fetch ${_SYNC_TXN_REPO} :: ${_rb_msg}"
+  elif [ "${_SYNC_TXN_MODE:-}" = "clone" ] && [ -n "${_SYNC_TXN_DIR:-}" ]; then
+    rm -rf "${_SYNC_TXN_DIR}" 2>/dev/null || true
+    _SYNC_TXN_MODE=""
+    [ -n "${_SYNC_TXN_REPO:-}" ] && echo "FAIL clone ${_SYNC_TXN_REPO} :: INTERRUPTED"
+  fi
+  [ -n "${GITQ_WORKER_DIR:-}" ] && rm -f "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
+  if [ "$_sig_rc" -ne 0 ]; then
+    exit "$_sig_rc"
+  fi
+}
+
 sync_one() {
   local r=$1
   # 注意：不要写 `local r=$1 d=$ROOT/$OWNER/$r.git` —— local/declare 会先把整行
   # 参数展开再赋值，$r 取到的是外层（未定义）的值，目录名会变成裸 ".git"（踩过）。
   local d="$ROOT/$OWNER/$r.git"
   local out rc=0 low lc cand action head_error
-  local remote_name="" remote_count=0 rname remotes_out="" local_refs_snap="" local_objects=0 pre_refs="" pre_rc=0 post_refs=""
+  local remote_name="" remote_count=0 rname remotes_out="" local_refs_snap="" local_objects=0 pre_refs="" pre_rc=0 prev_sym_head="" prev_head_oid=""
+  _SYNC_TXN_MODE=""
+  _SYNC_TXN_DIR=""
+  _SYNC_TXN_SNAP=""
+  _SYNC_TXN_SYM_HEAD=""
+  _SYNC_TXN_HEAD_OID=""
+  _SYNC_TXN_REPO="$r"
+  trap '_sync_worker_trap 0' EXIT
+  trap '_sync_worker_trap 130' INT
+  trap '_sync_worker_trap 143' TERM
+  trap '_sync_worker_trap 129' HUP
   case "$r" in
     ""|.|..|*[!A-Za-z0-9._-]*)
       echo "FAIL invalid $r :: INVALID_REPO_NAME"
       return 1
       ;;
   esac
-  if [ ! -d "$d" ]; then
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then
     # 2026-10-14：历史镜像目录可能是大小写变体（API 给规范名，磁盘是早期按别的方式建的，
     # 如 ha-s3-env vs HA-s3-ENV）。大小写不敏感找现有目录并**原地更新**，避免每轮克隆出重复目录。
     lc=$(printf '%s' "$r" | tr 'A-Z' 'a-z')
     for cand in "$ROOT/$OWNER"/*.git; do
-      [ -e "$cand" ] || continue
+      [ -e "$cand" ] || [ -L "$cand" ] || continue
       low=$(basename "$cand" .git | tr 'A-Z' 'a-z')
       if [ "$low" = "$lc" ]; then d="$cand"; break; fi
     done
   fi
+  if [ ! -d "$d" ] && { [ -e "$d" ] || [ -L "$d" ]; }; then
+    echo "FAIL clone $r :: DESTINATION_EXISTS_NOT_DIR"
+    return 1
+  fi
+  local clone_stage_dir="" clone_dest="" work_d="$d"
   if [ -d "$d" ]; then
     action=fetch
-    # 2.0.3 N8：fd 9（flock 同步锁）会被 git 子进程继承；自动 gc 若以守护进程脱离，会在 sync.sh 退出后继续占锁，
-    # 让后续同步误报 SYNC_BUSY。把镜像库设为前台 gc（仍受下面 300s 超时约束）。写入仓库本地配置，与 Git 版本无关。
-    git --git-dir="$d" config gc.autoDetach false >/dev/null 2>&1 || true
     if ! remotes_out=$(git --git-dir="$d" remote 2>/dev/null); then
       echo "FAIL head $r :: HEAD_UNVERIFIED_REMOTE_LIST"
       return 1
@@ -1145,26 +1469,65 @@ sync_one() {
     fi
 
     # 审计 #2：对已有历史仓，在破坏性 `remote update --prune` 之前先记录本地 ref 快照并核实远端是否已变空；
-    # 若远端确已变空，直接 fail closed 而不执行 prune，避免把旧分支 ref 修剪掉导致历史检索和读取不可用。
-    local_refs_snap=$(git --git-dir="$d" for-each-ref --format='update %(refname) %(objectname)' 2>/dev/null || true)
-    local_objects=$(git --git-dir="$d" count-objects -v 2>/dev/null | awk '/^(count|in-pack):/ { s += $2 } END { print s + 0 }')
-    if [ -n "$remote_name" ] && { [ -n "$local_refs_snap" ] || [ "${local_objects:-0}" != "0" ]; }; then
+    # 若本地枚举失败或远端确已变空，直接 fail closed 而不执行 prune，避免把旧分支 ref 修剪掉导致历史检索和读取不可用。
+    local local_cnt_raw="" local_has_refs=0 remote_has_refs=0 _rem_url="" head_sym_rc=0
+    prev_sym_head=$(_read_direct_symref_file "$d/HEAD") || head_sym_rc=$?
+    if [ "$head_sym_rc" -eq 2 ]; then
+      echo "FAIL head $r :: HEAD_UNVERIFIED_LOCAL_SNAPSHOT"
+      return 1
+    fi
+    if [ -z "$prev_sym_head" ]; then
+      prev_sym_head=$(git --git-dir="$d" symbolic-ref --no-recurse -q HEAD 2>/dev/null || git --git-dir="$d" symbolic-ref -q HEAD 2>/dev/null || true)
+    fi
+    if [ -z "$prev_sym_head" ]; then
+      prev_head_oid=$(git --git-dir="$d" rev-parse --verify -q HEAD 2>/dev/null || true)
+    fi
+    if ! local_refs_snap=$(_snapshot_mirror_refs "$d") \
+      || ! local_cnt_raw=$(git --git-dir="$d" count-objects -v 2>/dev/null) \
+      || ! local_has_refs=$(awk -F '\t' '$1 != "" && $1 != "#REFTABLE_B64#" { found = 1 } END { print found + 0 }' <<< "$local_refs_snap") \
+      || ! local_objects=$(printf '%s\n' "$local_cnt_raw" | awk '/^(count|in-pack):/ { s += $2 } END { print s + 0 }'); then
+      echo "FAIL head $r :: HEAD_UNVERIFIED_LOCAL_SNAPSHOT"
+      return 1
+    fi
+    if [ -n "$remote_name" ] && { [ "$local_has_refs" -eq 1 ] || [ "${local_objects:-0}" != "0" ]; }; then
       pre_rc=0
       pre_refs=$(GIT_TERMINAL_PROMPT=0 _run_git_for_mirror "$d" "$remote_name" _run_timeout 300 \
         git --git-dir="$d" ls-remote -- "$remote_name" 2>/dev/null) || pre_rc=$?
-      if [ "$pre_rc" -eq 0 ] && [ -z "$pre_refs" ]; then
+      if [ "$pre_rc" -ne 0 ]; then
+        echo "FAIL fetch $r :: preflight ls-remote failed (rc=$pre_rc)"
+        return 1
+      fi
+      if ! remote_has_refs=$(awk '(length($1) == 40 || length($1) == 64) && $1 ~ /^[0-9a-fA-F]+$/ && $2 ~ /^refs\// { found = 1 } END { print found + 0 }' <<< "$pre_refs"); then
+        echo "FAIL head $r :: HEAD_UNVERIFIED_REMOTE_HEAD"
+        return 1
+      fi
+      if [ "$remote_has_refs" -ne 1 ]; then
         echo "FAIL head $r :: HEAD_UNVERIFIED_REMOTE_HEAD"
         return 1
       fi
     fi
 
+    # 2.0.3 N8：fd 9（flock 同步锁）会被 git 子进程继承；自动 gc 若以守护进程脱离，会在 sync.sh 退出后继续占锁，
+    # 让后续同步误报 SYNC_BUSY。把镜像库设为前台 gc（仍受下面 300s 超时约束）。写入仓库本地配置，与 Git 版本无关。
+    git --git-dir="$d" config gc.autoDetach false >/dev/null 2>&1 || true
+    _SYNC_TXN_DIR="$d"
+    _SYNC_TXN_SNAP="$local_refs_snap"
+    _SYNC_TXN_SYM_HEAD="$prev_sym_head"
+    _SYNC_TXN_HEAD_OID="$prev_head_oid"
+    _SYNC_TXN_MODE="fetch"
+    if [ -n "${GITQ_WORKER_DIR:-}" ] && [ -d "${GITQ_WORKER_DIR}" ]; then
+      : > "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
+    fi
     if [ -n "$API_TOKEN" ] && [ -n "$remote_name" ]; then
       if _remote_url_matches_api_origin "$d" "$remote_name"; then
         out=$(run_git_with_https_auth _run_timeout 300 git --git-dir="$d" remote update --prune 2>&1) || rc=1
       else
-        if _git_remote_url "$d" "$remote_name" 2>/dev/null | grep -qiE '^https?://'; then
-          log "WARN remote-origin-mismatch ${r}（已跳过 HTTPS 凭据绑定）"
-        fi
+        _rem_url=$(_git_remote_url "$d" "$remote_name" 2>/dev/null || true)
+        case "$_rem_url" in
+          [Hh][Tt][Tt][Pp]://*| [Hh][Tt][Tt][Pp][Ss]://*)
+            log "WARN remote-origin-mismatch ${r}（已跳过 HTTPS 凭据绑定）"
+            ;;
+        esac
         out=$(_run_timeout 300 git --git-dir="$d" remote update --prune 2>&1) || rc=1
       fi
     else
@@ -1174,10 +1537,27 @@ sync_one() {
       local _safe_fetch_out="$out"
       [ -n "$API_TOKEN" ] && _safe_fetch_out="${_safe_fetch_out//"$API_TOKEN"/[REDACTED]}"
       _safe_fetch_out=$(printf '%s' "$_safe_fetch_out" | sed -E 's#(://[^/@[:space:]]+:)[^/@[:space:]]+@#\1[REDACTED]@#g; s#(://)[^/:@[:space:]]+@#\1[REDACTED]@#g' | tail -2 | tr '\n' ' ')
+      if ! _restore_mirror_refs "$d" "$local_refs_snap" "$prev_sym_head" "$prev_head_oid"; then
+        _safe_fetch_out="${_safe_fetch_out};ROLLBACK_FAILED"
+      fi
+      _SYNC_TXN_MODE=""
+      [ -n "${GITQ_WORKER_DIR:-}" ] && rm -f "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
       echo "FAIL fetch $r :: $_safe_fetch_out"
     fi
   else
     action=clone
+    if ! mkdir -p "$ROOT/$OWNER" 2>/dev/null || [ ! -d "$ROOT/$OWNER" ] \
+      || ! clone_stage_dir=$(mktemp -d "$ROOT/$OWNER/.clone-stage-${r}.XXXXXX" 2>/dev/null); then
+      echo "FAIL clone $r :: STAGE_DIR_CREATE_FAILED"
+      return 1
+    fi
+    clone_dest="$clone_stage_dir/repo.tmp"
+    work_d="$clone_dest"
+    _SYNC_TXN_DIR="$clone_stage_dir"
+    _SYNC_TXN_MODE="clone"
+    if [ -n "${GITQ_WORKER_DIR:-}" ] && [ -d "${GITQ_WORKER_DIR}" ]; then
+      : > "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
+    fi
     # 通道（token OR ssh 通用性）：ssh 优先；ssh 失败且有 token 时，该仓改走 http(s)。
     local scheme="${API_BASE%%://*}"
     [ "$scheme" = "$API_BASE" ] && scheme="https"
@@ -1195,42 +1575,63 @@ sync_one() {
       src_https="$scheme://$hostpart/$OWNER/$r.git"
     fi
     if [ "$TRANSPORT" = https ] && [ -n "$API_TOKEN" ]; then
-      out=$(run_git_with_https_auth _run_timeout 300 git clone --mirror -q "$src_https" "$d" 2>&1) || rc=1
+      out=$(run_git_with_https_auth _run_timeout 300 git clone --mirror -q "$src_https" "$clone_dest" 2>&1) || rc=1
     elif [ "$TRANSPORT" = https ]; then
-      out=$(_run_timeout 300 git clone --mirror -q "$src_https" "$d" 2>&1) || rc=1
+      out=$(_run_timeout 300 git clone --mirror -q "$src_https" "$clone_dest" 2>&1) || rc=1
     elif [ "$TRANSPORT" = auto ] && [ -n "$API_TOKEN" ]; then
       # 先试 ssh（网内快）；失败再试 https（token 兜底）
-      out=$(_run_timeout 300 git clone --mirror -q "$src_ssh" "$d" 2>&1) || rc=1
-      if [ $rc = 1 ] && [ ! -d "$d" ]; then
+      out=$(_run_timeout 300 git clone --mirror -q "$src_ssh" "$clone_dest" 2>&1) || rc=1
+      if [ $rc = 1 ]; then
+        rm -rf "$clone_dest" 2>/dev/null || true
         log "INFO clone $r 经 ssh 失败，改走 https(token)"
         # 审计 #11：必须先清零 rc，按最后一次实际尝试（HTTPS 回退）决定成败，成功后继续 HEAD 校验。
         rc=0
-        out=$(run_git_with_https_auth _run_timeout 300 git clone --mirror -q "$src_https" "$d" 2>&1) || rc=1
+        out=$(run_git_with_https_auth _run_timeout 300 git clone --mirror -q "$src_https" "$clone_dest" 2>&1) || rc=1
       fi
     else
-      out=$(_run_timeout 300 git clone --mirror -q "$src_ssh" "$d" 2>&1) || rc=1
+      out=$(_run_timeout 300 git clone --mirror -q "$src_ssh" "$clone_dest" 2>&1) || rc=1
     fi
     if [ "$rc" = 1 ]; then
+      rm -rf "$clone_stage_dir" 2>/dev/null || true
+      _SYNC_TXN_MODE=""
+      [ -n "${GITQ_WORKER_DIR:-}" ] && rm -f "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
       local _safe_clone_out="$out"
       [ -n "$API_TOKEN" ] && _safe_clone_out="${_safe_clone_out//"$API_TOKEN"/[REDACTED]}"
       _safe_clone_out=$(printf '%s' "$_safe_clone_out" | sed -E 's#(://[^/@[:space:]]+:)[^/@[:space:]]+@#\1[REDACTED]@#g; s#(://)[^/:@[:space:]]+@#\1[REDACTED]@#g' | tail -2 | tr '\n' ' ')
       echo "FAIL clone $r :: $_safe_clone_out"
     fi
   fi
-  if [ "$rc" -eq 0 ] && [ "$action" = clone ] && [ -d "$d" ]; then
-    git --git-dir="$d" config gc.autoDetach false >/dev/null 2>&1 || true
+  if [ "$rc" -eq 0 ] && [ "$action" = clone ] && [ -d "$work_d" ]; then
+    git --git-dir="$work_d" config gc.autoDetach false >/dev/null 2>&1 || true
   fi
   if [ "$rc" -eq 0 ]; then
-    if head_error=$(converge_default_head "$d"); then
+    if head_error=$(converge_default_head "$work_d"); then
+      if [ "$action" = clone ]; then
+        if ! _publish_staged_clone "$clone_dest" "$d"; then
+          rm -rf "$clone_stage_dir" 2>/dev/null || true
+          _SYNC_TXN_MODE=""
+          [ -n "${GITQ_WORKER_DIR:-}" ] && rm -f "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
+          echo "FAIL clone $r :: DESTINATION_CONFLICT"
+          return 1
+        fi
+        _SYNC_TXN_MODE=""
+        rm -rf "$clone_stage_dir" 2>/dev/null || true
+      fi
+      _SYNC_TXN_MODE=""
+      [ -n "${GITQ_WORKER_DIR:-}" ] && rm -f "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
       echo "ok   $action $r"
     else
-      # 审计 #2（竞态兜底）：若远端在预检后、fetch 瞬间被清空导致本地 ref 被修剪，立刻从快照恢复旧 ref。
-      if [ "$action" = fetch ] && [ -n "$local_refs_snap" ]; then
-        post_refs=$(git --git-dir="$d" for-each-ref --format='%(refname)' 2>/dev/null || true)
-        if [ -z "$post_refs" ]; then
-          printf '%s\n' "$local_refs_snap" | git --git-dir="$d" update-ref --stdin 2>/dev/null || true
+      # 审计 #2（竞态兜底）：若远端在预检后、fetch 期间变更或变空导致 HEAD 无法核验，按抓取前快照完整回滚本地引用并检查回滚状态；
+      # 新克隆仓若 HEAD 校验失败，仅移除 mktemp 专属临时目录，绝不触碰最终目标路径。
+      if [ "$action" = fetch ]; then
+        if ! _restore_mirror_refs "$d" "$local_refs_snap" "$prev_sym_head" "$prev_head_oid"; then
+          head_error="${head_error};ROLLBACK_FAILED"
         fi
+      elif [ "$action" = clone ] && [ -n "$clone_stage_dir" ]; then
+        rm -rf "$clone_stage_dir" 2>/dev/null || true
       fi
+      _SYNC_TXN_MODE=""
+      [ -n "${GITQ_WORKER_DIR:-}" ] && rm -f "${GITQ_WORKER_DIR}/$$" 2>/dev/null || true
       echo "FAIL head $r :: $head_error"
       rc=1
     fi
@@ -1238,7 +1639,7 @@ sync_one() {
   return $rc
 }
 export -f _parse_http_url_origin _git_remote_url _remote_url_matches_api_origin _run_git_for_mirror
-export -f converge_default_head run_git_with_https_auth sync_one
+export -f converge_default_head run_git_with_https_auth _read_direct_symref_file _snapshot_mirror_refs _restore_mirror_refs _path_dev_ino _publish_staged_clone _sync_worker_trap sync_one
 export ROOT OWNER REMOTE TRANSPORT API_TOKEN GIT_USER API_BASE GITQ_EMPTY_REMOTE
 export EXPECTED_AUTH_ORIGIN EXPECTED_AUTH_PATH_PREFIX
 
@@ -1307,6 +1708,14 @@ ASKPASS_EOF
   exit 1
 }
 export GITQ_ASKPASS
+if [ -z "${GITQ_WORKER_DIR:-}" ] || [ ! -d "${GITQ_WORKER_DIR}" ]; then
+  GITQ_WORKER_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gitq-workers.XXXXXX" 2>/dev/null || mktemp -d "$ROOT/state/.workers.XXXXXX") || {
+    echo "SYNC_EXECUTOR_FAILED: 无法创建工作进程跟踪目录" >&2
+    exit 1
+  }
+  _OWN_WORKER_DIR=1
+fi
+export GITQ_WORKER_DIR
 
 case "$JOBS" in
   ''|*[!0-9]*|0)
@@ -1341,7 +1750,7 @@ if [ "$MULTI_OWNER" -eq 1 ]; then
           *)
             _item_lc=$(printf '%s' "$_item_r" | tr 'A-Z' 'a-z')
             for _cand_d in "$ROOT/$_mo"/*.git; do
-              [ -e "$_cand_d" ] || continue
+              [ -e "$_cand_d" ] || [ -L "$_cand_d" ] || continue
               _cand_lc=$(basename "$_cand_d" .git | tr 'A-Z' 'a-z')
               if [ "$_cand_lc" = "$_item_lc" ]; then
                 _mo_only+=("$(basename "$_cand_d" .git)")
@@ -1440,7 +1849,7 @@ else
   # 审计 #6：不关闭锁描述符 fd 9，避免工作进程仍在写镜像时外层锁被提前释放；
   # 搭配 `_run_timeout`（GNU timeout --foreground）确保取消时 sync.sh 与所有 git 工作进程同组退出并原子释放锁。
   if [ "${#repos[@]}" -gt 0 ]; then
-    printf '%s\n' "${repos[@]+"${repos[@]}"}" | xargs -P "$JOBS" -I{} bash -c 'sync_one "$@"' _ {} > "$OUT" 2>&1 || xargs_rc=$?
+    printf '%s\n' "${repos[@]+"${repos[@]}"}" | xargs -P "$JOBS" -I{} bash -uo pipefail -c 'sync_one "$@"' _ {} > "$OUT" 2>&1 || xargs_rc=$?
   fi
   fail=$(grep -c '^FAIL[[:space:]]' "$OUT" 2>/dev/null || true)
   ok=$(grep -c '^ok[[:space:]]' "$OUT" 2>/dev/null || true)

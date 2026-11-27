@@ -8,10 +8,11 @@ indexer.py — gitea 镜像文档/会话 SQLite FTS5 全文索引构建与检索
 """
 
 import argparse
+import bisect
 import contextlib
 import fnmatch
+import hashlib
 import json
-import bisect
 import os
 from pathlib import Path
 import re
@@ -354,6 +355,104 @@ def _perf_log_enabled():
     return raw not in ("0", "false", "off", "no", "none")
 
 
+def _snapshot_immutable_sigs(db_str, wal_path):
+    """Capture (db_sig, wal_sig) and fail closed if -wal is non-empty or unverifiable."""
+    try:
+        db_st = os.stat(db_str)
+    except OSError as exc:
+        raise sqlite3.OperationalError(f"unable to stat database file: {exc}") from exc
+    db_sig = (db_st.st_ino, db_st.st_size, getattr(db_st, "st_mtime_ns", int(db_st.st_mtime * 1e9)))
+    try:
+        wal_st = os.stat(wal_path)
+    except FileNotFoundError:
+        return db_sig, ("absent", 0, 0)
+    except OSError as exc:
+        raise sqlite3.OperationalError(
+            f"FTS_WAL_UNCHECKPOINTED: 检测到状态未知的 -wal ({exc}) 且只读环境无法挂载共享内存，拒绝返回可能过期的 ?immutable=1 主库快照"
+        ) from exc
+    if wal_st.st_size != 0:
+        raise sqlite3.OperationalError(
+            "FTS_WAL_UNCHECKPOINTED: 检测到非空 -wal 且只读环境无法挂载共享内存，拒绝返回可能过期的 ?immutable=1 主库快照；"
+            "请先在可写端执行 PRAGMA wal_checkpoint(TRUNCATE)"
+        )
+    return db_sig, ("empty", wal_st.st_ino, getattr(wal_st, "st_mtime_ns", int(wal_st.st_mtime * 1e9)))
+
+
+class _ImmutableCursor:
+    def __init__(self, raw_cursor, verifier):
+        self._cur = raw_cursor
+        self._verify = verifier
+
+    def execute(self, *args, **kwargs):
+        self._verify()
+        self._cur.execute(*args, **kwargs)
+        self._verify()
+        return self
+
+    def fetchone(self):
+        row = self._cur.fetchone()
+        self._verify()
+        return row
+
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        self._verify()
+        return rows
+
+    def __iter__(self):
+        for row in self._cur:
+            self._verify()
+            yield row
+        self._verify()
+
+    def close(self):
+        return self._cur.close()
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+
+class _ImmutableReadConnection:
+    def __init__(self, raw_conn, verifier):
+        self._conn = raw_conn
+        self._verify = verifier
+
+    def execute(self, *args, **kwargs):
+        self._verify()
+        cur = self._conn.execute(*args, **kwargs)
+        self._verify()
+        return _ImmutableCursor(cur, self._verify)
+
+    def cursor(self, *args, **kwargs):
+        return _ImmutableCursor(self._conn.cursor(*args, **kwargs), self._verify)
+
+    def close(self):
+        return self._conn.close()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _open_immutable_verified(uri_base, resolved_str, wal_path, timeout):
+    sig0 = _snapshot_immutable_sigs(resolved_str, wal_path)
+
+    def _verify():
+        cur_sig = _snapshot_immutable_sigs(resolved_str, wal_path)
+        if cur_sig != sig0:
+            raise sqlite3.OperationalError(
+                "FTS_WAL_UNCHECKPOINTED: ?immutable=1 读取期间检测到并发写入或 -wal 变更，拒绝返回不一致快照"
+            )
+
+    imm = sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
+    try:
+        imm.execute("PRAGMA schema_version;").fetchone()
+        _verify()
+        return _ImmutableReadConnection(imm, _verify)
+    except Exception:
+        imm.close()
+        raise
+
+
 def _connect_readonly_db(db_path, timeout=2.0):
     """Open an existing SQLite index strictly read-only without creating directories or WAL/SHM files on ro mounts.
 
@@ -361,32 +460,22 @@ def _connect_readonly_db(db_path, timeout=2.0):
     until the first statement runs. Probing PRAGMA schema_version eagerly forces any read-only mount /
     0555 directory OperationalError to surface here so we can fall back cleanly to ?immutable=1.
     """
-    uri_base = Path(db_path).resolve().as_uri()
+    resolved_db = Path(db_path).resolve()
+    uri_base = resolved_db.as_uri()
     busy_ms = max(1, int(float(timeout) * 1000))
-    parent = os.path.dirname(os.path.abspath(db_path)) or "."
-    wal_path = str(db_path) + "-wal"
-    shm_path = str(db_path) + "-shm"
+    resolved_str = str(resolved_db)
+    parent = str(resolved_db.parent) or "."
+    wal_path = resolved_str + "-wal"
+    shm_path = resolved_str + "-shm"
     try:
         parent_ro = (os.stat(parent).st_mode & 0o222) == 0
-        ro_mode_bits = (os.stat(db_path).st_mode & 0o222) == 0 or parent_ro
-        wal_nonempty = os.path.isfile(wal_path) and os.path.getsize(wal_path) > 0
-        shm_exists = os.path.isfile(shm_path)
     except OSError:
         parent_ro = False
-        ro_mode_bits = False
-        wal_nonempty = False
-        shm_exists = False
-    is_root = getattr(os, "geteuid", lambda: -1)() == 0
-    if (ro_mode_bits or not os.access(parent, os.W_OK) or not os.access(db_path, os.W_OK)) and not (
-        wal_nonempty and (shm_exists or not is_root or not parent_ro)
-    ):
-        imm = sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
-        try:
-            imm.execute("PRAGMA schema_version;").fetchone()
-            return imm
-        except Exception:
-            imm.close()
-            raise
+    # Preemptively skip ?mode=ro ONLY when the parent directory lacks write permission AND -shm is absent
+    # (prevents root CAP_DAC_OVERRIDE from creating a brand-new -shm inside a 0555 directory, while still
+    # permitting ?mode=ro when a usable -shm already exists alongside -wal).
+    if (parent_ro or not os.access(parent, os.W_OK)) and not os.path.exists(shm_path):
+        return _open_immutable_verified(uri_base, resolved_str, wal_path, timeout)
     conn = None
     try:
         conn = sqlite3.connect(f"{uri_base}?mode=ro", uri=True, timeout=timeout)
@@ -408,13 +497,7 @@ def _connect_readonly_db(db_path, timeout=2.0):
             or "read-only" in err_low
             or "unable to open database file" in err_low
         ):
-            imm = sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
-            try:
-                imm.execute("PRAGMA schema_version;").fetchone()
-                return imm
-            except Exception:
-                imm.close()
-                raise
+            return _open_immutable_verified(uri_base, resolved_str, wal_path, timeout)
         raise
     except Exception:
         if conn is not None:
@@ -707,7 +790,7 @@ class IndexLock:
 
 
 INDEX_IDENTITY_VERSION = 2
-SENSITIVE_FILTER_VERSION = 2
+SENSITIVE_FILTER_VERSION = 3
 
 
 def _index_identity_version(conn):
@@ -730,6 +813,8 @@ def _compute_policy_fp(exts):
         "sess": sess_obj,
         "v": 2,
     }
+    if not _sensitive_paths_enabled():
+        fp_obj["block_sensitive"] = False
     policy_fp = json.dumps(fp_obj, ensure_ascii=False, sort_keys=True)
     return policy_fp, sess_fp
 
@@ -839,10 +924,13 @@ def _require_current_index(conn, persist=False):
         )
 
 
-def extract_title(path_str, content):
-    # 尝试从 markdown 提取第一个一级标题
+def extract_title(path_str, content, truncated=False):
+    # 尝试从 markdown 提取第一个一级标题；若原文件在索引期被截断且该标题行恰好跨越截断点（无换行闭合），
+    # 必须回退到文件名以避免在 search_docs.title 中泄漏半截未闭合凭据。
     match = re.search(r'^\s*#\s+(.+)$', content, re.MULTILINE)
     if match:
+        if truncated and match.end() >= len(content.rstrip("\r\n")):
+            return os.path.basename(path_str)
         return match.group(1).strip()
     # 兜底取文件名
     return os.path.basename(path_str)
@@ -934,7 +1022,7 @@ SENSITIVE_OR_ARCHIVE_EXT_RE = re.compile(
 )
 SAFE_TEMPLATE_SUFFIX_RE = re.compile(r"\.(?:example|sample|template|tpl|dist|schema\.json)\Z", re.I)
 SENSITIVE_BASENAME_RE = re.compile(
-    r"^(?:\.env(?:\.[\s\S]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|\.(?:netrc|npmrc|pypirc|git-credentials|sync-token|admin-token|credentials\.ya?ml)|admin-credentials\.txt|infisical\.(?:json|token)|auth\.json|credentials\.json|service[-_]?account[\s\S]*\.json|\.(?:pgpass|htpasswd|dockercfg)|kubeconfig|[\s\S]*\.tfstate(?:\.backup)?)\Z",
+    r"^(?:\.env(?:\.[\s\S]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|\.(?:netrc|npmrc|pypirc|git-credentials|sync-token|admin-token|credentials\.ya?ml)|admin-credentials\.txt|infisical\.(?:json|token)|auth\.json|credentials\.json|\.mcp\.json|claude_desktop_config\.json|archive-viewer\.local\.json|service[-_]?account[\s\S]*\.json|\.(?:pgpass|htpasswd|dockercfg)|kubeconfig|[\s\S]*\.tfstate(?:\.backup)?)\Z",
     re.I,
 )
 # 路径感知条目：basename 太泛（credentials / config / config.json），必须连同父目录一起判断。
@@ -1097,6 +1185,9 @@ def get_head_commit_time(gitdir, ref):
     return 0
 
 
+_TRUNCATED_BODY_PREFIX = "\x00TRUNC\x00"
+
+
 class BlobReader:
     """持久化 `git cat-file --batch` 读取器。
 
@@ -1109,15 +1200,18 @@ class BlobReader:
     def __init__(self, gitdir):
         self.gitdir = gitdir
         self.p = None
+        self.last_truncated = False
 
     def _ensure_open(self):
-        if self.p is None:
+        if self.p is None or self.p.poll() is not None:
+            self.close()
             self.p = subprocess.Popen(
                 GN + [f"--git-dir={self.gitdir}", "cat-file", "--batch"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
 
     def read(self, blob_sha):
+        self.last_truncated = False
         try:
             self._ensure_open()
             self.p.stdin.write((blob_sha + "\n").encode())
@@ -1132,8 +1226,8 @@ class BlobReader:
                     self.p.stdout.read(int(parts[2]) + 1)
                 return None
             size = int(parts[2])
-            inline_safe = MAX_FILE_BYTES + 16
-            keep = size if size <= inline_safe else (MAX_FILE_BYTES + 24)
+            was_truncated = size > MAX_FILE_BYTES
+            keep = MAX_FILE_BYTES if was_truncated else size
             raw = self.p.stdout.read(keep)
             if len(raw) < keep:
                 return None
@@ -1142,15 +1236,16 @@ class BlobReader:
                 while remain > 0:
                     chunk = self.p.stdout.read(min(remain, 1 << 20))
                     if not chunk:
-                        break
+                        return None
                     remain -= len(chunk)
-            self.p.stdout.read(1)  # 对象体后的换行
+            if self.p.stdout.read(1) != b"\n":  # 对象体后的换行
+                return None
         except Exception:
             return None
 
-        if size > inline_safe:
-            # 回退末尾可能被截断的不完整 UTF-8 多字节序列，防止凭空制造尾随 U+FFFD；
-            # 截断后字节长度严格位于 (MAX_FILE_BYTES + 16, MAX_FILE_BYTES + 24]，与完整存储无交集。
+        self.last_truncated = was_truncated
+        if was_truncated:
+            # 回退末尾可能被截断的不完整 UTF-8 多字节序列，防止凭空制造尾随 U+FFFD。
             while raw and (raw[-1] & 0xC0) == 0x80:
                 raw = raw[:-1]
             if raw and raw[-1] >= 0xC0:
@@ -1340,11 +1435,13 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False, policy_f
                         raise IndexReadError(
                             f"INDEX_READ_FAILED: blob repo={repo} ref={ref} path={fpath}"
                         )
-                    title = extract_title(fpath, content)
+                    was_truncated = bool(getattr(reader, "last_truncated", False))
+                    title = extract_title(fpath, content, truncated=was_truncated)
                     kind = classify_kind(fpath)
                     title_idx = pretokenize(title)
                     body_idx = pretokenize(content)
-                    batch.append((fpath, blob_sha, title_idx, body_idx, kind, content))
+                    stored_body_raw = (_TRUNCATED_BODY_PREFIX + content) if was_truncated else content
+                    batch.append((fpath, blob_sha, title_idx, body_idx, kind, stored_body_raw))
                     if len(batch) >= BATCH_SIZE:
                         added_or_updated += _flush_batch(batch)
                         batch.clear()
@@ -1884,6 +1981,29 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
     with conn:
         conn.execute(f"PRAGMA user_version={INDEX_IDENTITY_VERSION}")
 
+    def _checkpoint_wal(target_conn, label, require_clean=False):
+        try:
+            target_conn.execute("PRAGMA busy_timeout=100;")
+            cp_row = target_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.Error as exc:
+            if require_clean:
+                raise IndexReadError(f"INDEX_WAL_CHECKPOINT_FAILED: 无法归档临时索引 WAL ({label}): {exc}") from exc
+            _write_stderr_utf8(f"[indexer] 提示: WAL checkpoint 未完成 ({label}: {exc})。\n")
+            return False
+        busy = int(cp_row[0]) if cp_row and cp_row[0] is not None else 0
+        log_f = int(cp_row[1]) if cp_row and len(cp_row) > 1 and cp_row[1] is not None else 0
+        ckpt_f = int(cp_row[2]) if cp_row and len(cp_row) > 2 and cp_row[2] is not None else 0
+        if busy != 0 or (log_f > 0 and ckpt_f < log_f):
+            if require_clean:
+                raise IndexReadError(
+                    f"INDEX_WAL_CHECKPOINT_BUSY: 临时索引 WAL 未能完整截断 (busy={busy}, log={log_f}, checkpointed={ckpt_f}): {label}"
+                )
+            _write_stderr_utf8(
+                f"[indexer] 提示: 检测到并发读取持有快照，WAL 暂保留未截断帧 (busy={busy}, log={log_f}, checkpointed={ckpt_f})。\n"
+            )
+            return False
+        return True
+
     if atomic_full:
         if missing_owners:
             raise IndexReadError(
@@ -1892,8 +2012,7 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
             )
         if not (failures and _existing_index_is_usable(db_path)):
             def _replace_db_file():
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                _checkpoint_wal(conn, work_path, require_clean=True)
                 conn.close()
                 _remove_db_files(db_path, ("-wal", "-shm"))
                 os.replace(work_path, db_path)
@@ -1920,6 +2039,7 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
                         live.execute("BEGIN IMMEDIATE")
                         live.rollback()
                         conn.backup(live)
+                        _checkpoint_wal(live, db_path, require_clean=False)
                 except sqlite3.DatabaseError as exc:
                     if _is_sqlite_locked_error(exc):
                         raise IndexReadError(
@@ -1938,6 +2058,7 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
         conn.close()
         _remove_db_files(work_path)
     else:
+        _checkpoint_wal(conn, db_path, require_clean=False)
         conn.close()
 
     if failures:
@@ -2026,6 +2147,22 @@ def _redact_secrets_enabled():
     )
 
 
+_HEX_BLOB_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$", re.ASCII)
+
+
+def _body_matches_blob_oid(text, blob_sha):
+    """Return True iff stored UTF-8 text hashes to the exact recorded Git blob OID."""
+    if not isinstance(text, str) or not isinstance(blob_sha, str) or not _HEX_BLOB_OID_RE.match(blob_sha):
+        return False
+    raw = text.encode("utf-8")
+    header = f"blob {len(raw)}\0".encode("ascii")
+    algo = hashlib.sha256 if len(blob_sha) == 64 else hashlib.sha1
+    h = algo()
+    h.update(header)
+    h.update(raw)
+    return h.hexdigest() == blob_sha.lower()
+
+
 def _load_legacy_blob_for_snippet(mirror_root, repo, ref, path_str, blob_sha=None):
     """Read the exact indexed blob so snippet masking has full-file context."""
     if not mirror_root or not repo or "/" not in repo:
@@ -2069,20 +2206,17 @@ def _load_legacy_blob_for_snippet(mirror_root, repo, ref, path_str, blob_sha=Non
         return None
 
 
-def _mask_private_key_blocks(raw):
-    """在整篇原文上遮蔽私钥块（BEGIN..END；无 END 时遮到首个非 PEM 正文行为止），
-    必须先于截窗口/截摘要，否则窗口只含块的中段时规则无从匹配。遵守 GITEA_REDACT_SECRETS 开关。
-
-    2.0.3 N1：全部 END 位置只收集一次并用二分定位，整体 O(n)
-    （旧实现对每个无 END 的 BEGIN 都重新向后搜到文末并复制剩余字符串，N 个 BEGIN ⇒ O(n²)）。"""
+def _mask_private_key_blocks_with_count(raw):
+    """在整篇原文上遮蔽私钥块并返回 (masked_text, block_count)，与 lib/security.mjs 1:1 对齐。"""
     if not _redact_secrets_enabled():
-        return raw
+        return raw, 0
     if not raw or "PRIVATE KEY" not in raw:
-        return raw
+        return raw, 0
     end_spans = [(m.start(), m.end()) for m in _PEM_END_RE.finditer(raw)]
     end_starts = [a for a, _ in end_spans]
     out = []
     pos = 0
+    block_count = 0
     for m in _PEM_BEGIN_RE.finditer(raw):
         if m.start() < pos:
             continue
@@ -2108,10 +2242,24 @@ def _mask_private_key_blocks(raw):
         out.append(raw[pos:start])
         out.append("[SECRET_REDACTED:private_key]")
         if idx == len(end_spans) and raw[end - 1] == "\n":
-            out.append("\n")
+            if end - 2 >= start and raw[end - 2] == "\r":
+                out.append("\r\n")
+            else:
+                out.append("\n")
         pos = end
+        block_count += 1
+    if block_count == 0:
+        return raw, 0
     out.append(raw[pos:])
-    return "".join(out)
+    return "".join(out), block_count
+
+
+def _mask_private_key_blocks(raw):
+    """在整篇原文上遮蔽私钥块（BEGIN..END；无 END 时遮到首个非 PEM 正文行为止），
+    必须先于截窗口/截摘要，否则窗口只含块的中段时规则无从匹配。遵守 GITEA_REDACT_SECRETS 开关。
+
+    2.0.3 N1：全部 END 位置只收集一次并用二分定位，整体 O(n)。"""
+    return _mask_private_key_blocks_with_count(raw)[0]
 
 
 _PLACEHOLDER_RE = re.compile(
@@ -2224,13 +2372,13 @@ _SINGLE_LINE_REDACT_RULES = (
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:slack_token]"),
     ("telegram_bot_token", re.compile(r"\b\d{8,11}:AA[0-9A-Za-z_-]{33}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:telegram_bot_token]"),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:jwt]"),
-    ("auth_header", re.compile(r"""(Authorization\s*:\s*(?:Bearer|token|Basic)\s+)([^\s'"`<>\\]{8,})""", re.I | re.ASCII), _replace_auth_header),
-    ("url_credentials", re.compile(r"""((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ftp)://[^/\s:@]{1,64}:)([^/\s@]{6,})(@)""", re.I | re.ASCII), _replace_url_creds),
+    ("auth_header", re.compile(r"""((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|token|Basic)\s+)([^\s'"`<>\\},;]{8,})""", re.I), _replace_auth_header),
+    ("url_credentials", re.compile(r"""((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ftp)://[^/\s:@]{1,64}:)([^/\s@]{6,})(@)""", re.I), _replace_url_creds),
     (
         "kv_secret",
         re.compile(
             r"""(?<![A-Za-z0-9_-])([_-]*)((?:[A-Za-z0-9]+[_-]+)*(api[_-]?key|secret[_-]?access[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|passphrase|passwd|password|pass|pwd|token|secret)["']?\s*[=:]\s*)(?:(")((?:\\.|[^"\\\r\n]){6,})"|(')((?:\\.|[^'\\\r\n]){6,})'|([^\s"'`,;<>}{()[\]\\]{8,}))""",
-            re.I | re.ASCII,
+            re.I,
         ),
         _replace_kv_secret,
     ),
@@ -2264,13 +2412,11 @@ def redact_secrets_text(raw):
     s = "" if raw is None else str(raw)
     if not s or not _redact_secrets_enabled():
         return s, 0, []
-    pre_markers = len(_REDACTED_MARKER_RE.findall(s))
-    out = _mask_private_key_blocks(s)
+    out, pk_count = _mask_private_key_blocks_with_count(s)
     count = 0
     rules = []
-    if out != s:
-        added_pk = max(1, len(_REDACTED_MARKER_RE.findall(out)) - pre_markers)
-        count += added_pk
+    if pk_count > 0:
+        count += pk_count
         rules.append("private_key_block")
     out, sl_count, sl_rules = _redact_single_line_secrets(out)
     count += sl_count
@@ -2297,6 +2443,35 @@ def _count_redacted_markers(*texts):
 _LITERAL_REDACT_SENTINEL_RE = re.compile(r"\x00LIT_REDACT:([A-Za-z0-9_]+)\x00")
 
 
+def _extract_redacted_title(path_str, raw_doc, truncated=False):
+    """Enforce pipeline order `Redact Full Document -> Extract Title` while preserving literal markers."""
+    if not raw_doc:
+        return redact_secrets_text(os.path.basename(path_str))
+    if not _redact_secrets_enabled():
+        return extract_title(path_str, raw_doc, truncated=truncated), 0, []
+    work = raw_doc
+    had_lit = False
+    if "[SECRET_REDACTED:" in work:
+        work = _REDACTED_MARKER_RE.sub(lambda m: f"\x00LIT_REDACT:{m.group(1)}\x00", work)
+        had_lit = True
+    pre_title = extract_title(path_str, work, truncated=False)
+    red_doc, doc_cnt, doc_rules = redact_secrets_text(work)
+    post_title = extract_title(path_str, red_doc, truncated=False)
+    cand_title, fn_cnt, fn_rules = redact_secrets_text(post_title)
+    t_cnt, t_rules = _count_redacted_markers(cand_title)
+    for rid in fn_rules:
+        if rid not in t_rules:
+            t_rules.append(rid)
+    if doc_cnt > 0 and pre_title != post_title and t_cnt == 0 and fn_cnt == 0:
+        t_cnt = 1
+        for rid in doc_rules:
+            if rid not in t_rules:
+                t_rules.append(rid)
+    if had_lit:
+        cand_title = _LITERAL_REDACT_SENTINEL_RE.sub(r"[SECRET_REDACTED:\1]", cand_title)
+    return cand_title, max(t_cnt, fn_cnt), t_rules
+
+
 def make_snippet(raw, tokens, width=120, return_meta=False):
     """先在完整原文上完成密钥脱敏，再折行、截取命中词附近片段并在非脱敏区加【】高亮。"""
     if not raw:
@@ -2307,17 +2482,28 @@ def make_snippet(raw, tokens, width=120, return_meta=False):
         had_lit_markers = True
     raw, _, _ = redact_secrets_text(raw)
     text = re.sub(r'[\r\n]+', ' ', raw)
-    marker_spans = [
+    marker_spans = sorted(
         (m.start(), m.end())
         for r_pat in (_REDACTED_MARKER_RE, _LITERAL_REDACT_SENTINEL_RE)
         for m in r_pat.finditer(text)
-    ]
+    )
+    marker_starts = [ms for ms, _ in marker_spans]
 
     def _overlaps_marker(a, b):
-        for ms, me in marker_spans:
-            if a < me and b > ms:
-                return True
-        return False
+        if not marker_spans or a >= b:
+            return False
+        idx = bisect.bisect_right(marker_starts, b - 1) - 1
+        return idx >= 0 and marker_spans[idx][1] > a
+
+    def _snap_marker_boundary(offset, pick_start=False):
+        if not marker_spans:
+            return offset
+        idx = bisect.bisect_right(marker_starts, offset - 1) - 1
+        if idx >= 0:
+            ms, me = marker_spans[idx]
+            if ms < offset < me:
+                return ms if pick_start else me
+        return offset
 
     low = text.lower()
     pos = -1
@@ -2337,19 +2523,11 @@ def make_snippet(raw, tokens, width=120, return_meta=False):
                 break
             search_from = i + 1
     if pos < 0:
-        end0 = min(len(text), width)
-        for ms, me in marker_spans:
-            if ms < end0 < me:
-                end0 = me
+        end0 = _snap_marker_boundary(min(len(text), width), pick_start=False)
         out_snip = text[:end0].strip()
     else:
-        start = max(0, pos - width // 3)
-        end = min(len(text), pos + len(hit_tok) + width)
-        for ms, me in marker_spans:
-            if ms < start < me:
-                start = ms
-            if ms < end < me:
-                end = me
+        start = _snap_marker_boundary(max(0, pos - width // 3), pick_start=True)
+        end = _snap_marker_boundary(min(len(text), pos + len(hit_tok) + width), pick_start=False)
         seg = text[start:end]
         # 仅在脱敏占位符之外的文本片段高亮命中 token，避免破坏 [SECRET_REDACTED:...] 标记
         protect_re = re.compile(r"(\[SECRET_REDACTED:[A-Za-z0-9_]+\]|\x00LIT_REDACT:[A-Za-z0-9_]+\x00)")
@@ -2602,45 +2780,53 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         has_more_seen = True
                         break
                     raw_title_before = title or ""
-                    safe_title, title_red_cnt, title_red_rules = redact_secrets_text(raw_title_before)
+                    safe_title = raw_title_before
+                    title_red_cnt = 0
+                    title_red_rules = []
                     snip_red_cnt = 0
                     snip_red_rules = []
                     if has_body_raw:
                         raw_row = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (snip,)).fetchone()
                         snip = raw_row[0] if raw_row else None
                     if has_body_raw and snip is not None:
-                        snip_bytes = len(snip.encode("utf-8"))
-                        if _redact_secrets_enabled() and snip_bytes > MAX_FILE_BYTES + 16:
-                            # Blob exceeded MAX_FILE_BYTES at index time: load complete blob so quotes/PEM
-                            # crossing the 500 KiB boundary are redacted before snippet slicing, or fail closed.
+                        explicit_trunc = snip.startswith(_TRUNCATED_BODY_PREFIX)
+                        clean_snip = snip[len(_TRUNCATED_BODY_PREFIX):] if explicit_trunc else snip
+                        verified_complete = (not explicit_trunc) and _body_matches_blob_oid(clean_snip, blob_sha)
+                        if _redact_secrets_enabled() and not verified_complete:
+                            # Blob exceeded MAX_FILE_BYTES at index time (\x00TRUNC\x00) or legacy/decoded row
+                            # cannot be cryptographically verified against its recorded Git blob OID:
+                            # load complete blob so credentials crossing truncation boundaries are redacted on
+                            # full source before title/snippet extraction, or fail closed on both fields.
                             full_blob = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
                             if full_blob is not None:
+                                safe_title, title_red_cnt, title_red_rules = _extract_redacted_title(p, full_blob)
                                 rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
                                     full_blob, q_tokens, return_meta=True
                                 )
                             else:
+                                safe_title, title_red_cnt, title_red_rules = redact_secrets_text(os.path.basename(p))
                                 rendered_snippet = "[SNIPPET_OMITTED:unverified_truncated_blob]"
-                        elif _redact_secrets_enabled() and (MAX_FILE_BYTES - 3) <= snip_bytes <= MAX_FILE_BYTES:
-                            # Pre-v2.0.4 RC3 index rows truncated right at MAX_FILE_BYTES: prefer full blob if present.
-                            full_blob = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
-                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
-                                full_blob if full_blob is not None else snip, q_tokens, return_meta=True
-                            )
                         else:
-                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
-                                snip, q_tokens, return_meta=True
+                            safe_title, title_red_cnt, title_red_rules = _extract_redacted_title(
+                                p, clean_snip, truncated=explicit_trunc
                             )
-                    elif not has_body_raw and not _redact_secrets_enabled():
-                        rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip()
+                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
+                                clean_snip, q_tokens, return_meta=True
+                            )
+                    elif not _redact_secrets_enabled():
+                        safe_title = raw_title_before
+                        rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip() if not has_body_raw else ""
                     else:
                         # 审计 #5：旧版 FTS 库无 body_raw 列时，SQLite snippet() 缺少多行私钥与完整上下文；
-                        # 尝试从本地裸镜像读取完整文件并按全文脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
+                        # 尝试从本地裸镜像读取完整文件并按全文脱敏后提取标题与摘要，若无法验证则 fail-closed 省略摘要并回退安全文件名标题。
                         legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
                         if legacy_raw is not None:
+                            safe_title, title_red_cnt, title_red_rules = _extract_redacted_title(p, legacy_raw)
                             rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
                                 legacy_raw, q_tokens, return_meta=True
                             )
                         else:
+                            safe_title, title_red_cnt, title_red_rules = redact_secrets_text(os.path.basename(p))
                             rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
                     red_cnt = 0
                     red_rules = []

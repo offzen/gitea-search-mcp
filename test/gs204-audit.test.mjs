@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -957,4 +957,1648 @@ test('SA01-03 audit closure (SA-01..SA-03): get_stats locked/corrupt guard, YAML
     'assert gts_mod.fmt_display_path(\'docs/inner"quote.md\') == \'docs/inner"quote.md\'',
   ].join('\n')], { env, encoding: 'utf8' });
   assert.equal(pySaCheck.status, 0, pySaCheck.stderr);
+});
+
+test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob reader, clipped commit subject/title/legacy FTS, non-string sync_mirror repo, policy_fp sensitive toggle, re-import empty guard, and unclosed PEM parity', { timeout: 60000 }, async (t) => {
+  const secMod = await import('../lib/security.mjs');
+  const srvMod = await import('../lib/server.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-rc4-tail-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const work = path.join(dir, 'work');
+  const mirror = path.join(dir, 'mirror');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  fs.mkdirSync(path.join(mirror, 'acme'), { recursive: true });
+
+  const env = makeEnv(home, dir, {
+    GITEA_MIRROR_ROOT: mirror,
+    GITEA_OWNERS: 'acme',
+    GITEA_ALLOW_NO_JIEBA: '1',
+  });
+
+  // T-09 + SA-03 + SA-07 + Boundary 5-Pack: JS redactSecrets <-> Python redact_secrets_text 1:1 parity on shared adversarial fixtures, unclosed multiline PEM (LF & CRLF), PEM count parity, idempotency, and 40-hex Git SHA preservation
+  const pemHdr = '-----BEGIN ' + 'RSA PRIVATE KEY-----';
+  const pemFtr = '-----END ' + 'RSA PRIVATE KEY-----';
+  const unclosedLf = `intro = 1\n${pemHdr}\nMIIEpAIBAAKCAQEA79qW1234567890abcdef+\nQ1w2E3r4T5y6U7i8O9p0AaBbCcDdEeFf==\nplain_after = 42\n`;
+  const unclosedCrlf = unclosedLf.replace(/\n/g, '\r\n');
+  const rLf = secMod.redactSecrets(unclosedLf);
+  const rCrlf = secMod.redactSecrets(unclosedCrlf);
+  assert.equal(rLf.text.includes('MIIEpAIBAAKCAQEA'), false, 'JS redactSecrets must mask unclosed multiline PEM body');
+  assert.equal(rLf.text.includes('plain_after = 42'), true, 'JS redactSecrets must preserve non-PEM trailing line');
+  assert.equal(rCrlf.text.includes('MIIEpAIBAAKCAQEA'), false, 'JS redactSecrets CRLF must mask unclosed multiline PEM body');
+  assert.equal(rCrlf.text.includes('\r\nplain_after = 42\r\n'), true);
+
+  // SA-03 shared adversarial fixtures (RED-02) & sensitive-path policy
+  const red02 = '{"Authorization": "Bearer opaque_demo_bearer_772199"}';
+  const rRed02 = secMod.redactSecrets(red02);
+  assert.equal(rRed02.text.includes('opaque_demo_bearer_772199'), false, 'RED-02 quoted JSON Authorization must be redacted');
+  assert.equal(rRed02.text.includes('Authorization'), true);
+  assert.equal(secMod.redactSecrets(rRed02.text).text, rRed02.text, 'RED-02 output must be idempotent');
+  assert.equal(secMod.redactSecrets(rRed02.text).count, 0, 'RED-02 second pass must report count=0');
+
+  for (const blockedPath of ['.mcp.json', 'sub/.mcp.json', 'claude_desktop_config.json', 'archive-viewer.local.json']) {
+    assert.equal(secMod.isSensitivePath(blockedPath), true, `JS isSensitivePath must block ${blockedPath}`);
+  }
+  for (const allowedPath of ['.mcp.json.example', 'claude_desktop_config.json.sample', 'archive-viewer.local.json.template']) {
+    assert.equal(secMod.isSensitivePath(allowedPath), false, `JS isSensitivePath must allow template ${allowedPath}`);
+  }
+
+  // SA-07: PEM block count parity when blocks already contain pre-existing [SECRET_REDACTED:...] markers
+  const twoPemWithMarkers = `${pemHdr}\n[SECRET_REDACTED:kv_secret]\nMIIEpAIBAAKCAQEA1111==\n${pemFtr}\nmid\n${pemHdr}\n[SECRET_REDACTED:auth_header]\nMIIEpAIBAAKCAQEA2222==\n${pemFtr}\n`;
+  const rTwoPem = secMod.redactSecrets(twoPemWithMarkers);
+  assert.equal(rTwoPem.count, 2);
+  assert.deepEqual(rTwoPem.rules, ['private_key_block']);
+
+  // Idempotency (RED-08) & Git SHA anti-false-positive (RED-09)
+  const idemOnce = secMod.redactSecrets('token=demo_idempotent_secret_4455');
+  const idemTwice = secMod.redactSecrets(idemOnce.text);
+  assert.equal(idemTwice.text, idemOnce.text);
+  assert.equal(idemTwice.count, 0);
+  const shaSample = 'commit: 0299255a3e1f359e3fe37882cc9dbcaa08c093b6';
+  assert.equal(secMod.redactSecrets(shaSample).count, 0);
+
+  // T-01 + T-02 + T-03 + SA-01 + T-05 fixtures: exact 512,017 / 512,020 / 512,023-byte blobs, >500 KiB heading-crossing secret, PEM-enclosed headings (short & >500 KiB), and >64 KiB commit subject secret
+  initRepoMain(work, env);
+  for (const exactBytes of [512017, 512020, 512023]) {
+    const marker = `ExactSize_${exactBytes}_Marker\n`;
+    const body = marker + 'a'.repeat(exactBytes - marker.length - 1) + '\n';
+    assert.equal(Buffer.byteLength(body, 'utf8'), exactBytes);
+    fs.writeFileSync(path.join(work, `band-${exactBytes}.md`), body);
+  }
+  const headingCrossSecret = ['SuperSecretBoundaryVal', '9988776655'].join('_');
+  const headingPad = '# BigHeadingCrossNeedle ' + 'h'.repeat(512000 - '# BigHeadingCrossNeedle '.length - '"password": "SuperSecret'.length);
+  fs.writeFileSync(path.join(work, 'heading-cross.md'), `${headingPad}"password": "${headingCrossSecret}"\nbody line after huge heading\n`);
+
+  // SA-01: headings inside PEM blocks must NOT leak as FTS titles in either short or >500 KiB reloaded documents
+  fs.writeFileSync(
+    path.join(work, 'pem-title-short.md'),
+    `${pemHdr}\n# ShortPemHeadingLeakSentinel\nMIIEpAIBAAKCAQEAshort==\n${pemFtr}\nShortPemPublicBodyNeedle\n`,
+  );
+  const hugePemPad = ('MIIEpAIBAAKCAQEAhuge0123456789abcdef0123456789abcdef0123456789ab\n').repeat(8100);
+  fs.writeFileSync(
+    path.join(work, 'pem-title-huge.md'),
+    `HugePemPublicBodyNeedle intro\n${pemHdr}\n# HugePemHeadingLeakSentinel\n${hugePemPad}${pemFtr}\ntrailer\n`,
+  );
+
+  fs.mkdirSync(path.join(work, 'secrets'), { recursive: true });
+  fs.writeFileSync(path.join(work, 'secrets', 'auth.json'), '{"note": "ToggleSensitivePolicyMarker204"}\n');
+  runGit(['-C', work, 'add', '.'], env);
+
+  const subjCrossSecret = ['CommitSubj64kSecret', '4433221100'].join('_');
+  // Subject length >65,536 (and also exercises full_h\th\td\tsubj prefix accounting) with a quoted secret crossing 64 KiB
+  const subjPad = 'CommitSubj64kNeedle ' + 'm'.repeat(65536 - 'CommitSubj64kNeedle '.length - '"password": "CommitSubj'.length);
+  const longCommitMsg = `${subjPad}"password": "${subjCrossSecret}"`;
+  const msgFile = path.join(dir, 'commit-msg.txt');
+  fs.writeFileSync(msgFile, longCommitMsg);
+  runGit(['-C', work, 'commit', '-q', '-F', msgFile], env);
+
+  // Also commit a second commit whose subject alone is 65,530 chars (<65,536) while raw git log line (>65,590) previously got clipped by _stream!
+  const midSecret = ['Subj65530WindowSecret', '7766554433'].join('_');
+  const midPad = 'Subj65530Needle ' + 'w'.repeat(65530 - 'Subj65530Needle '.length - `"password": "${midSecret}"`.length);
+  const midMsg = `${midPad}"password": "${midSecret}"`;
+  assert.equal(midMsg.length, 65530);
+  fs.writeFileSync(path.join(work, 'touch.md'), '# Touch\n');
+  runGit(['-C', work, 'add', 'touch.md'], env);
+  const midMsgFile = path.join(dir, 'commit-msg-mid.txt');
+  fs.writeFileSync(midMsgFile, midMsg);
+  runGit(['-C', work, 'commit', '-q', '-F', midMsgFile], env);
+
+  runGit(['clone', '-q', '--mirror', work, path.join(mirror, 'acme', 'tail.git')], env);
+
+  // T-01: must complete within 15s (previously hung forever on 512,017..512,023 bytes)
+  const buildRes = spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '--build'], {
+    env, encoding: 'utf8', timeout: 15000,
+  });
+  assert.equal(buildRes.status, 0, `indexer hung or failed on 512017..512023 blobs: ${buildRes.stderr} (signal=${buildRes.signal})`);
+
+  // T-03 + SA-04: when GITEA_MAX_BLOB_BYTES prevents loading the >500 KiB blob, BOTH snippet AND title fail closed (no secret prefix in title)
+  const tinyBlobEnv = { ...env, GITEA_MAX_BLOB_BYTES: '1024' };
+  const unverifiedFts = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'BigHeadingCrossNeedle', '--json'], {
+    env: tinyBlobEnv, encoding: 'utf8',
+  }).stdout);
+  assert.equal(unverifiedFts.total, 1);
+  assert.equal(unverifiedFts.results[0].snippet, '[SNIPPET_OMITTED:unverified_truncated_blob]');
+  assert.equal(unverifiedFts.results[0].title, 'heading-cross.md');
+  assert.equal(JSON.stringify(unverifiedFts).includes('SuperSecret'), false, 'unverified truncated FTS hit leaked heading secret prefix');
+
+  // When full blob CAN be loaded, heading & snippet are redacted on full source while preserving benign heading prefix
+  const verifiedFts = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'BigHeadingCrossNeedle', '--json'], {
+    env, encoding: 'utf8',
+  }).stdout);
+  assert.equal(verifiedFts.total, 1);
+  assert.equal(JSON.stringify(verifiedFts).includes('SuperSecret'), false, 'verified full-blob FTS hit leaked heading secret');
+  assert.equal(verifiedFts.results[0].title.startsWith('BigHeadingCrossNeedle '), true);
+  assert.match(verifiedFts.results[0].title, /\[SECRET_REDACTED:kv_secret\]/);
+
+  // SA-01: verify short and >500 KiB PEM-enclosed headings never leak in FTS title
+  const shortPemFts = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'ShortPemPublicBodyNeedle', '--json'], {
+    env, encoding: 'utf8',
+  }).stdout);
+  assert.equal(shortPemFts.total, 1);
+  assert.equal(shortPemFts.results[0].title, 'pem-title-short.md');
+  assert.equal(JSON.stringify(shortPemFts).includes('ShortPemHeadingLeakSentinel'), false);
+  assert.ok(shortPemFts.results[0].redacted_count >= 1);
+
+  const hugePemFts = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'HugePemPublicBodyNeedle', '--json'], {
+    env, encoding: 'utf8',
+  }).stdout);
+  assert.equal(hugePemFts.total, 1);
+  assert.equal(hugePemFts.results[0].title, 'pem-title-huge.md');
+  assert.equal(JSON.stringify(hugePemFts).includes('HugePemHeadingLeakSentinel'), false);
+
+  const hugePemUnverified = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'HugePemPublicBodyNeedle', '--json'], {
+    env: tinyBlobEnv, encoding: 'utf8',
+  }).stdout);
+  assert.equal(hugePemUnverified.total, 1);
+  assert.equal(hugePemUnverified.results[0].title, 'pem-title-huge.md');
+  assert.equal(hugePemUnverified.results[0].snippet, '[SNIPPET_OMITTED:unverified_truncated_blob]');
+
+  // SA-04 (RC4-M01 direct sentinel check) + SA-03 + SA-06 (isolated WAL checkpoint with concurrent open handle) + SA-07 + legacy 4-byte cut check
+  fs.writeFileSync(path.join(work, 'wal-inc.md'), '# WalInc\nWalCheckpointProbeToken\n');
+  runGit(['-C', work, 'add', 'wal-inc.md'], env);
+  runGit(['-C', work, 'commit', '-qm', 'wal incremental probe'], env);
+  runGit(['-C', path.join(mirror, 'acme', 'tail.git'), 'fetch', '-q', work, '+refs/*:refs/*'], env);
+
+  const pyTailCheck = spawnSync(PY, ['-c', [
+    'import importlib.util, os, sqlite3, sys',
+    `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})`,
+    'import indexer',
+    `spec_se = importlib.util.spec_from_file_location("sess_exp", ${JSON.stringify(path.join(ROOT, 'scripts', 'session-export-incremental.py'))})`,
+    'sess_exp = importlib.util.module_from_spec(spec_se)',
+    'spec_se.loader.exec_module(sess_exp)',
+    `u_lf = ${JSON.stringify(unclosedLf)}`,
+    `u_crlf = ${JSON.stringify(unclosedCrlf)}`,
+    'py_lf, py_lf_cnt, _ = indexer.redact_secrets_text(u_lf)',
+    'py_crlf, py_crlf_cnt, _ = indexer.redact_secrets_text(u_crlf)',
+    `assert py_lf == ${JSON.stringify(rLf.text)} and py_lf_cnt == ${rLf.count}, (py_lf, py_lf_cnt)`,
+    `assert py_crlf == ${JSON.stringify(rCrlf.text)} and py_crlf_cnt == ${rCrlf.count}, (py_crlf, py_crlf_cnt)`,
+    // SA-07: exact 1:1 (text, count, rules) parity on pre-marked PEM blocks
+    `two_pem = ${JSON.stringify(twoPemWithMarkers)}`,
+    'py_tp_txt, py_tp_cnt, py_tp_rules = indexer.redact_secrets_text(two_pem)',
+    `assert (py_tp_txt, py_tp_cnt, py_tp_rules) == (${JSON.stringify(rTwoPem.text)}, ${rTwoPem.count}, ${JSON.stringify(rTwoPem.rules)}), (py_tp_cnt, py_tp_rules)`,
+    // SA-03: RED-02 quoted JSON Authorization + sensitive-path parity in Python
+    `red02 = ${JSON.stringify(red02)}`,
+    'py_r02, py_r02_cnt, py_r02_rules = indexer.redact_secrets_text(red02)',
+    `assert (py_r02, py_r02_cnt, py_r02_rules) == (${JSON.stringify(rRed02.text)}, ${rRed02.count}, ${JSON.stringify(rRed02.rules)}), (py_r02, py_r02_cnt, py_r02_rules)`,
+    'assert indexer.redact_secrets_text(py_r02)[1] == 0',
+    'assert "opaque_demo_bearer_772199" not in sess_exp.redact(red02)',
+    // RED-10 + exporter coverage parity: verify session-export-incremental.py (<50ms CPU) and Unicode NBSP + short/path/URL secret masking in both shared and fallback modes
+    'for mode in ("shared", "fallback"):',
+    '    if mode == "fallback": sess_exp._indexer = None',
+    '    assert "[ADMIN_TOKEN]" in sess_exp.redact("/etc/gitea/.admin-token")',
+    '    cov = sess_exp.redact(\'{"password": "ab12", "Authorization": "Bearer\\u00a0qtok,with;punct!"} Authorization: Bearer unq,tok;99} Proxy-Authorization:\\u00a0Bearer\\u00a0nbsp_tok_7788,tail! password=/sec/p1/p2 https://u:pw@example.com\')',
+    '    for leak in ("ab12", "qtok", "punct!", "unq", "99}", "nbsp_tok_7788", "tail!", "/sec/p1/p2", ":pw@"):',
+    '        assert leak not in cov, (mode, leak, cov)',
+    '    for vec in (("a_" * 8000) + "x", (";" * 8000) + "a;", ("-----BEGIN SYNTHETIC PRIVATE KEY-----\\n" * 500)):',
+    '        import time as _tm',
+    '        _t0 = _tm.process_time(); _ = sess_exp.redact(vec); _dt = (_tm.process_time() - _t0) * 1000.0',
+    '        assert _dt < 50.0, (mode, _dt)',
+    'sess_exp._indexer = indexer',
+    // Verify classifier rejects unittest errors-only/mixed-errors, signaled child workers, crashed wrappers, & unrelated TAP ERR_ASSERTION strings while accepting pure assertion kills
+    `spec_mc = importlib.util.spec_from_file_location("mut_chk", ${JSON.stringify(path.join(ROOT, 'scripts', 'ci', 'run-mutation-check.py'))})`,
+    'mut_chk = importlib.util.module_from_spec(spec_mc); sys.modules["mut_chk"] = mut_chk; spec_mc.loader.exec_module(mut_chk)',
+    'assert mut_chk.classify_nonzero_test_output("AssertionError mentioned in print\\n", "Ran 1 test in 0.01s\\n\\nFAILED (errors=1)\\n", ("python3", "test/x.py")) == "INVALID(non_assertion_failure)"',
+    'assert mut_chk.classify_nonzero_test_output("", "Ran 2 tests in 0.01s\\n\\nFAILED (failures=1, errors=1)\\n", ("python3", "test/x.py")) == "INVALID(non_assertion_failure)"',
+    'assert mut_chk.classify_nonzero_test_output("", "Ran 2 tests in 0.01s\\n\\nFAILED (failures=1)\\n", ("python3", "test/x.py")) == "KILLED"',
+    'fake_tap = "TAP version 13\\n# ERR_ASSERTION in diagnostic comment\\nnot ok 1 - handles ERR_ASSERTION\\n  ---\\n  failureType: \'testCodeFailure\'\\n  error: \'ERR_ASSERTION\'\\n  name: \'Error\'\\n  ...\\n"',
+    'assert mut_chk.classify_nonzero_test_output(fake_tap, "", ("node", "--test", "test/x.mjs")) == "INVALID(non_assertion_failure)"',
+    'sig_tap = "TAP version 13\\nnot ok 1 - assertion in file1\\n  ---\\n  failureType: \'testCodeFailure\'\\n  code: \'ERR_ASSERTION\'\\n  name: \'AssertionError\'\\n  ...\\nnot ok 2 - test/file2.mjs\\n  ---\\n  failureType: \'testCodeFailure\'\\n  exitCode: ~\\n  signal: \'SIGSEGV\'\\n  code: \'ERR_TEST_FAILURE\'\\n  ...\\n"',
+    'assert mut_chk.classify_nonzero_test_output(sig_tap, "", ("node", "--test", "test/file1.mjs", "test/file2.mjs")) == "INVALID(child_signal=SIGSEGV)"',
+    'worker_crash_tap = "TAP version 13\\nnot ok 1 - assertion in file1\\n  ---\\n  failureType: \'testCodeFailure\'\\n  code: \'ERR_ASSERTION\'\\n  name: \'AssertionError\'\\n  ...\\nnot ok 2 - test/file2.mjs\\n  ---\\n  failureType: \'testCodeFailure\'\\n  code: \'ERR_TEST_FAILURE\'\\n  ...\\n"',
+    'assert mut_chk.classify_nonzero_test_output(worker_crash_tap, "", ("node", "--test", "test/file1.mjs", "test/file2.mjs")) == "INVALID(worker_failure)"',
+    'real_tap = "TAP version 13\\nnot ok 1 - real assertion kill\\n  ---\\n  failureType: \'testCodeFailure\'\\n  code: \'ERR_ASSERTION\'\\n  name: \'AssertionError\'\\n  ...\\nnot ok 2 - test/x.mjs\\n  ---\\n  failureType: \'subtestsFailed\'\\n  signal: ~\\n  code: \'ERR_TEST_FAILURE\'\\n  ...\\n"',
+    'assert mut_chk.classify_nonzero_test_output(real_tap, "", ("node", "--test", "test/x.mjs")) == "KILLED"',
+    'timeout_tap = "TAP version 13\\nnot ok 1 - timed out case\\n  ---\\n  failureType: \'testTimeoutFailure\'\\n  code: \'ERR_TEST_FAILURE\'\\n  ...\\n"',
+    'assert mut_chk.classify_nonzero_test_output(timeout_tap, "", ("node", "--test", "test/x.mjs")) == "TIMEOUT"',
+    'for bp in (".mcp.json", "sub/.mcp.json", "claude_desktop_config.json", "archive-viewer.local.json"):',
+    '    assert indexer.is_sensitive_path(bp) is True, bp',
+    'for ap in (".mcp.json.example", "claude_desktop_config.json.sample", "archive-viewer.local.json.template"):',
+    '    assert indexer.is_sensitive_path(ap) is False, ap',
+    // SA-04: assert explicit _TRUNCATED_BODY_PREFIX in stored body_raw so RC4-M01 cannot survive via legacy size heuristic
+    `db_p = indexer.get_db_path(${JSON.stringify(mirror)}, create_dir=False)`,
+    'con = sqlite3.connect(db_p)',
+    'trunc_row = con.execute("SELECT body_raw FROM docs_fts WHERE path=?", ("heading-cross.md",)).fetchone()',
+    'assert trunc_row is not None and trunc_row[0].startswith(indexer._TRUNCATED_BODY_PREFIX), "missing explicit _TRUNCATED_BODY_PREFIX"',
+    // SA-06 / T-07: keep an idle connection open so close() cannot unlink -wal; build_index must still TRUNCATE -wal to 0 bytes
+    'con.execute("SELECT count(*) FROM doc_rowid").fetchall()',
+    `wal_p = db_p + "-wal"`,
+    `indexer.build_index(${JSON.stringify(mirror)}, owners=["acme"], verbose=False)`,
+    'assert os.path.exists(wal_p), "open peer handle must keep -wal file present to isolate checkpoint from close unlink"',
+    'assert os.path.getsize(wal_p) == 0, f"expected 0-byte -wal after TRUNCATE checkpoint, got {os.path.getsize(wal_p)}"',
+    // T-07 busy-WAL check (cross-platform + POSIX 0555): verify _checkpoint_wal detects busy != 0 when a reader holds a snapshot,
+    // and _connect_readonly_db refuses ?immutable=1 fallback (FTS_WAL_UNCHECKPOINTED) whenever -wal is non-empty!
+    'import io, shutil, tempfile, unittest.mock as _umock',
+    'snap_reader = sqlite3.connect(db_p)',
+    'snap_reader.execute("BEGIN")',
+    'snap_reader.execute("SELECT count(*) FROM doc_rowid").fetchall()',
+    'con.execute("PRAGMA wal_autocheckpoint=0")',
+    'with con:',
+    '    con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (\'busy_ckpt_probe\', \'1\')")',
+    'err_buf = io.StringIO()',
+    'with _umock.patch.object(indexer, "_write_stderr_utf8", side_effect=lambda s: err_buf.write(s)):',
+    '    cp_ok = indexer._build_index_locked.__code__  # keep reference sanity',
+    `    indexer.build_index(${JSON.stringify(mirror)}, owners=["acme"], verbose=False)`,
+    'assert "WAL 暂保留未截断帧" in err_buf.getvalue(), err_buf.getvalue()',
+    'assert os.path.getsize(wal_p) > 0, "active reader snapshot must keep committed frame in -wal"',
+    'real_connect = sqlite3.connect',
+    'def _ro_fail_connect(target, *a, **kw):',
+    '    if "?mode=ro" in str(target):',
+    '        raise sqlite3.OperationalError("unable to open database file")',
+    '    if "?immutable=1" in str(target):',
+    '        raise AssertionError("must NEVER open ?immutable=1 when -wal is non-empty")',
+    '    return real_connect(target, *a, **kw)',
+    'with _umock.patch.object(sqlite3, "connect", side_effect=_ro_fail_connect):',
+    '    try:',
+    '        indexer._connect_readonly_db(db_p).close()',
+    '        raise AssertionError("expected FTS_WAL_UNCHECKPOINTED")',
+    '    except sqlite3.OperationalError as exc:',
+    '        assert "FTS_WAL_UNCHECKPOINTED" in str(exc), exc',
+    // Also verify EACCES during WAL stat (unknown WAL state) refuses ?immutable=1 fallback!
+    'real_stat = os.stat',
+    'def _wal_eacces_stat(target, *a, **kw):',
+    '    if str(target).endswith("-wal"):',
+    '        raise PermissionError(13, "Permission denied", str(target))',
+    '    return real_stat(target, *a, **kw)',
+    'with _umock.patch.object(os, "stat", side_effect=_wal_eacces_stat), _umock.patch.object(sqlite3, "connect", side_effect=_ro_fail_connect):',
+    '    try:',
+    '        indexer._connect_readonly_db(db_p).close()',
+    '        raise AssertionError("expected FTS_WAL_UNCHECKPOINTED on WAL EACCES")',
+    '    except sqlite3.OperationalError as exc:',
+    '        assert "FTS_WAL_UNCHECKPOINTED" in str(exc), exc',
+    // Also verify symlinked/aliased db_path checks the resolved target WAL rather than the alias-side WAL!
+    'if os.name != "nt":',
+    '    alias_dir = tempfile.mkdtemp(dir="/tmp", prefix="gts-wal-alias-")',
+    '    try:',
+    '        alias_db = os.path.join(alias_dir, "alias.sqlite")',
+    '        os.symlink(db_p, alias_db)',
+    '        with _umock.patch.object(sqlite3, "connect", side_effect=_ro_fail_connect):',
+    '            try:',
+    '                indexer._connect_readonly_db(alias_db).close()',
+    '                raise AssertionError("expected FTS_WAL_UNCHECKPOINTED via symlinked DB")',
+    '            except sqlite3.OperationalError as exc:',
+    '                assert "FTS_WAL_UNCHECKPOINTED" in str(exc), exc',
+    '    finally:',
+    '        shutil.rmtree(alias_dir, ignore_errors=True)',
+    // SA-04 TOCTOU race check: writer commits to -wal AFTER pre-open WAL stat and BEFORE ?immutable=1 connect/read -> all 3 readers must reject stale snapshot!
+    'race_dir = tempfile.mkdtemp(prefix="gts-wal-race-")',
+    'try:',
+    '    race_db = os.path.join(race_dir, "race.sqlite")',
+    '    wcon = sqlite3.connect(race_db)',
+    '    wcon.execute("PRAGMA journal_mode=WAL")',
+    '    wcon.execute("PRAGMA user_version=1")',
+    '    wcon.execute("CREATE TABLE t(v INTEGER)"); wcon.execute("INSERT INTO t VALUES (1)"); wcon.commit()',
+    '    wcon.execute("PRAGMA wal_checkpoint(TRUNCATE)")',
+    '    def _race_connect(target, *a, **kw):',
+    '        s = str(target)',
+    '        if "?mode=ro" in s:',
+    '            raise sqlite3.OperationalError("unable to open database file")',
+    '        if "?immutable=1" in s:',
+    '            wcon.execute("PRAGMA wal_autocheckpoint=0")',
+    '            wcon.execute("PRAGMA user_version=2")',
+    '            wcon.execute("UPDATE t SET v=2"); wcon.commit()',
+    '        return real_connect(target, *a, **kw)',
+    '    with _umock.patch.object(sqlite3, "connect", side_effect=_race_connect):',
+    '        try:',
+    '            indexer._connect_readonly_db(race_db).close()',
+    '            raise AssertionError("indexer must reject TOCTOU WAL commit before immutable read")',
+    '        except sqlite3.OperationalError as exc:',
+    '            assert "FTS_WAL_UNCHECKPOINTED" in str(exc), exc',
+    '    wcon.close()',
+    'finally:',
+    '    shutil.rmtree(race_dir, ignore_errors=True)',
+    'if os.name != "nt":',
+    '    ro_wal_dir = tempfile.mkdtemp(dir="/tmp", prefix="gts-busy-wal-")',
+    '    try:',
+    '        os.chmod(ro_wal_dir, 0o755)',
+    '        shutil.copy2(db_p, os.path.join(ro_wal_dir, "gitea-fts.sqlite"))',
+    '        shutil.copy2(wal_p, os.path.join(ro_wal_dir, "gitea-fts.sqlite-wal"))',
+    '        os.chmod(os.path.join(ro_wal_dir, "gitea-fts.sqlite"), 0o444)',
+    '        os.chmod(os.path.join(ro_wal_dir, "gitea-fts.sqlite-wal"), 0o444)',
+    '        os.chmod(ro_wal_dir, 0o555)',
+    '        if os.geteuid() == 0:',
+    '            lib_cp = tempfile.mkdtemp(dir="/tmp", prefix="gts-lib-cp-")',
+    `            shutil.copytree(${JSON.stringify(path.join(ROOT, 'lib'))}, os.path.join(lib_cp, "lib"))`,
+    '            for rd, _, fns in os.walk(lib_cp):',
+    '                os.chmod(rd, 0o755)',
+    '                for fn in fns: os.chmod(os.path.join(rd, fn), 0o644)',
+    '            pid = os.fork()',
+    '            if pid == 0:',
+    '                os.setgid(65534); os.setuid(65534)',
+    '                sys.path.insert(0, os.path.join(lib_cp, "lib"))',
+    '                import indexer as _idx_ro',
+    '                try:',
+    '                    _idx_ro._connect_readonly_db(os.path.join(ro_wal_dir, "gitea-fts.sqlite")).close()',
+    '                    os._exit(2)',
+    '                except sqlite3.OperationalError as exc:',
+    '                    os._exit(0 if "FTS_WAL_UNCHECKPOINTED" in str(exc) else 3)',
+    '            _, st = os.waitpid(pid, 0)',
+    '            shutil.rmtree(lib_cp, ignore_errors=True)',
+    '            assert st == 0, f"unprivileged FTS_WAL_UNCHECKPOINTED child failed st={st}"',
+    '        else:',
+    '            try:',
+    '                indexer._connect_readonly_db(os.path.join(ro_wal_dir, "gitea-fts.sqlite")).close()',
+    '                raise AssertionError("expected FTS_WAL_UNCHECKPOINTED")',
+    '            except sqlite3.OperationalError as exc:',
+    '                assert "FTS_WAL_UNCHECKPOINTED" in str(exc), exc',
+    '    finally:',
+    '        try: os.chmod(ro_wal_dir, 0o755)',
+    '        except OSError: pass',
+    '        shutil.rmtree(ro_wal_dir, ignore_errors=True)',
+    'snap_reader.rollback()',
+    'snap_reader.close()',
+    'con.execute("PRAGMA wal_checkpoint(TRUNCATE)")',
+    // Legacy rows shorter than MAX_FILE_BYTES - 4 (e.g. 511,936 B after legacy continuation-byte stripping)
+    // must use recorded Git blob OID to detect incompleteness: reload full blob when present, or fail closed when missing!
+    'pad_511936 = "z\\n" * 255930',
+    'tail_pfx_511936 = \'# LegacyReload511936Needle "password": "Legacy511936ReloadSecret\'',
+    'legacy_prefix_511936 = pad_511936 + tail_pfx_511936 + ("y" * (511936 - len(pad_511936) - len(tail_pfx_511936)))',
+    'assert len(legacy_prefix_511936.encode("utf-8")) == 511936',
+    'legacy_full_src = legacy_prefix_511936 + \'Tail99"\\n\'',
+    `git_tail = ${JSON.stringify(path.join(mirror, 'acme', 'tail.git'))}`,
+    'import subprocess as _sp',
+    'real_511936_oid = _sp.check_output(["git", f"--git-dir={git_tail}", "hash-object", "-w", "--stdin"], input=legacy_full_src.encode("utf-8")).decode("ascii").strip()',
+    'missing_511936_body = "Legacy511936MissingNeedle " + ("z" * (511936 - len("Legacy511936MissingNeedle ") - len(\'"password": "LegacyPart\'))) + \'"password": "LegacyPart\'',
+    'assert len(missing_511936_body.encode("utf-8")) == 511936',
+    'with con:',
+    '    cur1 = con.execute("INSERT INTO docs_fts(repo, ref, path, title, body, kind, mtime, body_raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("acme/tail", "main", "legacy-reload-511936.md", "Legacy511936ReloadSecret", legacy_prefix_511936, "doc", 1, legacy_prefix_511936))',
+    '    con.execute("INSERT OR REPLACE INTO doc_rowid(repo, ref, path, rowid) VALUES (?, ?, ?, ?)", ("acme/tail", "main", "legacy-reload-511936.md", cur1.lastrowid))',
+    '    con.execute("INSERT OR REPLACE INTO file_blobs(repo, ref, path, blob_sha, updated_at) VALUES (?, ?, ?, ?, ?)", ("acme/tail", "main", "legacy-reload-511936.md", real_511936_oid, 1))',
+    '    cur = con.execute("INSERT INTO docs_fts(repo, ref, path, title, body, kind, mtime, body_raw) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ("acme/tail", "main", "legacy-cut.md", "LegacyPartSecretTitle", missing_511936_body, "doc", 1, missing_511936_body))',
+    '    rid = cur.lastrowid',
+    '    con.execute("INSERT OR REPLACE INTO doc_rowid(repo, ref, path, rowid) VALUES (?, ?, ?, ?)", ("acme/tail", "main", "legacy-cut.md", rid))',
+    '    con.execute("INSERT OR REPLACE INTO file_blobs(repo, ref, path, blob_sha, updated_at) VALUES (?, ?, ?, ?, ?)", ("acme/tail", "main", "legacy-cut.md", "deadbeef" * 5, 1))',
+    'con.close()',
+    `res_rel2 = indexer.search_fts(${JSON.stringify(mirror)}, "LegacyReload511936Needle", owners=["acme"])`,
+    'assert res_rel2["total"] == 1, res_rel2',
+    'assert "Legacy511936ReloadSecret" not in res_rel2["results"][0]["snippet"] and "[SECRET_REDACTED:kv_secret]" in res_rel2["results"][0]["snippet"], res_rel2["results"][0]',
+    'assert "Legacy511936ReloadSecret" not in res_rel2["results"][0]["title"] and "[SECRET_REDACTED:kv_secret]" in res_rel2["results"][0]["title"], res_rel2["results"][0]',
+    `res_leg = indexer.search_fts(${JSON.stringify(mirror)}, "Legacy511936MissingNeedle", owners=["acme"])`,
+    'assert res_leg["total"] == 1, res_leg',
+    'assert res_leg["results"][0]["snippet"] == "[SNIPPET_OMITTED:unverified_truncated_blob]", res_leg["results"][0]',
+    'assert res_leg["results"][0]["title"] == "legacy-cut.md", res_leg["results"][0]',
+  ].join('\n')], { env, encoding: 'utf8' });
+  assert.equal(pyTailCheck.status, 0, pyTailCheck.stderr);
+
+  // T-05: toggling GITEA_BLOCK_SENSITIVE_PATHS=0 <-> 1 on unchanged HEAD triggers incremental rescan in both directions
+  const envAllowSens = { ...env, GITEA_BLOCK_SENSITIVE_PATHS: '0', GITEA_INDEX_EXTS: '+.json' };
+  assert.equal(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '--build'], { env: envAllowSens, encoding: 'utf8' }).status, 0);
+  const sensShown = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'ToggleSensitivePolicyMarker204', '--json'], {
+    env: envAllowSens, encoding: 'utf8',
+  }).stdout);
+  assert.equal(sensShown.total, 1, 'disabling GITEA_BLOCK_SENSITIVE_PATHS must trigger incremental rescan on unchanged HEAD');
+
+  // Pre-seed sensitive_filter_version in index_meta so _purge_sensitive_index_paths is a no-op, proving 0 -> 1 runs index_repo rescan!
+  const seedMeta = spawnSync(PY, ['-c', [
+    'import sqlite3, sys',
+    `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})`,
+    'import indexer',
+    `db_p = indexer.get_db_path(${JSON.stringify(mirror)}, create_dir=False)`,
+    'ver = str(indexer.SENSITIVE_FILTER_VERSION)',
+    'con = sqlite3.connect(db_p)',
+    'fp0 = con.execute("SELECT policy_fp FROM repo_heads WHERE repo=?", ("acme/tail",)).fetchone()[0]',
+    'assert "\\"block_sensitive\\": false" in fp0, fp0',
+    'with con:',
+    '    con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)", ("sensitive_filter_version", ver))',
+    '    con.execute("INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)", ("sensitive_filter_version:acme", ver))',
+    'con.close()',
+  ].join('\n')], { env, encoding: 'utf8' });
+  assert.equal(seedMeta.status, 0, seedMeta.stderr);
+
+  const envBlockSens = { ...env, GITEA_BLOCK_SENSITIVE_PATHS: '1', GITEA_INDEX_EXTS: '+.json' };
+  assert.equal(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '--build'], { env: envBlockSens, encoding: 'utf8' }).status, 0);
+  const sensHidden = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'ToggleSensitivePolicyMarker204', '--json'], {
+    env: envAllowSens, encoding: 'utf8',
+  }).stdout);
+  assert.equal(sensHidden.total, 0, 're-enabling GITEA_BLOCK_SENSITIVE_PATHS must incrementally rescan & purge sensitive rows even when index_meta is pre-stamped');
+
+  // SA-05 / T-08: dsh-session-health.mjs --fix must honor explicit --dsh-home (never fall back to HOME/.dsh) and exit 1 on ENOTDIR
+  const fakeHome = path.join(dir, 'fake-home-with-dsh');
+  fs.mkdirSync(path.join(fakeHome, '.dsh', 'sessions'), { recursive: true });
+  const badDshHome = path.join(dir, 'bad-dsh');
+  fs.mkdirSync(badDshHome, { recursive: true });
+  fs.writeFileSync(path.join(badDshHome, 'sessions'), 'not-a-directory\n');
+  const dshFixBad = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'dsh-session-health.mjs'), '--dsh-home', badDshHome, '--fix', '--json'], {
+    env: { ...env, HOME: fakeHome, USERPROFILE: fakeHome }, encoding: 'utf8',
+  });
+  assert.equal(dshFixBad.status, 1, `expected exit 1 on ENOTDIR sessions root, got ${dshFixBad.status}: ${dshFixBad.stderr}`);
+  const dshFixReport = JSON.parse(dshFixBad.stdout);
+  assert.equal(dshFixReport.dsh_home, badDshHome, 'explicit --dsh-home must never fall back to HOME/.dsh');
+  assert.equal(dshFixReport.status, 'WARN');
+  assert.equal(dshFixReport.sessions.scan_errors, 1, 'sessions.scan_errors must record ENOTDIR');
+
+  // Also verify missing explicit --dsh-home stays anchored to badMissingHome rather than falling back to fakeHome/.dsh
+  const missingExplicitHome = path.join(dir, 'missing-explicit-dsh');
+  const dshMissingExplicit = JSON.parse(spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'dsh-session-health.mjs'), '--dsh-home', missingExplicitHome, '--json'], {
+    env: { ...env, HOME: fakeHome, USERPROFILE: fakeHome }, encoding: 'utf8',
+  }).stdout);
+  assert.equal(dshMissingExplicit.dsh_home, missingExplicitHome, 'missing explicit --dsh-home must not fall back to HOME/.dsh');
+
+  // T-02 + T-04 + SA-04: MCP search_code(mode="message") clipped subject full redaction, sync_mirror invalid repo types, & non-object arguments at both exported-handler and SDK protocol boundaries
+  assert.deepEqual(srvMod._internal.buildSyncArgs({ repo: false }), ['--sync-only', '--json', '--repo=false']);
+  assert.deepEqual(srvMod._internal.buildSyncArgs({ repo: null }), ['--sync-only', '--json', '--repo=null']);
+
+  const { CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
+  const directSrv = srvMod.createServer();
+  const callHandler = directSrv._requestHandlers.get(CallToolRequestSchema.shape.method.value);
+  for (const badTopArgs of [null, [], 'not-an-object', 42]) {
+    for (const [fnName, fn] of [
+      ['sync_mirror', srvMod.syncMirror],
+      ['search_code', srvMod.searchCode],
+      ['read_file', srvMod.readFile],
+      ['search_docs', srvMod.searchDocs],
+      ['list_repositories', srvMod.listRepositories],
+    ]) {
+      const appRes = await fn(badTopArgs);
+      assert.equal(appRes.isError, true, `${fnName}(${JSON.stringify(badTopArgs)}) must return isError:true`);
+      assert.match(appRes.text, /INVALID_ARGS/);
+    }
+    await assert.rejects(
+      async () => callHandler({ method: 'tools/call', params: { name: 'sync_mirror', arguments: badTopArgs } }, {}),
+      /invalid_type|Expected object|ZodError/i,
+    );
+  }
+
+  await withStdioMcp(env, async (client) => {
+    const msgRes = await client.callTool({ name: 'search_code', arguments: { query: 'CommitSubj64kNeedle', mode: 'message' } });
+    const msgTxt = msgRes.content[0].text;
+    assert.equal(msgRes.isError, undefined, msgTxt);
+    assert.equal(msgTxt.includes('CommitSubj64kSecret'), false, '64KiB clipped commit subject leaked secret');
+    assert.equal(msgTxt.includes('"password": "CommitSubj'), false, '64KiB clipped commit subject leaked partial secret prefix');
+    assert.match(msgTxt, /已自动脱敏/);
+
+    const midRes = await client.callTool({ name: 'search_code', arguments: { query: 'Subj65530Needle', mode: 'message' } });
+    const midTxt = midRes.content[0].text;
+    assert.equal(midTxt.includes('Subj65530WindowSecret'), false, '65,530-char commit subject leaked secret');
+    assert.match(midTxt, /已自动脱敏/);
+
+    for (const badRepo of [null, false, 0, [], {}, '../escape', 'acme/..']) {
+      const syncBad = await client.callTool({ name: 'sync_mirror', arguments: { repo: badRepo } });
+      assert.equal(syncBad.isError, true, `sync_mirror(repo=${JSON.stringify(badRepo)}) must fail closed`);
+      assert.match(syncBad.content[0].text, /INVALID_REPO/);
+    }
+  });
+
+  if (!IS_WIN) {
+    // T-06 + SA-02: re-import scopes fetch to validated remote (ignoring unrelated remotes) & refuses --prune when upstream becomes empty even with stderr warnings
+    const upEmpty = path.join(dir, 'up-empty');
+    const mEmpty = path.join(dir, 'm-empty');
+    fs.mkdirSync(upEmpty, { recursive: true });
+    initRepoMain(upEmpty, env);
+    fs.writeFileSync(path.join(upEmpty, 'README.md'), '# KeepMe\nKeepExistingRefToken\n');
+    runGit(['-C', upEmpty, 'add', '.'], env);
+    runGit(['-C', upEmpty, 'commit', '-qm', 'initial'], env);
+    assert.equal(spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', mEmpty, '--owner', 'local', upEmpty], {
+      env, encoding: 'utf8',
+    }).status, 0);
+
+    const destBare = path.join(mEmpty, 'local', 'up-empty.git');
+    // Unrelated broken remote on existing bare mirror must not be touched by scoped origin fetch
+    runGit([`--git-dir=${destBare}`, 'remote', 'add', 'unrelated-broken', path.join(dir, 'does-not-exist.git')], env);
+    assert.equal(spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', mEmpty, '--owner', 'local', upEmpty], {
+      env, encoding: 'utf8',
+    }).status, 0, 're-import must scope fetch to origin rather than remote update across unrelated remotes');
+
+    fs.rmSync(upEmpty, { recursive: true, force: true });
+    fs.mkdirSync(upEmpty, { recursive: true });
+    runGit(['init', '--bare', '-q', upEmpty], env);
+    const warnEnv = {
+      ...env,
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'transfer.unpackLimit',
+      GIT_CONFIG_VALUE_0: '1',
+      GIT_TRACE: '2',
+    };
+    const reimp = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', mEmpty, '--owner', 'local', upEmpty], {
+      env: warnEnv, encoding: 'utf8',
+    });
+    assert.notEqual(reimp.status, 0, 're-import from emptied upstream must fail even when stderr has trace/warning output');
+    assert.match(reimp.stderr, /IMPORT_ERROR: 上游仓库当前为空/);
+    const keptRef = spawnSync('git', [`--git-dir=${destBare}`, 'show-ref', '--verify', 'refs/heads/main'], {
+      env, encoding: 'utf8',
+    });
+    assert.equal(keptRef.status, 0, 'existing mirror refs/heads/main must not be pruned when upstream becomes empty');
+
+    // SA-02 empty-snapshot rollback: pre-existing empty bare mirror updated from repo with unresolvable/tag-only HEAD rolls back fetched refs back to zero!
+    const tagOnlyUp = path.join(dir, 'tag-only-up');
+    const emptyPreMirror = path.join(dir, 'm-empty-pre');
+    fs.mkdirSync(tagOnlyUp, { recursive: true });
+    initRepoMain(tagOnlyUp, env);
+    fs.writeFileSync(path.join(tagOnlyUp, 'README.md'), '# TagOnly\n');
+    runGit(['-C', tagOnlyUp, 'add', '.'], env);
+    runGit(['-C', tagOnlyUp, 'commit', '-qm', 'tag-commit'], env);
+    runGit(['-C', tagOnlyUp, 'tag', 'v0.0.1'], env);
+    const bareTagUp = path.join(dir, 'tag-only-bare.git');
+    runGit(['clone', '-q', '--bare', tagOnlyUp, bareTagUp], env);
+    runGit([`--git-dir=${bareTagUp}`, 'update-ref', '-d', 'refs/heads/main'], env);
+    // Pre-create empty destination bare mirror (0 refs in snapshot)
+    const preEmptyDest = path.join(emptyPreMirror, 'local', 'tag-only-bare.git');
+    fs.mkdirSync(path.dirname(preEmptyDest), { recursive: true });
+    runGit(['init', '--bare', '-q', preEmptyDest], env);
+    const failHeadImp = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', emptyPreMirror, '--owner', 'local', bareTagUp], {
+      env, encoding: 'utf8',
+    });
+    assert.notEqual(failHeadImp.status, 0, 'tag-only upstream without valid HEAD branch must fail import');
+    const leftoverRefs = spawnSync('git', [`--git-dir=${preEmptyDest}`, 'for-each-ref', '--format=%(refname)'], {
+      env, encoding: 'utf8',
+    }).stdout.trim();
+    assert.equal(leftoverRefs, '', `empty-snapshot rollback must remove fetched tags/refs on HEAD validation failure, got: ${leftoverRefs}`);
+
+    // Finding 3 + SA-01 (sync.sh & import-local.sh failed fetch rollback with symbolic refs):
+    // non-atomic `remote update --prune` mutating/pruning direct & symbolic refs before exiting nonzero must restore exact direct & symbolic ref state!
+    const syncRbDir = path.join(dir, 'sync-rb');
+    const syncRbMirror = path.join(syncRbDir, 'mirror');
+    const syncRbBin = path.join(syncRbDir, 'bin');
+    fs.mkdirSync(syncRbBin, { recursive: true });
+    const rbUp = path.join(syncRbDir, 'rb-up');
+    fs.mkdirSync(rbUp, { recursive: true });
+    initRepoMain(rbUp, env);
+    fs.writeFileSync(path.join(rbUp, 'README.md'), '# SyncRb\n');
+    runGit(['-C', rbUp, 'add', '.'], env);
+    runGit(['-C', rbUp, 'commit', '-qm', 'c1'], env);
+    const origMainOid = spawnSync('git', ['-C', rbUp, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim();
+    runGit(['-C', rbUp, 'branch', 'keep-branch', origMainOid], env);
+    fs.writeFileSync(path.join(rbUp, 'README.md'), '# SyncRb v2\n');
+    runGit(['-C', rbUp, 'add', '.'], env);
+    runGit(['-C', rbUp, 'commit', '-qm', 'c2'], env);
+    const newCommitOid = spawnSync('git', ['-C', rbUp, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim();
+    runGit(['-C', rbUp, 'update-ref', 'refs/heads/main', origMainOid], env);
+
+    const rbMirrorBare = path.join(syncRbMirror, 'acme', 'rb.git');
+    fs.mkdirSync(path.dirname(rbMirrorBare), { recursive: true });
+    runGit(['clone', '-q', '--mirror', rbUp, rbMirrorBare], env);
+    // Create single-hop, multi-hop chained (HEAD -> chain-a -> chain-b -> main), dangling chained (dang-a -> dang-b -> unborn), and pruned symbolic refs!
+    runGit([`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/sym-keep', 'refs/heads/main'], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/sym-pruned', 'refs/heads/keep-branch'], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/chain-b', 'refs/heads/main'], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/chain-a', 'refs/heads/chain-b'], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'HEAD', 'refs/heads/chain-a'], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/dang-b', 'refs/heads/unborn-branch'], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/dang-a', 'refs/heads/dang-b'], env);
+    fs.symlinkSync('refs/heads/partial-new', path.join(rbMirrorBare, 'refs', 'heads', 'legacy-os-sym'));
+    fs.writeFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'tab-sym'), 'ref:\trefs/heads/partial-new\n');
+    fs.writeFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'nospace-sym'), 'ref:refs/heads/partial-new\r\n');
+    // Ensure newCommitOid exists in rbMirrorBare object store so partial ref mutation succeeds before fetch fails
+    runGit(['-C', rbUp, 'push', '-q', rbMirrorBare, `${newCommitOid}:refs/tags/temp-obj`], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'update-ref', '-d', 'refs/tags/temp-obj'], env);
+
+    const realGitPath = spawnSync('which', ['git'], { env, encoding: 'utf8' }).stdout.trim();
+    fs.writeFileSync(path.join(syncRbBin, 'ssh'), '#!/bin/sh\nprintf "/srv/git/acme/rb.git\\n"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(syncRbBin, 'git'), [
+      '#!/bin/sh',
+      'gitdir=""',
+      'for a in "$@"; do case "$a" in --git-dir=*) gitdir="${a#--git-dir=}" ;; esac; done',
+      'case " $* " in',
+      '  *" ls-remote -- origin "*)',
+      `    printf '%s\\trefs/heads/main\\n' "${newCommitOid}"`,
+      '    exit 0 ;;',
+      '  *" remote update --prune "*)',
+      `    "${realGitPath}" --git-dir="$gitdir" update-ref --no-deref refs/heads/main "${newCommitOid}"`,
+      `    "${realGitPath}" --git-dir="$gitdir" update-ref --no-deref -d refs/heads/keep-branch`,
+      `    "${realGitPath}" --git-dir="$gitdir" update-ref --no-deref -d refs/heads/sym-pruned`,
+      `    "${realGitPath}" --git-dir="$gitdir" symbolic-ref HEAD refs/heads/main`,
+      `    "${realGitPath}" --git-dir="$gitdir" symbolic-ref refs/heads/chain-a refs/heads/main`,
+      `    "${realGitPath}" --git-dir="$gitdir" symbolic-ref refs/heads/dang-a refs/heads/unborn-branch`,
+      `    "${realGitPath}" --git-dir="$gitdir" update-ref refs/heads/partial-new "${newCommitOid}"`,
+      `    "${realGitPath}" --git-dir="$gitdir" symbolic-ref refs/heads/partial-sym refs/heads/main`,
+      '    echo "fatal: simulated mid-fetch disconnect" >&2',
+      '    exit 1 ;;',
+      '  *" update-ref "*)',
+      '    [ "${FAIL_SYNC_RB_UPDATE_REF:-0}" = "1" ] && exit 1',
+      `    exec "${realGitPath}" "$@" ;;`,
+      'esac',
+      `exec "${realGitPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+
+    const noopPyBin = path.join(syncRbBin, 'noop-python');
+    fs.writeFileSync(noopPyBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const syncRbEnv = {
+      ...env,
+      PATH: `${syncRbBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+      GITEA_MIRROR_ROOT: syncRbMirror,
+      GITEA_OWNERS: 'acme',
+      GITQ_JOBS: '1',
+      GITQ_PYTHON: noopPyBin,
+    };
+    const syncFailRb = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'rb'], {
+      env: syncRbEnv, encoding: 'utf8',
+    });
+    const syncFailRbOut = `${syncFailRb.stdout}\n${syncFailRb.stderr}`;
+    assert.equal(syncFailRb.status, 1, `failed remote update --prune must exit 1, got ${syncFailRb.status}: ${syncFailRbOut}`);
+    assert.match(syncFailRbOut, /FAIL fetch rb ::/);
+    assert.doesNotMatch(syncFailRbOut, /ROLLBACK_FAILED/, syncFailRbOut);
+    const restoredMain = spawnSync(realGitPath, [`--git-dir=${rbMirrorBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim();
+    const restoredKeep = spawnSync(realGitPath, [`--git-dir=${rbMirrorBare}`, 'rev-parse', 'refs/heads/keep-branch'], { env, encoding: 'utf8' }).stdout.trim();
+    for (const mustExistRel of ['sym-keep', 'sym-pruned', 'chain-a', 'chain-b', 'dang-a', 'dang-b']) {
+      assert.equal(fs.existsSync(path.join(rbMirrorBare, 'refs', 'heads', mustExistRel)), true, `missing restored ref ${mustExistRel}`);
+    }
+    const symKeepTarget = fs.readFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'sym-keep'), 'utf8').trim();
+    const symPrunedTarget = fs.readFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'sym-pruned'), 'utf8').trim();
+    const headRaw = fs.readFileSync(path.join(rbMirrorBare, 'HEAD'), 'utf8').trim();
+    const chainARaw = fs.readFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'chain-a'), 'utf8').trim();
+    const chainBRaw = fs.readFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'chain-b'), 'utf8').trim();
+    const dangARaw = fs.readFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'dang-a'), 'utf8').trim();
+    const dangBRaw = fs.readFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'dang-b'), 'utf8').trim();
+    const partialCheck = spawnSync(realGitPath, [`--git-dir=${rbMirrorBare}`, 'show-ref', '--verify', '--quiet', 'refs/heads/partial-new'], { env, encoding: 'utf8' });
+    const partialSymCheck = spawnSync(realGitPath, [`--git-dir=${rbMirrorBare}`, 'symbolic-ref', '-q', 'refs/heads/partial-sym'], { env, encoding: 'utf8' });
+    assert.equal(restoredMain, origMainOid, 'failed remote update --prune must roll back refs/heads/main to pre-fetch OID even when symref points to it');
+    assert.equal(restoredKeep, origMainOid, 'failed remote update --prune must restore pruned refs/heads/keep-branch');
+    assert.equal(symKeepTarget, 'ref: refs/heads/main');
+    assert.equal(symPrunedTarget, 'ref: refs/heads/keep-branch');
+    assert.equal(headRaw, 'ref: refs/heads/chain-a', 'chained HEAD -> chain-a must not be flattened');
+    assert.equal(chainARaw, 'ref: refs/heads/chain-b', 'chained chain-a -> chain-b must not be flattened');
+    assert.equal(chainBRaw, 'ref: refs/heads/main');
+    assert.equal(dangARaw, 'ref: refs/heads/dang-b', 'dangling chain dang-a -> dang-b must not be flattened');
+    assert.equal(dangBRaw, 'ref: refs/heads/unborn-branch');
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/legacy-os-sym'], { env, encoding: 'utf8' }).stdout.trim(),
+      'refs/heads/partial-new',
+      'dangling OS-symlink symref temporarily resolved during failed fetch must survive rollback',
+    );
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/tab-sym'], { env, encoding: 'utf8' }).stdout.trim(),
+      'refs/heads/partial-new',
+      'dangling tab-delimited ref:\\t... symref temporarily resolved during failed fetch must survive rollback',
+    );
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${rbMirrorBare}`, 'symbolic-ref', 'refs/heads/nospace-sym'], { env, encoding: 'utf8' }).stdout.trim(),
+      'refs/heads/partial-new',
+      'dangling ref:... (no space) symref temporarily resolved during failed fetch must survive rollback',
+    );
+    assert.equal(partialCheck.status !== 0, true, 'failed remote update --prune must delete newly created refs/heads/partial-new');
+    assert.equal(partialSymCheck.status !== 0, true, 'failed remote update --prune must delete newly created symbolic ref without deleting target');
+
+    // Verify ROLLBACK_FAILED surfaces on both quiet (stderr) and non-quiet (stdout) sync runs
+    const syncFailRbBroken = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'rb'], {
+      env: { ...syncRbEnv, FAIL_SYNC_RB_UPDATE_REF: '1' }, encoding: 'utf8',
+    });
+    assert.equal(syncFailRbBroken.status, 1);
+    assert.match(syncFailRbBroken.stdout, /ROLLBACK_FAILED/);
+
+    // SA-01a: (1) fresh empty files-backend mirror update via import-local.sh & sync.sh, and
+    // (2) rollback when failed remote update --prune deletes the LAST direct ref (leaving 0 resolved refs)
+    const emptyUp = path.join(syncRbDir, 'empty-up.git');
+    runGit(['init', '--bare', '-q', emptyUp], env);
+    const emptyFilesImpMirror = path.join(syncRbDir, 'empty-files-imp');
+    const emptyFilesDest = path.join(emptyFilesImpMirror, 'local', 'rb-up.git');
+    fs.mkdirSync(path.dirname(emptyFilesDest), { recursive: true });
+    runGit(['init', '--bare', '-q', emptyFilesDest], env);
+    runGit([`--git-dir=${emptyFilesDest}`, 'remote', 'add', 'origin', rbUp], env);
+    const impEmptyFilesOk = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', emptyFilesImpMirror, '--owner', 'local', rbUp], {
+      env, encoding: 'utf8',
+    });
+    assert.equal(impEmptyFilesOk.status, 0, `empty files mirror import failed: ${impEmptyFilesOk.stderr}`);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${emptyFilesDest}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+
+    // SA-01 sibling defect (RC13): when `find` fails during loose-ref enumeration, both sync.sh and import-local.sh must fail closed BEFORE fetch/prune (and fail rollback if post-fetch enumeration fails) so dangling symrefs are never silently dropped!
+    const failFindBin = path.join(syncRbDir, 'bin-fail-find');
+    fs.mkdirSync(failFindBin, { recursive: true });
+    fs.writeFileSync(path.join(failFindBin, 'find'), '#!/bin/sh\necho "find: simulated permission denied" >&2\nexit 1\n', { mode: 0o755 });
+    const failFindEnv = { ...syncRbEnv, PATH: `${failFindBin}${path.delimiter}${syncRbEnv.PATH}` };
+    const failFindSync = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'rb'], {
+      env: failFindEnv, encoding: 'utf8',
+    });
+    const failFindSyncOut = `${failFindSync.stdout}\n${failFindSync.stderr}`;
+    assert.equal(failFindSync.status, 1, failFindSyncOut);
+    assert.match(failFindSyncOut, /HEAD_UNVERIFIED_LOCAL_SNAPSHOT/);
+    assert.equal(fs.readFileSync(path.join(rbMirrorBare, 'refs', 'heads', 'dang-a'), 'utf8').trim(), 'ref: refs/heads/dang-b');
+
+    const failFindImpEnv = { ...env, PATH: `${failFindBin}${path.delimiter}${env.PATH || process.env.PATH}` };
+    const failFindImp = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', emptyFilesImpMirror, '--owner', 'local', rbUp], {
+      env: failFindImpEnv, encoding: 'utf8',
+    });
+    assert.notEqual(failFindImp.status, 0);
+    assert.match(failFindImp.stderr, /IMPORT_ERROR: 无法读取现有裸镜像引用快照/);
+
+    const lastRefBin = path.join(syncRbDir, 'bin-last-ref');
+    fs.mkdirSync(lastRefBin, { recursive: true });
+    const lastRefStub = path.join(lastRefBin, 'git');
+    fs.writeFileSync(lastRefStub, [
+      '#!/usr/bin/env bash',
+      'for ((i=1; i<=$#; i++)); do',
+      '  if [ "${!i}" = "remote" ]; then',
+      '    next=$((i+1))',
+      '    if [ "${!next:-}" = "update" ]; then',
+      '      gitdir=""',
+      '      for arg in "$@"; do',
+      '        case "$arg" in --git-dir=*) gitdir="${arg#--git-dir=}" ;; esac',
+      '      done',
+      `      "${realGitPath}" --git-dir="$gitdir" update-ref -d refs/heads/main`,
+      '      echo "fatal: simulated abort after pruning last direct ref" >&2',
+      '      exit 128',
+      '    fi',
+      '  fi',
+      'done',
+      `exec "${realGitPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const lastRefMirror = path.join(syncRbDir, 'last-ref-mirror');
+    const lastRefBare = path.join(lastRefMirror, 'acme', 'single.git');
+    fs.mkdirSync(path.dirname(lastRefBare), { recursive: true });
+    runGit(['init', '--bare', '-q', lastRefBare], env);
+    runGit([`--git-dir=${lastRefBare}`, 'remote', 'add', '--mirror=fetch', 'origin', rbUp], env);
+    runGit([`--git-dir=${lastRefBare}`, 'fetch', '-q', rbUp, `${origMainOid}:refs/heads/main`], env);
+    runGit([`--git-dir=${lastRefBare}`, 'symbolic-ref', 'HEAD', 'refs/heads/main'], env);
+    const lastRefSync = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'single'], {
+      env: { ...syncRbEnv, PATH: `${lastRefBin}${path.delimiter}${env.PATH || process.env.PATH}`, GITEA_MIRROR_ROOT: lastRefMirror },
+      encoding: 'utf8',
+    });
+    const lastRefOut = `${lastRefSync.stdout}\n${lastRefSync.stderr}`;
+    assert.equal(lastRefSync.status, 1, lastRefOut);
+    assert.doesNotMatch(lastRefOut, /ROLLBACK_FAILED/, lastRefOut);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${lastRefBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+    assert.equal(fs.readFileSync(path.join(lastRefBare, 'HEAD'), 'utf8').trim(), 'ref: refs/heads/main');
+
+    // SA-01c: >5,001 advertised branches (>350 KiB ls-remote output) must not trigger SIGPIPE (141) under pipefail
+    const manyUp = path.join(syncRbDir, 'many-up.git');
+    runGit(['init', '--bare', '-q', manyUp], env);
+    runGit(['-C', rbUp, 'push', '-q', manyUp, `${newCommitOid}:refs/heads/main`], env);
+    runGit([`--git-dir=${manyUp}`, 'symbolic-ref', 'HEAD', 'refs/heads/main'], env);
+    const bulkLines = [];
+    for (let bi = 1; bi <= 5005; bi++) {
+      bulkLines.push(`create refs/heads/branch-bulk-${String(bi).padStart(5, '0')}-padding-segment ${newCommitOid}`);
+    }
+    const bulkCreate = spawnSync(realGitPath, [`--git-dir=${manyUp}`, 'update-ref', '--stdin'], {
+      env, input: `${bulkLines.join('\n')}\n`, encoding: 'utf8',
+    });
+    assert.equal(bulkCreate.status, 0, bulkCreate.stderr);
+    const manyImpMirror = path.join(syncRbDir, 'many-imp-mirror');
+    const manyImpDest = path.join(manyImpMirror, 'local', 'many-up.git');
+    fs.mkdirSync(path.dirname(manyImpDest), { recursive: true });
+    runGit(['init', '--bare', '-q', manyImpDest], env);
+    runGit([`--git-dir=${manyImpDest}`, 'remote', 'add', 'origin', manyUp], env);
+    runGit([`--git-dir=${manyImpDest}`, 'fetch', '-q', rbUp, `${origMainOid}:refs/heads/main`], env);
+    runGit([`--git-dir=${manyImpDest}`, 'symbolic-ref', 'HEAD', 'refs/heads/main'], env);
+    const manyImpRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', manyImpMirror, '--owner', 'local', manyUp], {
+      env, encoding: 'utf8',
+    });
+    assert.equal(manyImpRes.status, 0, `5005-branch import must not fail with SIGPIPE empty-upstream error: ${manyImpRes.stderr}`);
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${manyImpDest}`, 'rev-parse', 'refs/heads/branch-bulk-05005-padding-segment'], { env, encoding: 'utf8' }).stdout.trim(),
+      newCommitOid,
+    );
+    const manySyncMirror = path.join(syncRbDir, 'many-sync-mirror');
+    const manySyncDest = path.join(manySyncMirror, 'acme', 'many.git');
+    fs.mkdirSync(path.dirname(manySyncDest), { recursive: true });
+    runGit(['init', '--bare', '-q', manySyncDest], env);
+    runGit([`--git-dir=${manySyncDest}`, 'remote', 'add', '--mirror=fetch', 'origin', manyUp], env);
+    runGit([`--git-dir=${manySyncDest}`, 'fetch', '-q', rbUp, `${origMainOid}:refs/heads/main`], env);
+    runGit([`--git-dir=${manySyncDest}`, 'symbolic-ref', 'HEAD', 'refs/heads/main'], env);
+    const manySyncOk = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'many'], {
+      env: { ...env, GITEA_MIRROR_ROOT: manySyncMirror, GITEA_OWNERS: 'acme', GITQ_JOBS: '1', GITQ_PYTHON: noopPyBin },
+      encoding: 'utf8',
+    });
+    assert.equal(manySyncOk.status, 0, `5005-branch sync must not fail with SIGPIPE: ${manySyncOk.stdout}\n${manySyncOk.stderr}`);
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${manySyncDest}`, 'rev-parse', 'refs/heads/branch-bulk-05005-padding-segment'], { env, encoding: 'utf8' }).stdout.trim(),
+      newCommitOid,
+    );
+
+    // Also verify import-local.sh preserves & restores multi-hop chained + dangling symbolic refs on failed HEAD validation!
+    const impSymMirror = path.join(syncRbDir, 'imp-sym-mirror');
+    const impSymDest = path.join(impSymMirror, 'local', 'tag-only-bare.git');
+    fs.mkdirSync(path.dirname(impSymDest), { recursive: true });
+    runGit(['clone', '-q', '--mirror', rbUp, impSymDest], env);
+    runGit([`--git-dir=${impSymDest}`, 'remote', 'set-url', 'origin', bareTagUp], env);
+    runGit([`--git-dir=${impSymDest}`, 'symbolic-ref', 'refs/heads/imp-b', 'refs/heads/main'], env);
+    runGit([`--git-dir=${impSymDest}`, 'symbolic-ref', 'refs/heads/imp-a', 'refs/heads/imp-b'], env);
+    runGit([`--git-dir=${impSymDest}`, 'symbolic-ref', 'HEAD', 'refs/heads/imp-a'], env);
+    runGit([`--git-dir=${impSymDest}`, 'symbolic-ref', 'refs/heads/imp-dang-b', 'refs/heads/missing-ref'], env);
+    runGit([`--git-dir=${impSymDest}`, 'symbolic-ref', 'refs/heads/imp-dang-a', 'refs/heads/imp-dang-b'], env);
+    fs.symlinkSync('refs/tags/v0.0.1', path.join(impSymDest, 'refs', 'heads', 'imp-os-sym'));
+    fs.writeFileSync(path.join(impSymDest, 'refs', 'heads', 'imp-tab-sym'), 'ref:\trefs/tags/v0.0.1\n');
+    fs.writeFileSync(path.join(impSymDest, 'refs', 'heads', 'imp-nospace-sym'), 'ref:refs/tags/v0.0.1\r\n');
+    const impSymFail = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', impSymMirror, '--owner', 'local', bareTagUp], {
+      env, encoding: 'utf8',
+    });
+    assert.notEqual(impSymFail.status, 0);
+    assert.doesNotMatch(impSymFail.stderr, /IMPORT_ROLLBACK_FAILED/, impSymFail.stderr);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${impSymDest}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+    assert.equal(fs.readFileSync(path.join(impSymDest, 'HEAD'), 'utf8').trim(), 'ref: refs/heads/imp-a');
+    assert.equal(fs.readFileSync(path.join(impSymDest, 'refs', 'heads', 'imp-a'), 'utf8').trim(), 'ref: refs/heads/imp-b');
+    assert.equal(fs.readFileSync(path.join(impSymDest, 'refs', 'heads', 'imp-b'), 'utf8').trim(), 'ref: refs/heads/main');
+    assert.equal(fs.readFileSync(path.join(impSymDest, 'refs', 'heads', 'imp-dang-a'), 'utf8').trim(), 'ref: refs/heads/imp-dang-b');
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${impSymDest}`, 'show-ref', '--verify', '--quiet', 'refs/tags/v0.0.1'], { env, encoding: 'utf8' }).status, 0);
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${impSymDest}`, 'symbolic-ref', 'refs/heads/imp-os-sym'], { env, encoding: 'utf8' }).stdout.trim(),
+      'refs/tags/v0.0.1',
+      'dangling OS-symlink symref temporarily resolved during failed import must survive rollback',
+    );
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${impSymDest}`, 'symbolic-ref', 'refs/heads/imp-tab-sym'], { env, encoding: 'utf8' }).stdout.trim(),
+      'refs/tags/v0.0.1',
+      'dangling ref:\\t... symref temporarily resolved during failed import must survive rollback',
+    );
+    assert.equal(
+      spawnSync(realGitPath, [`--git-dir=${impSymDest}`, 'symbolic-ref', 'refs/heads/imp-nospace-sym'], { env, encoding: 'utf8' }).stdout.trim(),
+      'refs/tags/v0.0.1',
+      'dangling ref:... (no space) symref temporarily resolved during failed import must survive rollback',
+    );
+
+    // RC14 fail-closed awk inside _restore_mirror_refs & _restore_import_refs (where errexit is disabled under `if !`)
+    const realAwkPath = spawnSync('which', ['awk'], { env, encoding: 'utf8' }).stdout.trim();
+    const failAwkBin = path.join(syncRbDir, 'bin-fail-awk');
+    fs.mkdirSync(failAwkBin, { recursive: true });
+    fs.writeFileSync(path.join(failAwkBin, 'awk'), [
+      '#!/bin/sh',
+      'case "$*" in',
+      '  *snap_kind*) exit 2 ;;',
+      'esac',
+      `exec "${realAwkPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const failAwkSync = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'rb'], {
+      env: { ...syncRbEnv, PATH: `${failAwkBin}${path.delimiter}${syncRbEnv.PATH}` },
+      encoding: 'utf8',
+    });
+    assert.equal(failAwkSync.status, 1);
+    assert.match(`${failAwkSync.stdout}\n${failAwkSync.stderr}`, /ROLLBACK_FAILED/);
+    // Restore clean rbMirrorBare state after intentionally broken rollback test
+    runGit([`--git-dir=${rbMirrorBare}`, 'update-ref', '-d', 'refs/heads/partial-new'], env);
+    runGit([`--git-dir=${rbMirrorBare}`, 'update-ref', '--no-deref', '-d', 'refs/heads/partial-sym'], env);
+
+    const failAwkImp = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', impSymMirror, '--owner', 'local', bareTagUp], {
+      env: { ...env, PATH: `${failAwkBin}${path.delimiter}${env.PATH || process.env.PATH}` },
+      encoding: 'utf8',
+    });
+    assert.notEqual(failAwkImp.status, 0);
+    assert.match(failAwkImp.stderr, /IMPORT_ROLLBACK_FAILED/);
+
+    // RC15/RC16 SA-03: pre-created bare mirror (without `origin`, and with previously-fetched ordinary `origin` + duplicate `mirror=false` entries)
+    // imported via import-local.sh must migrate cleanly, advance on subsequent sync.sh -r, and roll back `config` untouched on failed import!
+    const advUp = path.join(syncRbDir, 'adv');
+    fs.mkdirSync(advUp, { recursive: true });
+    initRepoMain(advUp, env);
+    fs.writeFileSync(path.join(advUp, 'README.md'), '# Adv v1\n');
+    runGit(['-C', advUp, 'add', '.'], env);
+    runGit(['-C', advUp, 'commit', '-qm', 'adv-c1'], env);
+    const advC1 = spawnSync(realGitPath, ['-C', advUp, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim();
+    const advMirrorA = path.join(syncRbDir, 'adv-mirror-no-origin');
+    const advBareA = path.join(advMirrorA, 'acme', 'adv.git');
+    fs.mkdirSync(path.dirname(advBareA), { recursive: true });
+    runGit(['init', '--bare', '-q', advBareA], env);
+    // Partial [remote "origin"] section without `url` must also migrate cleanly without `remote add` rc=3!
+    runGit([`--git-dir=${advBareA}`, 'config', 'remote.origin.mirror', 'false'], env);
+    const advMirrorB = path.join(syncRbDir, 'adv-mirror-plain-origin');
+    const advBareB = path.join(advMirrorB, 'acme', 'adv.git');
+    fs.mkdirSync(path.dirname(advBareB), { recursive: true });
+    runGit(['init', '--bare', '-q', advBareB], env);
+    runGit([`--git-dir=${advBareB}`, 'remote', 'add', '--no-tags', 'origin', advUp], env);
+    // Previously-fetched tracking ref + tracking HEAD symref + local main + duplicate remote.origin.mirror=false entries (RC16 Subcases 1 & 2)
+    runGit([`--git-dir=${advBareB}`, 'fetch', '-q', 'origin'], env);
+    runGit([`--git-dir=${advBareB}`, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'], env);
+    runGit([`--git-dir=${advBareB}`, 'update-ref', 'refs/heads/main', advC1], env);
+    runGit([`--git-dir=${advBareB}`, 'config', '--add', 'remote.origin.mirror', 'false'], env);
+    runGit([`--git-dir=${advBareB}`, 'config', '--add', 'remote.origin.mirror', 'false'], env);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${advBareB}`, 'rev-parse', 'refs/remotes/origin/main'], { env, encoding: 'utf8' }).stdout.trim(), advC1);
+
+    fs.writeFileSync(path.join(advUp, 'README.md'), '# Adv v2\n');
+    runGit(['-C', advUp, 'add', '.'], env);
+    runGit(['-C', advUp, 'commit', '-qm', 'adv-c2'], env);
+    const advC2 = spawnSync(realGitPath, ['-C', advUp, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim();
+
+    for (const mRoot of [advMirrorA, advMirrorB]) {
+      const impAdv = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', mRoot, '--owner', 'acme', advUp], {
+        env, encoding: 'utf8',
+      });
+      assert.equal(impAdv.status, 0, impAdv.stderr);
+    }
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${advBareA}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), advC2);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${advBareB}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), advC2);
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${advBareB}`, 'show-ref', '--verify', '--quiet', 'refs/remotes/origin/main'], { env, encoding: 'utf8' }).status, 0);
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${advBareB}`, 'symbolic-ref', '-q', 'refs/remotes/origin/HEAD'], { env, encoding: 'utf8' }).status, 0);
+
+    fs.writeFileSync(path.join(advUp, 'README.md'), '# Adv v3\n');
+    runGit(['-C', advUp, 'add', '.'], env);
+    runGit(['-C', advUp, 'commit', '-qm', 'adv-c3'], env);
+    const advC3 = spawnSync(realGitPath, ['-C', advUp, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim();
+    for (const [mRoot, barePath] of [[advMirrorA, advBareA], [advMirrorB, advBareB]]) {
+      const syncAdv = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'adv'], {
+        env: { ...env, GITEA_MIRROR_ROOT: mRoot, GITEA_OWNERS: 'acme', GITQ_JOBS: '1', GITQ_PYTHON: noopPyBin },
+        encoding: 'utf8',
+      });
+      assert.equal(syncAdv.status, 0, `scheduled sync after import-local must succeed: ${syncAdv.stdout}\n${syncAdv.stderr}`);
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${barePath}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), advC3);
+    }
+
+    // RC16 Subcase 2: failed import-local.sh must restore `$dest/config` verbatim so fetch policy is never left mutated!
+    const cfgRbMirror = path.join(syncRbDir, 'cfg-rb-mirror');
+    const cfgRbBare = path.join(cfgRbMirror, 'acme', 'tag-only-bare.git');
+    fs.mkdirSync(path.dirname(cfgRbBare), { recursive: true });
+    runGit(['init', '--bare', '-q', cfgRbBare], env);
+    runGit(['-C', advUp, 'push', '-q', cfgRbBare, `${advC1}:refs/heads/main`], env);
+    runGit([`--git-dir=${cfgRbBare}`, 'remote', 'add', 'origin', bareTagUp], env);
+    runGit([`--git-dir=${cfgRbBare}`, 'config', '--add', 'remote.origin.mirror', 'false'], env);
+    runGit([`--git-dir=${cfgRbBare}`, 'config', '--add', 'remote.origin.mirror', 'false'], env);
+    const origCfgRaw = fs.readFileSync(path.join(cfgRbBare, 'config'), 'utf8');
+    const cfgRbFail = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', cfgRbMirror, '--owner', 'acme', bareTagUp], {
+      env, encoding: 'utf8',
+    });
+    assert.notEqual(cfgRbFail.status, 0);
+    assert.doesNotMatch(cfgRbFail.stderr, /IMPORT_ROLLBACK_FAILED/, cfgRbFail.stderr);
+    assert.equal(fs.readFileSync(path.join(cfgRbBare, 'config'), 'utf8'), origCfgRaw, 'failed import must restore bare mirror config verbatim');
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${cfgRbBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), advC1);
+
+    // RC17 signal cancellation: SIGTERM arriving right after `fetch --prune` / `remote update --prune` (before HEAD validation)
+    // must restore config, direct/tracking refs, and symbolic refs on BOTH import-local.sh and sync.sh without leaking temp snapshots!
+    const sigGitBin = path.join(syncRbDir, 'bin-sigterm-git');
+    const sigTmpDir = path.join(syncRbDir, 'tmp-sigterm');
+    const impPidFile = path.join(syncRbDir, 'imp-shell.pid');
+    fs.mkdirSync(sigGitBin, { recursive: true });
+    fs.mkdirSync(sigTmpDir, { recursive: true });
+    fs.writeFileSync(path.join(sigGitBin, 'git'), [
+      '#!/bin/sh',
+      'case " $* " in',
+      '  *" fetch --prune "*)',
+      `    "${realGitPath}" "$@"`,
+      '    rc=$?',
+      '    if [ -n "${IMP_PID_FILE:-}" ] && [ -f "$IMP_PID_FILE" ]; then',
+      '      kill -TERM "$(cat "$IMP_PID_FILE")" 2>/dev/null || true',
+      '    fi',
+      '    exit "$rc" ;;',
+      '  *" remote update --prune"*)',
+      `    "${realGitPath}" "$@"`,
+      '    rc=$?',
+      '    if [ -n "${GTS_PID_FILE:-}" ] && [ -f "$GTS_PID_FILE" ]; then',
+      '      kill -TERM "$(cat "$GTS_PID_FILE")" 2>/dev/null || true',
+      '      exit "$rc"',
+      '    fi',
+      '    if [ -n "${MCP_PRUNED_MARKER:-}" ]; then',
+      '      echo pruned > "$MCP_PRUNED_MARKER"',
+      '      exit "$rc"',
+      '    fi',
+      '    cur=$$',
+      '    worker_pid=""',
+      '    while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null; do',
+      '      pp=$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d " ")',
+      '      pcomm=$(ps -o comm= -p "${pp:-0}" 2>/dev/null | tr -d " ")',
+      '      case "$pcomm" in',
+      '        *xargs*) worker_pid="$cur"; break ;;',
+      '      esac',
+      '      cur="$pp"',
+      '    done',
+      '    if [ -n "$worker_pid" ]; then',
+      '      kill -TERM "$worker_pid" 2>/dev/null || true',
+      '    fi',
+      '    exit "$rc" ;;',
+      '  *" ls-remote --symref "*)',
+      '    if [ -n "${MCP_PRUNED_MARKER:-}" ] && [ -f "$MCP_PRUNED_MARKER" ]; then',
+      '      sleep 2',
+      '    fi',
+      `    exec "${realGitPath}" "$@" ;;`,
+      '  *" clone --mirror "*)',
+      '    if [ -n "${CLONE_TAG_ONLY_UP:-}" ]; then',
+      '      dest=""',
+      '      for arg in "$@"; do dest="$arg"; done',
+      `      "${realGitPath}" clone --mirror -q "$CLONE_TAG_ONLY_UP" "$dest"`,
+      '      rc=$?',
+      '      if [ "${SIG_AFTER_CLONE:-0}" = "1" ]; then',
+      '        cur=$$',
+      '        worker_pid=""',
+      '        while [ -n "$cur" ] && [ "$cur" -gt 1 ] 2>/dev/null; do',
+      '          pp=$(ps -o ppid= -p "$cur" 2>/dev/null | tr -d " ")',
+      '          pcomm=$(ps -o comm= -p "${pp:-0}" 2>/dev/null | tr -d " ")',
+      '          case "$pcomm" in',
+      '            *xargs*) worker_pid="$cur"; break ;;',
+      '          esac',
+      '          cur="$pp"',
+      '        done',
+      '        if [ -n "$worker_pid" ]; then',
+      '          kill -TERM "$worker_pid" 2>/dev/null || true',
+      '        fi',
+      '      fi',
+      '      exit "$rc"',
+      '    fi',
+      `    exec "${realGitPath}" "$@" ;;`,
+      'esac',
+      `exec "${realGitPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+
+    const sigImpMirror = path.join(syncRbDir, 'sig-imp-mirror');
+    const sigImpBare = path.join(sigImpMirror, 'acme', 'tag-only-bare.git');
+    fs.mkdirSync(path.dirname(sigImpBare), { recursive: true });
+    runGit(['init', '--bare', '-q', sigImpBare], env);
+    runGit([`--git-dir=${sigImpBare}`, 'remote', 'add', '--no-tags', 'origin', advUp], env);
+    runGit([`--git-dir=${sigImpBare}`, 'fetch', '-q', 'origin'], env);
+    runGit([`--git-dir=${sigImpBare}`, 'remote', 'set-url', 'origin', bareTagUp], env);
+    runGit([`--git-dir=${sigImpBare}`, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'], env);
+    runGit([`--git-dir=${sigImpBare}`, 'update-ref', 'refs/heads/main', advC3], env);
+    runGit([`--git-dir=${sigImpBare}`, 'symbolic-ref', 'refs/heads/sym-keep', 'refs/heads/main'], env);
+    runGit([`--git-dir=${sigImpBare}`, 'symbolic-ref', 'refs/heads/dang-keep', 'refs/heads/missing-branch'], env);
+    runGit([`--git-dir=${sigImpBare}`, 'config', '--add', 'remote.origin.mirror', 'false'], env);
+    const sigImpOrigCfg = fs.readFileSync(path.join(sigImpBare, 'config'), 'utf8');
+    const sigImpRes = spawnSync('bash', [
+      '-c',
+      'echo $$ > "$IMP_PID_FILE"; exec bash "$1" --no-index --mirror-root "$2" --owner acme "$3"',
+      '_',
+      path.join(ROOT, 'scripts', 'import-local.sh'),
+      sigImpMirror,
+      bareTagUp,
+    ], {
+      env: { ...env, PATH: `${sigGitBin}${path.delimiter}${env.PATH || process.env.PATH}`, IMP_PID_FILE: impPidFile, TMPDIR: sigTmpDir },
+      encoding: 'utf8',
+    });
+    assert.ok(sigImpRes.status === 143 || sigImpRes.signal === 'SIGTERM', `expected SIGTERM exit 143, got status=${sigImpRes.status} signal=${sigImpRes.signal}`);
+    assert.doesNotMatch(`${sigImpRes.stdout}\n${sigImpRes.stderr}`, /IMPORT_ROLLBACK_FAILED/);
+    assert.equal(fs.readFileSync(path.join(sigImpBare, 'config'), 'utf8'), sigImpOrigCfg, 'SIGTERM after fetch --prune must restore bare mirror config verbatim');
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${sigImpBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), advC3);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${sigImpBare}`, 'rev-parse', 'refs/remotes/origin/main'], { env, encoding: 'utf8' }).stdout.trim(), advC3);
+    assert.equal(fs.readFileSync(path.join(sigImpBare, 'refs', 'remotes', 'origin', 'HEAD'), 'utf8').trim(), 'ref: refs/remotes/origin/main');
+    assert.equal(fs.readFileSync(path.join(sigImpBare, 'refs', 'heads', 'sym-keep'), 'utf8').trim(), 'ref: refs/heads/main');
+    assert.equal(fs.readFileSync(path.join(sigImpBare, 'refs', 'heads', 'dang-keep'), 'utf8').trim(), 'ref: refs/heads/missing-branch');
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${sigImpBare}`, 'show-ref', '--verify', '--quiet', 'refs/tags/v0.0.1'], { env, encoding: 'utf8' }).status, 0);
+    assert.deepEqual(fs.readdirSync(sigTmpDir), [], 'SIGTERM cleanup must leave zero temp snapshot files in TMPDIR');
+
+    const sigSyncMirror = path.join(syncRbDir, 'sig-sync-mirror');
+    const sigSyncBare = path.join(sigSyncMirror, 'acme', 'sig-rb.git');
+    fs.mkdirSync(path.dirname(sigSyncBare), { recursive: true });
+    runGit(['init', '--bare', '-q', sigSyncBare], env);
+    runGit([`--git-dir=${sigSyncBare}`, 'remote', 'add', '--mirror=fetch', 'origin', rbUp], env);
+    runGit([`--git-dir=${sigSyncBare}`, 'fetch', '-q', rbUp, '+refs/*:refs/*'], env);
+    runGit([`--git-dir=${sigSyncBare}`, 'symbolic-ref', 'refs/heads/chain-b', 'refs/heads/main'], env);
+    runGit([`--git-dir=${sigSyncBare}`, 'symbolic-ref', 'refs/heads/chain-a', 'refs/heads/chain-b'], env);
+    runGit([`--git-dir=${sigSyncBare}`, 'symbolic-ref', 'HEAD', 'refs/heads/chain-a'], env);
+    runGit([`--git-dir=${sigSyncBare}`, 'symbolic-ref', 'refs/heads/dang-a', 'refs/heads/unborn-branch'], env);
+    runGit([`--git-dir=${sigSyncBare}`, 'remote', 'set-url', 'origin', bareTagUp], env);
+    const sigSyncRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'sig-rb'], {
+      env: { ...env, PATH: `${sigGitBin}${path.delimiter}${env.PATH || process.env.PATH}`, GITEA_MIRROR_ROOT: sigSyncMirror, GITEA_OWNERS: 'acme', GITQ_JOBS: '1', GITQ_PYTHON: noopPyBin },
+      encoding: 'utf8',
+    });
+    const sigSyncOut = `${sigSyncRes.stdout}\n${sigSyncRes.stderr}`;
+    assert.notEqual(sigSyncRes.status, 0, sigSyncOut);
+    assert.doesNotMatch(sigSyncOut, /ROLLBACK_FAILED/, sigSyncOut);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${sigSyncBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+    assert.equal(fs.readFileSync(path.join(sigSyncBare, 'HEAD'), 'utf8').trim(), 'ref: refs/heads/chain-a');
+    assert.equal(fs.readFileSync(path.join(sigSyncBare, 'refs', 'heads', 'chain-a'), 'utf8').trim(), 'ref: refs/heads/chain-b');
+    assert.equal(fs.readFileSync(path.join(sigSyncBare, 'refs', 'heads', 'dang-a'), 'utf8').trim(), 'ref: refs/heads/unborn-branch');
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${sigSyncBare}`, 'show-ref', '--verify', '--quiet', 'refs/tags/v0.0.1'], { env, encoding: 'utf8' }).status, 0);
+
+    // RC18/RC19 entrypoint & clone closure:
+    // (a) standalone `gts --sync-only` SIGTERM cancellation must wait for worker rollback instead of immediate SIGKILL;
+    // (b) MCP `syncMirror` AbortController cancellation must send SIGTERM first and wait for rollback;
+    // (c) new `[clone]` in `sync.sh` must remove unverified bare repo on BOTH post-clone SIGTERM and HEAD validation failure!
+    const gtsPidFile = path.join(syncRbDir, 'gts-cli.pid');
+    const gtsSigMirror = path.join(syncRbDir, 'sig-gts-mirror');
+    const gtsSigBare = path.join(gtsSigMirror, 'acme', 'gts-rb.git');
+    fs.mkdirSync(path.dirname(gtsSigBare), { recursive: true });
+    runGit(['init', '--bare', '-q', gtsSigBare], env);
+    runGit([`--git-dir=${gtsSigBare}`, 'remote', 'add', '--mirror=fetch', 'origin', rbUp], env);
+    runGit([`--git-dir=${gtsSigBare}`, 'fetch', '-q', rbUp, '+refs/*:refs/*'], env);
+    runGit([`--git-dir=${gtsSigBare}`, 'symbolic-ref', 'refs/heads/chain-b', 'refs/heads/main'], env);
+    runGit([`--git-dir=${gtsSigBare}`, 'symbolic-ref', 'refs/heads/chain-a', 'refs/heads/chain-b'], env);
+    runGit([`--git-dir=${gtsSigBare}`, 'symbolic-ref', 'HEAD', 'refs/heads/chain-a'], env);
+    runGit([`--git-dir=${gtsSigBare}`, 'symbolic-ref', 'refs/heads/dang-a', 'refs/heads/unborn-branch'], env);
+    runGit([`--git-dir=${gtsSigBare}`, 'remote', 'set-url', 'origin', bareTagUp], env);
+    const gtsSigRes = spawnSync('bash', [
+      '-c',
+      'echo $$ > "$GTS_PID_FILE"; exec "$1" "$2" --sync-only --json --repo=acme/gts-rb',
+      '_',
+      PY,
+      GTS,
+    ], {
+      env: {
+        ...env,
+        PATH: `${sigGitBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        GTS_PID_FILE: gtsPidFile,
+        GITEA_MIRROR_ROOT: gtsSigMirror,
+        GITEA_OWNERS: 'acme',
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.ok(gtsSigRes.status === 143 || gtsSigRes.signal === 'SIGTERM', `expected gts --sync-only SIGTERM exit 143, got status=${gtsSigRes.status} signal=${gtsSigRes.signal}`);
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${gtsSigBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+    assert.equal(fs.readFileSync(path.join(gtsSigBare, 'HEAD'), 'utf8').trim(), 'ref: refs/heads/chain-a');
+    assert.equal(fs.readFileSync(path.join(gtsSigBare, 'refs', 'heads', 'dang-a'), 'utf8').trim(), 'ref: refs/heads/unborn-branch');
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${gtsSigBare}`, 'show-ref', '--verify', '--quiet', 'refs/tags/v0.0.1'], { env, encoding: 'utf8' }).status, 0);
+
+    const mcpSigMirror = path.join(syncRbDir, 'sig-mcp-mirror');
+    const mcpSigBare = path.join(mcpSigMirror, 'acme', 'mcp-rb.git');
+    const mcpPrunedMarker = path.join(syncRbDir, 'mcp-pruned.marker');
+    fs.mkdirSync(path.dirname(mcpSigBare), { recursive: true });
+    runGit(['init', '--bare', '-q', mcpSigBare], env);
+    runGit([`--git-dir=${mcpSigBare}`, 'remote', 'add', '--mirror=fetch', 'origin', rbUp], env);
+    runGit([`--git-dir=${mcpSigBare}`, 'fetch', '-q', rbUp, '+refs/*:refs/*'], env);
+    runGit([`--git-dir=${mcpSigBare}`, 'symbolic-ref', 'refs/heads/chain-b', 'refs/heads/main'], env);
+    runGit([`--git-dir=${mcpSigBare}`, 'symbolic-ref', 'refs/heads/chain-a', 'refs/heads/chain-b'], env);
+    runGit([`--git-dir=${mcpSigBare}`, 'symbolic-ref', 'HEAD', 'refs/heads/chain-a'], env);
+    runGit([`--git-dir=${mcpSigBare}`, 'symbolic-ref', 'refs/heads/dang-a', 'refs/heads/unborn-branch'], env);
+    runGit([`--git-dir=${mcpSigBare}`, 'remote', 'set-url', 'origin', bareTagUp], env);
+    const savedCancelEnv = {};
+    const cancelEnvKeys = ['PATH', 'GITEA_MIRROR_ROOT', 'GITQ_MIRROR_ROOT', 'GITEA_OWNERS', 'GITQ_OWNER', 'GTS_BIN', 'GITEA_SEARCH_CLI', 'GITQ_JOBS', 'GITQ_PYTHON', 'MCP_PRUNED_MARKER', 'GITEA_SEARCH_CONFIG'];
+    for (const k of cancelEnvKeys) savedCancelEnv[k] = process.env[k];
+    try {
+      process.env.PATH = `${sigGitBin}${path.delimiter}${env.PATH || process.env.PATH}`;
+      process.env.GITEA_MIRROR_ROOT = mcpSigMirror;
+      process.env.GITQ_MIRROR_ROOT = mcpSigMirror;
+      process.env.GITEA_OWNERS = 'acme';
+      process.env.GITQ_OWNER = 'acme';
+      process.env.GTS_BIN = GTS;
+      process.env.GITEA_SEARCH_CLI = GTS;
+      process.env.GITQ_JOBS = '1';
+      process.env.GITQ_PYTHON = noopPyBin;
+      process.env.MCP_PRUNED_MARKER = mcpPrunedMarker;
+      delete process.env.GITEA_SEARCH_CONFIG;
+      const cancelSrv = await import(`${pathToFileURL(path.join(ROOT, 'lib', 'server.mjs')).href}?rc19=${Date.now()}`);
+      const mcpAc = new AbortController();
+      const mcpPending = cancelSrv.syncMirror({ repo: 'acme/mcp-rb' }, { signal: mcpAc.signal });
+      for (let i = 0; i < 200 && !fs.existsSync(mcpPrunedMarker); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(fs.existsSync(mcpPrunedMarker), true, 'syncMirror must reach post-prune stage before abort');
+      mcpAc.abort();
+      const mcpRes = await mcpPending;
+      assert.equal(mcpRes.isError, true);
+      assert.match(mcpRes.text, /^CANCELLED:/, mcpRes.text);
+    } finally {
+      for (const k of cancelEnvKeys) {
+        if (savedCancelEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedCancelEnv[k];
+      }
+    }
+    assert.equal(spawnSync(realGitPath, [`--git-dir=${mcpSigBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+    assert.equal(fs.readFileSync(path.join(mcpSigBare, 'HEAD'), 'utf8').trim(), 'ref: refs/heads/chain-a');
+    assert.equal(fs.readFileSync(path.join(mcpSigBare, 'refs', 'heads', 'dang-a'), 'utf8').trim(), 'ref: refs/heads/unborn-branch');
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${mcpSigBare}`, 'show-ref', '--verify', '--quiet', 'refs/tags/v0.0.1'], { env, encoding: 'utf8' }).status, 0);
+
+    const newCloneMirror = path.join(syncRbDir, 'new-clone-rb-mirror');
+    const newCloneSigDest = path.join(newCloneMirror, 'acme', 'new-sig.git');
+    const newCloneFailDest = path.join(newCloneMirror, 'acme', 'new-fail.git');
+    const cloneSigRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'new-sig'], {
+      env: {
+        ...env,
+        PATH: `${sigGitBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        CLONE_TAG_ONLY_UP: bareTagUp,
+        SIG_AFTER_CLONE: '1',
+        GITEA_MIRROR_ROOT: newCloneMirror,
+        GITEA_OWNERS: 'acme',
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.notEqual(cloneSigRes.status, 0);
+    assert.equal(fs.existsSync(newCloneSigDest), false, 'post-clone SIGTERM must remove unverified bare repository');
+    assert.deepEqual(fs.readdirSync(path.join(newCloneMirror, 'acme')), [], 'post-clone SIGTERM must not leak staged clone directories');
+
+    const cloneHeadFailRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'new-fail'], {
+      env: {
+        ...env,
+        PATH: `${sigGitBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        CLONE_TAG_ONLY_UP: bareTagUp,
+        SIG_AFTER_CLONE: '0',
+        GITEA_MIRROR_ROOT: newCloneMirror,
+        GITEA_OWNERS: 'acme',
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(cloneHeadFailRes.status, 1, `${cloneHeadFailRes.stdout}\n${cloneHeadFailRes.stderr}`);
+    assert.match(`${cloneHeadFailRes.stdout}\n${cloneHeadFailRes.stderr}`, /HEAD_UNVERIFIED_REMOTE_HEAD/);
+    assert.equal(fs.existsSync(newCloneFailDest), false, 'failed clone HEAD validation must remove unverified bare repository');
+    assert.deepEqual(fs.readdirSync(path.join(newCloneMirror, 'acme')), [], 'failed clone HEAD validation must not leak staged clone directories');
+
+    // RC20: Pre-existing non-directory paths (regular file, dangling symlink, or plain non-Git directory) at
+    // `<mirror>/<owner>/<repo>.git` must NEVER be deleted or overwritten when clone/import fails!
+    const preExistMirror = path.join(syncRbDir, 'pre-existing-nondir-mirror');
+    const validCloneUp = path.join(syncRbDir, 'up');
+    runGit(['clone', '--bare', '-q', rbUp, validCloneUp], env);
+    fs.mkdirSync(path.join(preExistMirror, 'local'), { recursive: true });
+    const preExistFile = path.join(preExistMirror, 'local', 'up.git');
+    const fileSentinel = 'PREEXISTING_REGULAR_FILE_SENTINEL_DO_NOT_DELETE\n';
+    fs.writeFileSync(preExistFile, fileSentinel);
+
+    const syncOnFile = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'up'], {
+      env: {
+        ...env,
+        GITEA_MIRROR_ROOT: preExistMirror,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(syncOnFile.status, 1, `${syncOnFile.stdout}\n${syncOnFile.stderr}`);
+    assert.match(`${syncOnFile.stdout}\n${syncOnFile.stderr}`, /DESTINATION_EXISTS_NOT_DIR/);
+    assert.equal(fs.lstatSync(preExistFile).isFile(), true, 'sync.sh must preserve pre-existing regular file at destination');
+    assert.equal(fs.readFileSync(preExistFile, 'utf8'), fileSentinel);
+
+    const impOnFile = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', preExistMirror, '--owner', 'local', validCloneUp], {
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(impOnFile.status, 1, `${impOnFile.stdout}\n${impOnFile.stderr}`);
+    assert.match(impOnFile.stderr, /IMPORT_ERROR: 目标路径已存在且不是裸镜像目录/);
+    assert.equal(fs.lstatSync(preExistFile).isFile(), true, 'import-local.sh must preserve pre-existing regular file at destination');
+    assert.equal(fs.readFileSync(preExistFile, 'utf8'), fileSentinel);
+
+    const dangUp = path.join(syncRbDir, 'dang-up');
+    runGit(['clone', '--bare', '-q', rbUp, dangUp], env);
+    const preExistDangLink = path.join(preExistMirror, 'local', 'dang-up.git');
+    const missingLinkTarget = path.join(syncRbDir, 'missing-symlink-target');
+    fs.symlinkSync(missingLinkTarget, preExistDangLink);
+
+    const syncOnDang = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'dang-up'], {
+      env: {
+        ...env,
+        GITEA_MIRROR_ROOT: preExistMirror,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(syncOnDang.status, 1, `${syncOnDang.stdout}\n${syncOnDang.stderr}`);
+    assert.match(`${syncOnDang.stdout}\n${syncOnDang.stderr}`, /DESTINATION_EXISTS_NOT_DIR/);
+    assert.equal(fs.lstatSync(preExistDangLink).isSymbolicLink(), true, 'sync.sh must preserve pre-existing dangling symlink');
+    assert.equal(fs.readlinkSync(preExistDangLink), missingLinkTarget);
+
+    const impOnDang = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', preExistMirror, '--owner', 'local', dangUp], {
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(impOnDang.status, 1, `${impOnDang.stdout}\n${impOnDang.stderr}`);
+    assert.match(impOnDang.stderr, /IMPORT_ERROR: 目标路径已存在且不是裸镜像目录/);
+    assert.equal(fs.lstatSync(preExistDangLink).isSymbolicLink(), true, 'import-local.sh must preserve pre-existing dangling symlink');
+    assert.equal(fs.readlinkSync(preExistDangLink), missingLinkTarget);
+
+    const plainDirUp = path.join(syncRbDir, 'plain-dir');
+    runGit(['clone', '--bare', '-q', rbUp, plainDirUp], env);
+    const preExistPlainDir = path.join(preExistMirror, 'local', 'plain-dir.git');
+    fs.mkdirSync(preExistPlainDir, { recursive: true });
+    fs.writeFileSync(path.join(preExistPlainDir, 'config'), 'keep-non-git-config\n');
+    const impOnPlainDir = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', preExistMirror, '--owner', 'local', plainDirUp], {
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(impOnPlainDir.status, 1);
+    assert.match(impOnPlainDir.stderr, /IMPORT_ERROR: 目标目录已存在且不是有效的裸 Git 仓库/);
+    assert.equal(fs.readFileSync(path.join(preExistPlainDir, 'config'), 'utf8'), 'keep-non-git-config\n');
+
+    // RC21: Competing destination directory created during promotion (after pre-move existence check, before `mv` completes)
+    // must fail closed without nesting `repo.tmp` inside the competing directory or reporting false success!
+    const realMvPath = spawnSync('which', ['mv'], { env, encoding: 'utf8' }).stdout.trim();
+    const raceMvBin = path.join(syncRbDir, 'bin-race-mv');
+    fs.mkdirSync(raceMvBin, { recursive: true });
+    fs.writeFileSync(path.join(raceMvBin, 'mv'), [
+      '#!/bin/sh',
+      'last=""',
+      'for arg in "$@"; do last="$arg"; done',
+      'case "$last" in',
+      '  */race-up.git)',
+      '    if [ ! -e "$last" ] && [ ! -L "$last" ]; then',
+      `      "${realGitPath}" init --bare -q "$last"`,
+      '    fi ;;',
+      'esac',
+      `exec "${realMvPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+
+    const raceUp = path.join(syncRbDir, 'race-up');
+    runGit(['clone', '--bare', '-q', rbUp, raceUp], env);
+    fs.writeFileSync(path.join(raceMvBin, 'git'), [
+      '#!/bin/sh',
+      'case " $* " in',
+      '  *" clone --mirror -q "*)',
+      '    dest=""',
+      '    for arg in "$@"; do dest="$arg"; done',
+      `    exec "${realGitPath}" clone --mirror -q "${raceUp}" "$dest" ;;`,
+      'esac',
+      `exec "${realGitPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+    const raceMirrorSync = path.join(syncRbDir, 'race-mirror-sync');
+    fs.mkdirSync(path.join(raceMirrorSync, 'local'), { recursive: true });
+    const raceSyncDest = path.join(raceMirrorSync, 'local', 'race-up.git');
+    const syncRaceRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'race-up'], {
+      env: {
+        ...env,
+        PATH: `${raceMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        GITEA_MIRROR_ROOT: raceMirrorSync,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(syncRaceRes.status, 1, `${syncRaceRes.stdout}\n${syncRaceRes.stderr}`);
+    assert.match(`${syncRaceRes.stdout}\n${syncRaceRes.stderr}`, /DESTINATION_CONFLICT/);
+    assert.equal(fs.existsSync(path.join(raceSyncDest, 'repo.tmp')), false, 'sync.sh promotion race must never nest repo.tmp inside competing bare repo');
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${raceSyncDest}`, 'show-ref', '--verify', '--quiet', 'refs/heads/main'], { env, encoding: 'utf8' }).status, 0);
+    assert.deepEqual(fs.readdirSync(path.join(raceMirrorSync, 'local')), ['race-up.git'], 'sync.sh promotion race must clean up staged directory');
+
+    const raceMirrorImp = path.join(syncRbDir, 'race-mirror-imp');
+    fs.mkdirSync(path.join(raceMirrorImp, 'local'), { recursive: true });
+    const raceImpDest = path.join(raceMirrorImp, 'local', 'race-up.git');
+    const impRaceRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', raceMirrorImp, '--owner', 'local', raceUp], {
+      env: {
+        ...env,
+        PATH: `${raceMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(impRaceRes.status, 1, `${impRaceRes.stdout}\n${impRaceRes.stderr}`);
+    assert.match(impRaceRes.stderr, /IMPORT_ERROR: 目标路径已存在/);
+    assert.equal(fs.existsSync(path.join(raceImpDest, 'repo.tmp')), false, 'import-local.sh promotion race must never nest repo.tmp inside competing bare repo');
+    assert.notEqual(spawnSync(realGitPath, [`--git-dir=${raceImpDest}`, 'show-ref', '--verify', '--quiet', 'refs/heads/main'], { env, encoding: 'utf8' }).status, 0);
+    assert.deepEqual(fs.readdirSync(path.join(raceMirrorImp, 'local')), ['race-up.git'], 'import-local.sh promotion race must clean up staged directory');
+
+    // RC22 (a): Valid `GIT_TEMPLATE_DIR` containing a regular file named `repo.tmp` must succeed on BOTH
+    // `sync.sh` and `import-local.sh` without false conflict or deleting the template file from the mirror!
+    const tplDir = path.join(syncRbDir, 'git-tpl-dir');
+    fs.mkdirSync(tplDir, { recursive: true });
+    const tplSentinel = 'VALID_GIT_TEMPLATE_REPO_TMP_FILE\n';
+    fs.writeFileSync(path.join(tplDir, 'repo.tmp'), tplSentinel);
+
+    const tplSyncBin = path.join(syncRbDir, 'bin-tpl-git');
+    fs.mkdirSync(tplSyncBin, { recursive: true });
+    fs.writeFileSync(path.join(tplSyncBin, 'git'), [
+      '#!/bin/sh',
+      'case " $* " in',
+      '  *" clone --mirror -q "*)',
+      '    dest=""',
+      '    for arg in "$@"; do dest="$arg"; done',
+      `    exec "${realGitPath}" clone --mirror -q "${raceUp}" "$dest" ;;`,
+      'esac',
+      `exec "${realGitPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+
+    const tplMirrorSync = path.join(syncRbDir, 'tpl-mirror-sync');
+    const tplSyncRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'tpl-up'], {
+      env: {
+        ...env,
+        PATH: `${tplSyncBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        GIT_TEMPLATE_DIR: tplDir,
+        GITEA_MIRROR_ROOT: tplMirrorSync,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(tplSyncRes.status, 0, `sync.sh with GIT_TEMPLATE_DIR/repo.tmp failed: ${tplSyncRes.stdout}\n${tplSyncRes.stderr}`);
+    assert.equal(fs.readFileSync(path.join(tplMirrorSync, 'local', 'tpl-up.git', 'repo.tmp'), 'utf8'), tplSentinel);
+
+    const tplMirrorImp = path.join(syncRbDir, 'tpl-mirror-imp');
+    const tplImpRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', tplMirrorImp, '--owner', 'local', raceUp], {
+      env: {
+        ...env,
+        GIT_TEMPLATE_DIR: tplDir,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(tplImpRes.status, 0, `import-local.sh with GIT_TEMPLATE_DIR/repo.tmp failed: ${tplImpRes.stdout}\n${tplImpRes.stderr}`);
+    assert.equal(fs.readFileSync(path.join(tplMirrorImp, 'local', 'race-up.git', 'repo.tmp'), 'utf8'), tplSentinel);
+
+    // RC22 (b): Exclusive kernel `ctypes` fallback (`renamex_np(RENAME_EXCL)` on macOS / `renameat2(RENAME_NOREPLACE)` on Linux)
+    // when `mv -n -T` is unavailable: verify BOTH clean publication AND rejection of an empty competing directory created right
+    // before the `ctypes` syscall (preserving the competing directory's exact inode)!
+    const bsdMvBin = path.join(syncRbDir, 'bin-bsd-mv');
+    fs.mkdirSync(bsdMvBin, { recursive: true });
+    fs.copyFileSync(path.join(tplSyncBin, 'git'), path.join(bsdMvBin, 'git'));
+    fs.chmodSync(path.join(bsdMvBin, 'git'), 0o755);
+    fs.writeFileSync(path.join(bsdMvBin, 'mv'), [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "-T" ]; then exit 64; fi',
+      'done',
+      `exec "${realMvPath}" "$@"`,
+      '',
+    ].join('\n'), { mode: 0o755 });
+
+    const bsdOkMirror = path.join(syncRbDir, 'bsd-ok-mirror');
+    const bsdOkSync = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'bsd-ok'], {
+      env: {
+        ...env,
+        PATH: `${bsdMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        GIT_TEMPLATE_DIR: tplDir,
+        GITEA_MIRROR_ROOT: bsdOkMirror,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(bsdOkSync.status, 0, `BSD-mv ctypes publish failed: ${bsdOkSync.stdout}\n${bsdOkSync.stderr}`);
+    assert.equal(fs.readFileSync(path.join(bsdOkMirror, 'local', 'bsd-ok.git', 'repo.tmp'), 'utf8'), tplSentinel);
+
+    const pyHookDir = path.join(syncRbDir, 'py-race-hook');
+    fs.mkdirSync(pyHookDir, { recursive: true });
+    const inoRecordSync = path.join(syncRbDir, 'comp-sync.ino');
+    const inoRecordImp = path.join(syncRbDir, 'comp-imp.ino');
+    fs.writeFileSync(path.join(pyHookDir, 'sitecustomize.py'), [
+      'import os, sys',
+      'if len(sys.argv) == 3 and sys.argv[2].endswith("ctypes-race.git"):',
+      '    d = sys.argv[2]',
+      '    if not os.path.exists(d):',
+      '        os.mkdir(d)',
+      '        rec = os.environ.get("CTYPES_RACE_INO_FILE", "")',
+      '        if rec:',
+      '            with open(rec, "w", encoding="utf-8") as fh:',
+      '                fh.write(str(os.lstat(d).st_ino))',
+      '',
+    ].join('\n'));
+
+    const ctypesRaceUp = path.join(syncRbDir, 'ctypes-race');
+    runGit(['clone', '--bare', '-q', rbUp, ctypesRaceUp], env);
+    const ctypesSyncMirror = path.join(syncRbDir, 'ctypes-race-sync');
+    const ctypesSyncRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'ctypes-race'], {
+      env: {
+        ...env,
+        PATH: `${bsdMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: pyHookDir,
+        CTYPES_RACE_INO_FILE: inoRecordSync,
+        GITEA_MIRROR_ROOT: ctypesSyncMirror,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(ctypesSyncRes.status, 1, `${ctypesSyncRes.stdout}\n${ctypesSyncRes.stderr}`);
+    assert.match(`${ctypesSyncRes.stdout}\n${ctypesSyncRes.stderr}`, /DESTINATION_CONFLICT/);
+    const syncCompDest = path.join(ctypesSyncMirror, 'local', 'ctypes-race.git');
+    assert.equal(String(fs.lstatSync(syncCompDest).ino), fs.readFileSync(inoRecordSync, 'utf8').trim(), 'sync.sh ctypes fallback must never replace competing empty directory inode');
+    assert.deepEqual(fs.readdirSync(syncCompDest), []);
+
+    const ctypesImpMirror = path.join(syncRbDir, 'ctypes-race-imp');
+    const ctypesImpRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', ctypesImpMirror, '--owner', 'local', ctypesRaceUp], {
+      env: {
+        ...env,
+        PATH: `${bsdMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: pyHookDir,
+        CTYPES_RACE_INO_FILE: inoRecordImp,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(ctypesImpRes.status, 1, `${ctypesImpRes.stdout}\n${ctypesImpRes.stderr}`);
+    assert.match(ctypesImpRes.stderr, /IMPORT_ERROR: 目标路径已存在/);
+    const impCompDest = path.join(ctypesImpMirror, 'local', 'ctypes-race.git');
+    assert.equal(String(fs.lstatSync(impCompDest).ino), fs.readFileSync(inoRecordImp, 'utf8').trim(), 'import-local.sh ctypes fallback must never replace competing empty directory inode');
+    assert.deepEqual(fs.readdirSync(impCompDest), []);
+    t.diagnostic(`RC22_NATIVE_PUBLISH_BRANCH platform=${process.platform} tpl_sync=ok tpl_imp=ok ctypes_excl_race_sync=rejected_same_ino ctypes_excl_race_imp=rejected_same_ino`);
+
+    // SA-01b + reftable restore: verify empty & populated reftable mirrors on BOTH sync.sh and import-local.sh when Git >= 2.45 supports --ref-format=reftable!
+    const rtProbeDir = path.join(syncRbDir, 'rt-probe');
+    const rtInit = spawnSync(realGitPath, ['init', '--bare', '-q', '--ref-format=reftable', rtProbeDir], { env, encoding: 'utf8' });
+    if (rtInit.status === 0) {
+      const rtEmptyMirror = path.join(syncRbDir, 'rt-empty-mirror');
+      const rtEmptySyncDest = path.join(rtEmptyMirror, 'acme', 'empty.git');
+      fs.mkdirSync(path.dirname(rtEmptySyncDest), { recursive: true });
+      runGit(['init', '--bare', '-q', '--ref-format=reftable', rtEmptySyncDest], env);
+      runGit([`--git-dir=${rtEmptySyncDest}`, 'remote', 'add', '--mirror=fetch', 'origin', emptyUp], env);
+      const rtEmptySyncRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'empty'], {
+        env: { ...env, GITEA_MIRROR_ROOT: rtEmptyMirror, GITEA_OWNERS: 'acme', GITQ_JOBS: '1', GITQ_PYTHON: noopPyBin },
+        encoding: 'utf8',
+      });
+      assert.equal(rtEmptySyncRes.status, 0, `empty reftable mirror sync must succeed on empty upstream: ${rtEmptySyncRes.stdout}\n${rtEmptySyncRes.stderr}`);
+
+      const rtEmptyImpDest = path.join(rtEmptyMirror, 'local', 'empty-up.git');
+      fs.mkdirSync(path.dirname(rtEmptyImpDest), { recursive: true });
+      runGit(['init', '--bare', '-q', '--ref-format=reftable', rtEmptyImpDest], env);
+      runGit([`--git-dir=${rtEmptyImpDest}`, 'remote', 'add', 'origin', emptyUp], env);
+      const rtEmptyImpRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', rtEmptyMirror, '--owner', 'local', emptyUp], {
+        env, encoding: 'utf8',
+      });
+      assert.equal(rtEmptyImpRes.status, 0, `empty reftable mirror import must not fail with empty-upstream refusal: ${rtEmptyImpRes.stderr}`);
+
+      const rtPopImpDest = path.join(rtEmptyMirror, 'local', 'tag-only-bare.git');
+      runGit(['init', '--bare', '-q', '--ref-format=reftable', rtPopImpDest], env);
+      runGit([`--git-dir=${rtPopImpDest}`, 'remote', 'add', 'origin', bareTagUp], env);
+      runGit([`--git-dir=${rtPopImpDest}`, 'fetch', '-q', rbUp, '+refs/*:refs/*'], env);
+      runGit([`--git-dir=${rtPopImpDest}`, 'symbolic-ref', 'refs/heads/imp-b', 'refs/heads/main'], env);
+      runGit([`--git-dir=${rtPopImpDest}`, 'symbolic-ref', 'refs/heads/imp-a', 'refs/heads/imp-b'], env);
+      runGit([`--git-dir=${rtPopImpDest}`, 'symbolic-ref', 'HEAD', 'refs/heads/imp-a'], env);
+      runGit([`--git-dir=${rtPopImpDest}`, 'symbolic-ref', 'refs/heads/imp-dang-b', 'refs/heads/missing-ref'], env);
+      runGit([`--git-dir=${rtPopImpDest}`, 'symbolic-ref', 'refs/heads/imp-dang-a', 'refs/heads/imp-dang-b'], env);
+      const rtImpFail = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', rtEmptyMirror, '--owner', 'local', bareTagUp], {
+        env, encoding: 'utf8',
+      });
+      assert.notEqual(rtImpFail.status, 0);
+      assert.doesNotMatch(`${rtImpFail.stdout}\n${rtImpFail.stderr}`, /IMPORT_ROLLBACK_FAILED/);
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtPopImpDest}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtPopImpDest}`, 'symbolic-ref', '--no-recurse', 'HEAD'], { env, encoding: 'utf8' }).stdout.trim(), 'refs/heads/imp-a');
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtPopImpDest}`, 'symbolic-ref', '--no-recurse', 'refs/heads/imp-dang-a'], { env, encoding: 'utf8' }).stdout.trim(), 'refs/heads/imp-dang-b');
+
+      const rtSyncMirror = path.join(syncRbDir, 'rt-mirror');
+      const rtBare = path.join(rtSyncMirror, 'acme', 'rb.git');
+      fs.mkdirSync(path.dirname(rtBare), { recursive: true });
+      runGit(['init', '--bare', '-q', '--ref-format=reftable', rtBare], env);
+      runGit([`--git-dir=${rtBare}`, 'remote', 'add', '--mirror=fetch', 'origin', rbUp], env);
+      runGit([`--git-dir=${rtBare}`, 'fetch', '-q', rbUp, '+refs/*:refs/*'], env);
+      runGit(['-C', rbUp, 'push', '-q', rtBare, `${newCommitOid}:refs/tags/temp-obj`], env);
+      runGit([`--git-dir=${rtBare}`, 'update-ref', '-d', 'refs/tags/temp-obj'], env);
+      runGit([`--git-dir=${rtBare}`, 'symbolic-ref', 'refs/heads/chain-b', 'refs/heads/main'], env);
+      runGit([`--git-dir=${rtBare}`, 'symbolic-ref', 'refs/heads/chain-a', 'refs/heads/chain-b'], env);
+      runGit([`--git-dir=${rtBare}`, 'symbolic-ref', 'HEAD', 'refs/heads/chain-a'], env);
+      runGit([`--git-dir=${rtBare}`, 'symbolic-ref', 'refs/heads/dang-b', 'refs/heads/unborn-branch'], env);
+      runGit([`--git-dir=${rtBare}`, 'symbolic-ref', 'refs/heads/dang-a', 'refs/heads/dang-b'], env);
+      runGit([`--git-dir=${rtBare}`, 'symbolic-ref', 'refs/heads/sym-pruned', 'refs/heads/keep-branch'], env);
+      const rtSyncRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'rb'], {
+        env: { ...syncRbEnv, GITEA_MIRROR_ROOT: rtSyncMirror }, encoding: 'utf8',
+      });
+      const rtSyncOut = `${rtSyncRes.stdout}\n${rtSyncRes.stderr}`;
+      assert.equal(rtSyncRes.status, 1, rtSyncOut);
+      assert.doesNotMatch(rtSyncOut, /ROLLBACK_FAILED/, rtSyncOut);
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtBare}`, 'symbolic-ref', '--no-recurse', 'HEAD'], { env, encoding: 'utf8' }).stdout.trim(), 'refs/heads/chain-a');
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtBare}`, 'symbolic-ref', '--no-recurse', 'refs/heads/chain-a'], { env, encoding: 'utf8' }).stdout.trim(), 'refs/heads/chain-b');
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtBare}`, 'symbolic-ref', '--no-recurse', 'refs/heads/dang-a'], { env, encoding: 'utf8' }).stdout.trim(), 'refs/heads/dang-b');
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtBare}`, 'symbolic-ref', '--no-recurse', 'refs/heads/sym-pruned'], { env, encoding: 'utf8' }).stdout.trim(), 'refs/heads/keep-branch');
+
+      // RC15 SA-01: partial/nonzero `tar` exit during reftable snapshot must fail closed BEFORE fetch/prune in BOTH sync.sh worker and import-local.sh!
+      const realTarPath = spawnSync('which', ['tar'], { env, encoding: 'utf8' }).stdout.trim();
+      const failTarBin = path.join(syncRbDir, 'bin-fail-tar');
+      fs.mkdirSync(failTarBin, { recursive: true });
+      fs.writeFileSync(path.join(failTarBin, 'tar'), [
+        '#!/bin/sh',
+        'case " $* " in',
+        '  *" reftable "*)',
+        '    dir=""; out=""',
+        '    while [ $# -gt 0 ]; do',
+        '      case "$1" in',
+        '        -C) dir="$2"; shift 2 ;;',
+        '        -cf) out="$2"; shift 2 ;;',
+        '        *) shift ;;',
+        '      esac',
+        '    done',
+        '    if [ -n "$dir" ] && [ -n "$out" ] && [ -f "$dir/reftable/tables.list" ]; then',
+        `      "${realTarPath}" -C "$dir" -cf "$out" reftable/tables.list 2>/dev/null || true`,
+        '    fi',
+        '    exit 1 ;;',
+        'esac',
+        `exec "${realTarPath}" "$@"`,
+        '',
+      ].join('\n'), { mode: 0o755 });
+      runGit([`--git-dir=${rtBare}`, 'remote', 'set-url', 'origin', bareTagUp], env);
+      const rtFailTarSync = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-r', 'rb'], {
+        env: { ...env, PATH: `${failTarBin}${path.delimiter}${env.PATH || process.env.PATH}`, GITEA_MIRROR_ROOT: rtSyncMirror, GITEA_OWNERS: 'acme', GITQ_JOBS: '1', GITQ_PYTHON: noopPyBin },
+        encoding: 'utf8',
+      });
+      const rtFailTarSyncOut = `${rtFailTarSync.stdout}\n${rtFailTarSync.stderr}`;
+      assert.equal(rtFailTarSync.status, 1, rtFailTarSyncOut);
+      assert.match(rtFailTarSyncOut, /HEAD_UNVERIFIED_LOCAL_SNAPSHOT/);
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtBare}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+
+      const rtFailTarImp = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', rtEmptyMirror, '--owner', 'local', bareTagUp], {
+        env: { ...env, PATH: `${failTarBin}${path.delimiter}${env.PATH || process.env.PATH}` },
+        encoding: 'utf8',
+      });
+      assert.notEqual(rtFailTarImp.status, 0);
+      assert.match(rtFailTarImp.stderr, /IMPORT_ERROR: 无法读取现有裸镜像引用快照/);
+      assert.equal(spawnSync(realGitPath, [`--git-dir=${rtPopImpDest}`, 'rev-parse', 'refs/heads/main'], { env, encoding: 'utf8' }).stdout.trim(), origMainOid);
+    }
+  }
+
+  // SA-03: verify search_code blob/subject cache never retains raw split `lines`, V8 SlicedString backing views, or >65,536 UTF-8 bytes
+  runGit(['-C', work, 'checkout', '-q', 'main'], env);
+  fs.writeFileSync(path.join(work, 'cjk-clipped.txt'), '中'.repeat(70000) + '\n');
+  const cjkMsgFile = path.join(dir, 'cjk-subj.txt');
+  fs.writeFileSync(cjkMsgFile, '中'.repeat(70000));
+  runGit(['-C', work, 'add', 'cjk-clipped.txt'], env);
+  runGit(['-C', work, 'commit', '-q', '-F', cjkMsgFile], env);
+  runGit(['-C', path.join(mirror, 'acme', 'tail.git'), 'fetch', '-q', work, '+refs/*:refs/*'], env);
+  const headOidTail = spawnSync('git', [`--git-dir=${path.join(mirror, 'acme', 'tail.git')}`, 'rev-parse', 'refs/heads/main'], {
+    env, encoding: 'utf8',
+  }).stdout.trim();
+  const prevMirrorEnv = process.env.GITEA_MIRROR_ROOT;
+  const prevOwnersEnv = process.env.GITEA_OWNERS;
+  try {
+    process.env.GITEA_MIRROR_ROOT = mirror;
+    process.env.GITEA_OWNERS = 'acme';
+    const freshSrvUrl = `${pathToFileURL(path.join(ROOT, 'lib', 'server.mjs')).href}?sa03=${Date.now()}`;
+    const freshSrv = await import(freshSrvUrl);
+    await freshSrv.listRepositories({}); // initializes runtime config cleanly
+    const memCache = new Map();
+    const pkOnlyRes = await freshSrv._internal.loadBlobCheckForHit('acme/tail', headOidTail, 'heading-cross.md', undefined, memCache, null, true);
+    assert.equal(pkOnlyRes.status, 'checked');
+    assert.equal('lines' in pkOnlyRes, false, 'pkCache must never retain split blob lines array');
+    assert.equal(pkOnlyRes.clippedRedacted.size, 0, 'non-clipped hit must retain zero line text in pkCache');
+    const cjkBlobRes = await freshSrv._internal.loadBlobCheckForHit('acme/tail', headOidTail, 'cjk-clipped.txt', undefined, memCache, new Set([1]), true);
+    assert.equal(cjkBlobRes.status, 'checked');
+    const cjkLine = cjkBlobRes.clippedRedacted.get(1).text;
+    assert.ok(Buffer.byteLength(cjkLine, 'utf8') <= 65536, `clipped UTF-8 bytes exceeded 65536: ${Buffer.byteLength(cjkLine, 'utf8')}`);
+    assert.equal(cjkLine.includes('\uFFFD'), false, 'clipped UTF-8 truncation must not produce U+FFFD');
+    const subjCacheRes = await freshSrv._internal.loadFullCommitSubject('acme/tail', headOidTail, undefined, memCache, true);
+    assert.equal(subjCacheRes.status, 'checked');
+    assert.equal('subject' in subjCacheRes, false, 'pkCache must never retain raw unredacted/unsliced commit subject');
+    assert.ok(Buffer.byteLength(subjCacheRes.text, 'utf8') <= 65536, `subject UTF-8 bytes exceeded 65536: ${Buffer.byteLength(subjCacheRes.text, 'utf8')}`);
+    assert.equal(subjCacheRes.text.includes('\uFFFD'), false);
+  } finally {
+    if (prevMirrorEnv === undefined) delete process.env.GITEA_MIRROR_ROOT;
+    else process.env.GITEA_MIRROR_ROOT = prevMirrorEnv;
+    if (prevOwnersEnv === undefined) delete process.env.GITEA_OWNERS;
+    else process.env.GITEA_OWNERS = prevOwnersEnv;
+  }
 });

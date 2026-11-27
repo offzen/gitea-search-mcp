@@ -159,7 +159,7 @@ test('C4 sync fails closed when remote HEAD discovery becomes unreachable after 
   fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh
 printf '%s\\n' "$*" >> "$C4_GIT_CALLS"
 for arg in "$@"; do
-  if [ "$arg" = "ls-remote" ]; then
+  if [ "$arg" = "--symref" ]; then
     printf '%s\\n' 'fatal: unable to access https://example.invalid/private/C4_CREDENTIAL_CANARY_93AF' >&2
     exit 128
   fi
@@ -213,10 +213,17 @@ test('C4 fails closed after cloning an empty upstream', { skip: !POSIX }, (t) =>
   runGit(['--git-dir', fx.upstream, 'update-ref', '-d', 'refs/heads/main'], fx.gitEnv);
   fs.rmSync(fx.bare, { recursive: true, force: true });
 
-  // 2.0.3：默认放行「全新空仓库」；GITQ_EMPTY_REMOTE=fail 保留 2.0.2 的 fail-closed 行为。
+  // 2.0.3：默认放行「全新空仓库」；GITQ_EMPTY_REMOTE=fail 保留 2.0.2 的 fail-closed 行为，且失败后不得遗留未验证裸仓目录。
   const result = runSync(fx, { ...installCloneWrapper(fx), GITQ_EMPTY_REMOTE: 'fail' });
 
-  assertFailedClosed(fx, result, 'HEAD_UNVERIFIED_REMOTE_HEAD');
+  assert.equal(result.status, 1, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /^FAIL head demo :: HEAD_UNVERIFIED_REMOTE_HEAD$/m);
+  assert.equal(fs.existsSync(fx.bare), false, 'failed clone HEAD validation must not leave an unverified bare mirror on disk');
+  const status = fs.readFileSync(path.join(fx.mirror, 'state', 'last_status'), 'utf8');
+  assert.match(status, /(?:^|\s)ok=0(?:\s|$)/);
+  assert.match(status, /(?:^|\s)fail=1(?:\s|$)/);
+  assert.equal(fs.existsSync(path.join(fx.mirror, 'state', 'last_ok')), false);
 });
 
 test('C4 (2.0.3) a freshly cloned empty upstream is a success by default and is picked up after its first commit', { skip: !POSIX }, (t) => {
