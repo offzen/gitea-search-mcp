@@ -820,7 +820,7 @@ test('v2.0.4 search pins branch/tag collisions and scans identical tips once', a
       assert.ok(!reply.isError, JSON.stringify(reply.content));
       return reply.content[0].text;
     };
-    assert.match(await call('search_code', { query: 'BranchMarker', branch: 'main' }), /doc\.md:1:BranchMarker/);
+    assert.match(await call('search_code', { query: 'BranchMarker', branch: 'main' }), /全库命中 1 条[\s\S]*doc\.md:1:BranchMarker/);
     assert.match(await call('search_code', { query: 'TagMarker' }), /返回 0 条/);
     assert.match(await call('search_code', { query: 'TagMarker', branch: 'refs/tags/main', include_tags: true }), /doc\.md:1:TagMarker/);
     const doc = await call('search_docs', { query: 'BranchMarker' });

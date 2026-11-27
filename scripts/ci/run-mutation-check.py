@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Targeted mutation testing harness for core security & correctness modules.
+
+Copies the repository into an isolated temporary directory (never touching the
+live checkout), applies curated security/correctness mutants one by one to
+lib/security.mjs, lib/indexer.py, and lib/server.mjs, and verifies that the
+targeted test suite kills every mutant.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+PY = sys.executable
+
+
+@dataclass(frozen=True)
+class Mutant:
+    id: str
+    rel_path: str
+    target: str
+    replacement: str
+    test_cmd: tuple[str, ...]
+    description: str
+
+
+MUTANTS: tuple[Mutant, ...] = (
+    # ── lib/security.mjs ──
+    Mutant(
+        id="SEC-01",
+        rel_path="lib/security.mjs",
+        target="if (SENSITIVE_EXT_RE.test(base) || ARCHIVE_EXT_RE.test(base)) return true;",
+        replacement="if (SENSITIVE_EXT_RE.test(base) && ARCHIVE_EXT_RE.test(base)) return true;",
+        test_cmd=("node", "--test", "test/property-invariants.test.mjs", "test/security-guard.test.mjs"),
+        description="Weaken sensitive/archive extension check from OR to AND",
+    ),
+    Mutant(
+        id="SEC-02",
+        rel_path="lib/security.mjs",
+        target="if (SAFE_TEMPLATE_SUFFIX_RE.test(base)) return false;",
+        replacement="if (false && SAFE_TEMPLATE_SUFFIX_RE.test(base)) return false;",
+        test_cmd=("node", "--test", "test/property-invariants.test.mjs", "test/security-guard.test.mjs"),
+        description="Disable safe template suffix exemption (.example/.template)",
+    ),
+    Mutant(
+        id="SEC-03",
+        rel_path="lib/security.mjs",
+        target="if (SENSITIVE_PATH_RE.test(normalized)) return true;",
+        replacement="if (false && SENSITIVE_PATH_RE.test(normalized)) return true;",
+        test_cmd=("node", "--test", "test/property-invariants.test.mjs", "test/security-guard.test.mjs"),
+        description="Disable path-aware credential denylist (.aws/credentials, .docker/config.json)",
+    ),
+    Mutant(
+        id="SEC-04",
+        rel_path="lib/security.mjs",
+        target="if (/[+=]/.test(trimmed)) return false;",
+        replacement="if (false && /[+=]/.test(trimmed)) return false;",
+        test_cmd=("node", "--test", "test/property-invariants.test.mjs", "test/v203-postfix-audit.test.mjs"),
+        description="Disable base64-with-slash guard in looksLikeFilesystemPath",
+    ),
+    # ── lib/indexer.py ──
+    Mutant(
+        id="IDX-01",
+        rel_path="lib/indexer.py",
+        target="    if atomic_full:\n        previous_corrupt = _retain_other_owners(conn, db_path, owners)",
+        replacement="    if atomic_full:\n        previous_corrupt = False",
+        test_cmd=(PY, "test/property-indexer-state.test.py"),
+        description="Skip preserving other owners during scoped full rebuild",
+    ),
+    Mutant(
+        id="IDX-02",
+        rel_path="lib/indexer.py",
+        target="                        if not mode_row or str(mode_row[0]).lower() != \"wal\":\n                            # Upgrading a non-WAL DB respects busy_timeout and fails boundedly\n                            # when a DELETE-mode reader holds a shared lock, preventing backup()\n                            # from retrying SQLITE_BUSY indefinitely.\n                            live.execute(\"PRAGMA journal_mode=WAL;\")\n                        # Pre-verify write-lock availability under busy_timeout before backup().\n                        live.execute(\"BEGIN IMMEDIATE\")\n                        live.rollback()",
+        replacement="                        pass",
+        test_cmd=(PY, "test/owner-qualified-repos.test.py", "OwnerQualifiedReposTest.test_scoped_full_build_fails_boundedly_on_locked_delete_mode_reader"),
+        description="Remove WAL upgrade & bounded write-lock precheck before conn.backup(live)",
+    ),
+    Mutant(
+        id="IDX-03",
+        rel_path="lib/indexer.py",
+        target="        if _is_sqlite_locked_error(exc):\n            raise IndexReadError(",
+        replacement="        if False and _is_sqlite_locked_error(exc):\n            raise IndexReadError(",
+        test_cmd=(PY, "test/property-indexer-state.test.py"),
+        description="Treat locked DB as corrupt instead of failing closed",
+    ),
+    Mutant(
+        id="IDX-04",
+        rel_path="lib/indexer.py",
+        target="    tree_entries = get_tree_entries(gitdir, head_commit, exts)",
+        replacement="    tree_entries = get_tree_entries(gitdir, ref, exts)",
+        test_cmd=(PY, "test/property-indexer-state.test.py"),
+        description="Unpin index_repo tree traversal from head_commit back to ref name",
+    ),
+    # ── lib/server.mjs ──
+    Mutant(
+        id="SRV-01",
+        rel_path="lib/server.mjs",
+        target="  if (a.include_tags) args.push('--include-tags');",
+        replacement="  if (false && a.include_tags) args.push('--include-tags');",
+        test_cmd=("node", "--test", "--test-name-pattern=v2.0.4 search", "test/audit-203-core.test.mjs"),
+        description="Drop include_tags argument forwarding from MCP search_code",
+    ),
+    Mutant(
+        id="SRV-02",
+        rel_path="lib/server.mjs",
+        target="  if (/^[-/.]/.test(ref) || /[/.]$/.test(ref)) return false;",
+        replacement="  if (/^[/.]/.test(ref) || /[/.]$/.test(ref)) return false;",
+        test_cmd=("node", "--test", "--test-name-pattern=Audit #16|option", "test/audit-203-core.test.mjs", "test/v203-regressions.test.mjs"),
+        description="Allow leading '-' in validRef (option-injection guard)",
+    ),
+    Mutant(
+        id="SRV-03",
+        rel_path="lib/server.mjs",
+        target="  if (a.branch) args.push(`--branch=${a.branch}`);",
+        replacement="  if (false && a.branch) args.push(`--branch=${a.branch}`);",
+        test_cmd=("node", "--test", "--test-name-pattern=v2.0.4 search", "test/audit-203-core.test.mjs"),
+        description="Drop branch filter forwarding from MCP search_code",
+    ),
+    # ── bin/gts ──
+    Mutant(
+        id="GTS-01",
+        rel_path="bin/gts",
+        target="        elif target_type not in (\"commit\", \"tree\"):\n            continue",
+        replacement="        elif False:\n            continue",
+        test_cmd=("node", "--test", "--test-name-pattern=v2.0.4 search", "test/audit-203-core.test.mjs"),
+        description="Stop skipping non-tree blob tags in search_repo",
+    ),
+    Mutant(
+        id="GTS-02",
+        rel_path="bin/gts",
+        target="            if peeled_oid and peeled_type and peeled_type != \"tag\":\n                target_oid, target_type = peeled_oid, peeled_type",
+        replacement="            if False:\n                target_oid, target_type = peeled_oid, peeled_type",
+        test_cmd=("node", "--test", "--test-name-pattern=v2.0.4 search", "test/audit-203-core.test.mjs"),
+        description="Disable zero-rev-parse annotated tag peeling",
+    ),
+)
+
+
+def copy_repo_sandbox(dest: Path) -> None:
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        rel = Path(directory).relative_to(ROOT)
+        ignored = {".git", "__pycache__", ".pytest_cache", "dist", "build"}
+        if rel == Path("."):
+            return ignored & set(names)
+        return {"__pycache__"} & set(names)
+
+    shutil.copytree(ROOT, dest, ignore=_ignore, symlinks=True)
+
+
+def run_mutant(sandbox: Path, mutant: Mutant, timeout_s: int) -> tuple[str, float]:
+    fp = sandbox / mutant.rel_path
+    original = fp.read_text(encoding="utf-8")
+    count = original.count(mutant.target)
+    if count != 1:
+        return f"INVALID(matches={count})", 0.0
+    t0 = time.monotonic()
+    try:
+        fp.write_text(original.replace(mutant.target, mutant.replacement, 1), encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                list(mutant.test_cmd),
+                cwd=sandbox,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout_s,
+            )
+            status = "KILLED" if proc.returncode != 0 else "SURVIVED"
+        except subprocess.TimeoutExpired:
+            status = "KILLED(timeout)"
+    finally:
+        fp.write_text(original, encoding="utf-8")
+    return status, time.monotonic() - t0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run targeted mutation tests in an isolated copy.")
+    ap.add_argument("--report-only", action="store_true", help="Exit 0 even if mutants survive.")
+    ap.add_argument("--timeout", type=int, default=45, help="Per-mutant timeout seconds (default 45).")
+    ap.add_argument("--only", default="", help="Comma-separated mutant IDs to run (default: all).")
+    args = ap.parse_args()
+
+    wanted = {x.strip() for x in args.only.split(",") if x.strip()}
+    selected = [m for m in MUTANTS if not wanted or m.id in wanted]
+    if not selected:
+        print("MUTATION_ERROR: no matching mutants", file=sys.stderr)
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="gts-mutation-") as td:
+        sandbox = Path(td) / "repo"
+        copy_repo_sandbox(sandbox)
+        killed = 0
+        survived: list[Mutant] = []
+        invalid: list[Mutant] = []
+        for m in selected:
+            status, elapsed = run_mutant(sandbox, m, args.timeout)
+            print(f"[{m.id:6s}] {status:15s} ({elapsed:4.1f}s) {m.rel_path}: {m.description}")
+            if status.startswith("KILLED"):
+                killed += 1
+            elif status == "SURVIVED":
+                survived.append(m)
+            else:
+                invalid.append(m)
+
+    total = len(selected)
+    score = (100.0 * killed / total) if total else 0.0
+    print(f"\nMUTATION_SUMMARY killed={killed}/{total} survived={len(survived)} invalid={len(invalid)} score={score:.1f}%")
+    if survived:
+        print("SURVIVED MUTANTS (assertion blind spots):")
+        for m in survived:
+            print(f"  - {m.id} ({m.rel_path}): {m.description}")
+    if invalid:
+        print("INVALID MUTANTS (stale target snippet):")
+        for m in invalid:
+            print(f"  - {m.id} ({m.rel_path})")
+        return 2
+    if survived and not args.report_only:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

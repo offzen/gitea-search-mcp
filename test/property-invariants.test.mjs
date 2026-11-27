@@ -1,0 +1,259 @@
+#!/usr/bin/env node
+/**
+ * Deterministic property-based / fuzz invariant tests (zero external deps).
+ *
+ * Covers:
+ *   1. Cross-language isSensitivePath parity (lib/security.mjs vs lib/indexer.py)
+ *   2. Cross-language PEM private-key masking parity & canary safety + linear time
+ *   3. validRef option-injection / path-traversal fuzzing across CLI & MCP rules
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import {
+  isSensitivePath,
+  redactSecrets,
+  findPrivateKeyLineIndices,
+  mightBePemBlockLine,
+} from '../lib/security.mjs';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const LIB_DIR = path.join(ROOT, 'lib');
+const PY = process.platform === 'win32' ? 'python' : 'python3';
+
+function makeRng(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
+
+function pick(rng, list) {
+  return list[Math.floor(rng() * list.length)];
+}
+
+function randString(rng, alphabet, minLen, maxLen) {
+  const len = minLen + Math.floor(rng() * (maxLen - minLen + 1));
+  let out = '';
+  for (let i = 0; i < len; i += 1) out += alphabet[Math.floor(rng() * alphabet.length)];
+  return out;
+}
+
+const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function makePemHeader(kind, isEnd = false) {
+  const prefix = isEnd ? '-----END ' : '-----BEGIN ';
+  const middle = kind ? `${kind} ` : '';
+  return `${prefix}${middle}PRIVATE ` + 'KEY-----';
+}
+
+test('property: isSensitivePath matches Python lib/indexer.py across 180 randomized paths', () => {
+  const rng = makeRng(0x204001);
+  const dirs = ['', 'src', 'deploy/prod', '.aws', '.docker', '.kube', 'nested/.aws', 'config/deep'];
+  const bases = [
+    '.env', '.env.local', '.env.prod', 'id_rsa', 'id_ed25519', '.netrc', '.npmrc',
+    'admin-credentials.txt', 'auth.json', 'credentials', 'credentials.json', 'config', 'config.json',
+    'service-account-prod.json', 'kubeconfig', 'prod.tfstate', 'prod.tfstate.backup',
+    'cert', 'archive', 'README', 'app', 'notes', 'server',
+  ];
+  const exts = ['', '.md', '.txt', '.json', '.yml', '.pem', '.key', '.p12', '.tgz', '.zip', '.token'];
+  const safeSuffixes = ['', '.example', '.sample', '.template', '.tpl', '.dist', '.schema.json'];
+
+  const paths = [
+    '.aws/credentials',
+    'home/.aws/credentials',
+    '.docker/config.json',
+    'nested/.docker/config.json',
+    '.kube/config',
+    'ops/.kube/config',
+    'normal/credentials',
+    'normal/config.json',
+  ];
+  for (let i = 0; i < 180; i += 1) {
+    const dir = pick(rng, dirs);
+    const base = pick(rng, bases);
+    const ext = pick(rng, exts);
+    const suf = pick(rng, safeSuffixes);
+    const rel = dir ? `${dir}/${base}${ext}${suf}` : `${base}${ext}${suf}`;
+    paths.push(rel);
+  }
+
+  const pyScript = `
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = "1"
+import indexer
+paths = json.loads(sys.stdin.read())
+print(json.dumps([indexer.is_sensitive_path(p) for p in paths]))
+`;
+  const proc = spawnSync(PY, ['-c', pyScript, LIB_DIR], {
+    input: JSON.stringify(paths),
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  const pyResults = JSON.parse(proc.stdout);
+  assert.equal(pyResults.length, paths.length);
+
+  for (let i = 0; i < paths.length; i += 1) {
+    const jsVal = isSensitivePath(paths[i]);
+    assert.equal(
+      jsVal,
+      pyResults[i],
+      `parity mismatch at case #${i} path=${JSON.stringify(paths[i])}: js=${jsVal} py=${pyResults[i]}`,
+    );
+  }
+  assert.equal(isSensitivePath('.aws/credentials'), true);
+  assert.equal(isSensitivePath('.docker/config.json'), true);
+  assert.equal(isSensitivePath('.kube/config'), true);
+  assert.equal(isSensitivePath('normal/config.json'), false);
+});
+
+test('property: leading-slash base64 secrets with + or = are never exempted as filesystem paths', () => {
+  const rng = makeRng(0x204004);
+  for (let i = 0; i < 40; i += 1) {
+    const seg1 = randString(rng, 'abcdefghijklmnopqrstuvwxyz', 4, 8);
+    const seg2 = randString(rng, 'abcdefghijklmnopqrstuvwxyz', 4, 8);
+    const seg3 = randString(rng, 'abcdefghijklmnopqrstuvwxyz', 4, 8);
+    const secret = `/${seg1}/${seg2}+${seg3}=`;
+    const res = redactSecrets(`api_token=${secret}\n`);
+    assert.ok(!res.text.includes(secret), `base64-with-slash secret leaked: ${secret}`);
+    assert.match(res.text, /\[SECRET_REDACTED:kv_secret\]/);
+  }
+  // Genuine filesystem paths remain unredacted.
+  assert.equal(redactSecrets('private_key=/etc/ssl/certs/ca.crt\n').count, 0);
+});
+
+test('property: PEM private-key masking hides all canaries and matches Python across 90 randomized documents', () => {
+  const rng = makeRng(0x204002);
+  const keyKinds = ['', 'RSA', 'EC', 'OPENSSH', 'ENCRYPTED'];
+  const wrappers = [
+    (s) => s,
+    (s) => `  "${s}",`,
+    (s) => `# ${s}`,
+    (s) => `key += "${s}"`,
+  ];
+
+  const cases = [];
+  for (let i = 0; i < 90; i += 1) {
+    const kind = pick(rng, keyKinds);
+    const closed = rng() > 0.45;
+    const wrap = closed ? (s) => s : pick(rng, wrappers);
+    const canary = `K${i}X` + randString(rng, 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789', 26, 36);
+    const bodyLines = [];
+    const nLines = 2 + Math.floor(rng() * 3);
+    for (let j = 0; j < nLines; j += 1) {
+      const payload = j === 1 ? `${canary}==` : randString(rng, B64_ALPHA, 36, 48);
+      bodyLines.push(wrap(payload));
+    }
+    const lines = [
+      `intro line ${i}: safe text /etc/ssl/certs/ca.pem`,
+      wrap(makePemHeader(kind, false)),
+      ...bodyLines,
+    ];
+    if (closed) lines.push(wrap(makePemHeader(kind, true)));
+    lines.push(`trailing_plain_marker_${i} = 42`);
+    cases.push({ doc: lines.join('\n') + '\n', canary, trailer: `trailing_plain_marker_${i}` });
+  }
+
+  const pyScript = `
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+os.environ["GITEA_REDACT_SECRETS"] = "1"
+import indexer
+docs = json.loads(sys.stdin.read())
+print(json.dumps([indexer._mask_private_key_blocks(d) for d in docs]))
+`;
+  const proc = spawnSync(PY, ['-c', pyScript, LIB_DIR], {
+    input: JSON.stringify(cases.map((c) => c.doc)),
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  const pyMasked = JSON.parse(proc.stdout);
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const { doc, canary, trailer } = cases[i];
+    const lines = doc.split('\n');
+    const { indices } = findPrivateKeyLineIndices(lines);
+    // Simulate server.mjs line-level PEM masking followed by redactSecrets().
+    const jsLineMasked = lines.map((ln, idx) => (indices.has(idx) ? '[SECRET_REDACTED:private_key]' : ln)).join('\n');
+    const jsMasked = redactSecrets(jsLineMasked).text;
+    assert.ok(!jsMasked.includes(canary), `JS leaked canary on case #${i}`);
+    assert.ok(!pyMasked[i].includes(canary), `Python leaked canary on case #${i}`);
+    assert.ok(jsMasked.includes('[SECRET_REDACTED:private_key]'), `JS missing redaction marker on case #${i}`);
+    assert.ok(pyMasked[i].includes('[SECRET_REDACTED:private_key]'), `Python missing redaction marker on case #${i}`);
+    assert.ok(jsMasked.includes(trailer), `JS over-redacted trailer on case #${i}`);
+    assert.ok(pyMasked[i].includes(trailer), `Python over-redacted trailer on case #${i}`);
+
+    assert.ok(indices.has(1) && indices.has(2), `line index scan missed PEM body on case #${i}`);
+    const bodyLine = lines[2];
+    assert.equal(mightBePemBlockLine(bodyLine), true, `mightBePemBlockLine missed body on case #${i}: ${bodyLine}`);
+  }
+});
+
+test('property: adversarial unclosed PEM flood completes in bounded linear time', () => {
+  const begin = makePemHeader('RSA', false);
+  const flood = Array.from({ length: 400 }, (_, i) => `${begin}\nnot-a-key-line-${i}`).join('\n');
+  const t0 = performance.now();
+  const { indices } = findPrivateKeyLineIndices(flood.split('\n'));
+  const res = redactSecrets(flood);
+  const dtMs = performance.now() - t0;
+  assert.ok(indices.size >= 400);
+  assert.ok(res.count >= 400);
+  assert.ok(dtMs < 1500, `expected linear-time PEM scan (<1500ms), took ${dtMs.toFixed(1)}ms`);
+});
+
+test('property: validRef and CLI valid_ref agree on 200 fuzzed inputs and block all option injections', () => {
+  const rng = makeRng(0x204003);
+  const safeParts = ['main', 'release', 'v2.0.4', '功能', '历史', 'HEAD~1', 'heads/main', 'refs/tags/v1.0', 'a_b-c'];
+  const badFragments = ['-f', '--exec=sh', '/abs', '.hidden', 'a..b', 'a@{0}', 'a:b', 'a b', 'a\nb', 'a\x00b', 'a*b', 'a?b', 'a[0]', 'a\\b', 'a//b', 'trail/', 'trail.'];
+
+  const samples = [...badFragments, ...safeParts];
+  for (let i = 0; i < 180; i += 1) {
+    if (rng() < 0.5) {
+      samples.push(`${pick(rng, safeParts)}/${pick(rng, safeParts)}`);
+    } else {
+      samples.push(`${pick(rng, safeParts)}${pick(rng, badFragments)}`);
+    }
+  }
+
+  // Replicate lib/server.mjs validRef and compare with bin/gts valid_ref directly.
+  const REF_BAD_RE = /[\x00-\x1f\x7f\s:\\?*\[]|\.\./;
+  const jsValidRef = (ref) => {
+    if (typeof ref !== 'string' || !ref) return false;
+    if (/^[-/.]/.test(ref) || /[/.]$/.test(ref)) return false;
+    if (ref.includes('//') || ref.includes('@{')) return false;
+    return !REF_BAD_RE.test(ref);
+  };
+
+  const pyScript = String.raw`
+import json, pathlib, re, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"(_REF_BAD_RE = [^\n]+\n+\s*def valid_ref\(ref\):[\s\S]*?return _REF_BAD_RE\.search\(ref\) is None)", src)
+assert m, "valid_ref not found in bin/gts"
+ns = {"re": re}
+exec(m.group(1), ns)
+refs = json.loads(sys.stdin.read())
+print(json.dumps([bool(ns["valid_ref"](r)) for r in refs]))
+`;
+  const proc = spawnSync(PY, ['-c', pyScript, path.join(ROOT, 'bin', 'gts')], {
+    input: JSON.stringify(samples),
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  const pyResults = JSON.parse(proc.stdout);
+
+  for (let i = 0; i < samples.length; i += 1) {
+    const r = samples[i];
+    const jv = jsValidRef(r);
+    assert.equal(jv, pyResults[i], `validRef parity mismatch for ${JSON.stringify(r)}: js=${jv} py=${pyResults[i]}`);
+    if (r.startsWith('-') || r.includes('..') || r.includes(':') || r.includes('@{') || /[\x00-\x1f\s]/.test(r)) {
+      assert.equal(jv, false, `dangerous ref must be rejected: ${JSON.stringify(r)}`);
+    }
+  }
+});

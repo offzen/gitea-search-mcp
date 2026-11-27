@@ -59,7 +59,7 @@ jobs:
       - name: Install System Dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y zstd sqlite3
+          sudo apt-get install -y zstd sqlite3 shellcheck
 
       - name: Install Python & Node Dependencies
         run: |
@@ -70,31 +70,39 @@ jobs:
         run: |
           python3 -V
           node -v
+          bash scripts/ci/check-shellcheck.sh
           python3 scripts/collect-test-counts.py
           bash scripts/respawn-mcp.sh --selftest
 
   git-minimum:
-    name: Search and read with Git 2.25.1
+    name: Minimum dependency baseline (Ubuntu 20.04, Git 2.25.1, jq 1.6)
     if: >-
       github.server_url == 'https://github.com' &&
       (github.event.repository.private == false || inputs.run_all_platforms == true)
     runs-on: ubuntu-latest
+    container:
+      image: ubuntu:20.04
     timeout-minutes: 15
     steps:
+      - name: Install Ubuntu 20.04 baseline packages (Git 2.25.1 + jq 1.6 + SQLite 3.31)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ca-certificates curl git jq python3 sqlite3
+          test "$(git --version)" = "git version 2.25.1"
+          jq --version
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Build Git 2.25.1 and exercise the MCP and CLI entry points
+      - name: Exercise CLI, MCP, and jq 1.6 pagination on native Git 2.25.1
         run: |
           set -euo pipefail
-          git clone -q --depth 1 --branch v2.25.1 https://github.com/git/git.git "$RUNNER_TEMP/git225"
-          test "$(git -C "$RUNNER_TEMP/git225" rev-parse HEAD)" = c522f061d551c9bb8684a7c3859b2ece4499b56b
-          make -s -C "$RUNNER_TEMP/git225" -j2 CFLAGS='-std=gnu11 -O2' NO_GETTEXT=1 NO_TCLTK=1 NO_OPENSSL=1 NO_CURL=1 NO_PERL=1 git
-          export PATH="$RUNNER_TEMP/git225:$PATH"
           test "$(git --version)" = "git version 2.25.1"
           node --test --test-name-pattern='v2.0.4 search' test/audit-203-core.test.mjs
+          node --test test/sync-stage6-contract.test.mjs
 
   package:
     name: Packaging (wheel + sdist + npm pack) & Hygiene

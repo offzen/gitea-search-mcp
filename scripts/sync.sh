@@ -73,7 +73,7 @@ GIT_USER=${GITQ_GIT_USER:-git}           # https 通道的 Gitea 用户名（一
 # 解析 HTTP(S) URL 为规范化 origin（小写 scheme://host[:port]，去掉默认端口与 userinfo）和路径前缀。
 # 兼容 Bash 3.2：不使用 ${var,,}。
 _parse_http_url_origin() {
-  local raw="$1" rest scheme auth hostport host port path_part
+  local raw="$1" rest scheme auth hostport path_part
   case "$raw" in
     [Hh][Tt][Tt][Pp]://*)
       scheme="http"

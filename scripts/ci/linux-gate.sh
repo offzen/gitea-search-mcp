@@ -47,6 +47,9 @@ mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$npm_config_cache" "$PIP_
 cd "$ROOT_DIR"
 npm ci --ignore-scripts --no-audit --no-fund
 python3 -c 'import jieba, yaml' >/dev/null
+if command -v shellcheck >/dev/null 2>&1; then
+  bash scripts/ci/check-shellcheck.sh
+fi
 python3 scripts/collect-test-counts.py
 bash scripts/respawn-mcp.sh --selftest
 

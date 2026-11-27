@@ -26,7 +26,7 @@ We actively welcome community contributions, bug reports, and pull requests!
    npm run test:pack
    npm run test:hygiene
    ```
-   This runs Node tests, all explicit Python contract/regression suites, the 31-assertion E2E test, isolated `npm pack` verification, and public-tree hygiene checks. Missing `PyYAML` or `jieba` is a failure, not a skip. For maintainer release steps, see [docs/dev/RELEASE.md](docs/dev/RELEASE.md).
+   This runs Node tests, all explicit Python contract/regression suites, the 31-assertion E2E test, isolated `npm pack` verification, and public-tree hygiene checks. Missing `PyYAML` or `jieba` is a failure, not a skip. For the standardized 5-layer testing handbook (ShellCheck, coverage, property/fuzz invariants, mutation checks, and real-machine smoke), see [docs/dev/TESTING.md](docs/dev/TESTING.md); for maintainer release steps, see [docs/dev/RELEASE.md](docs/dev/RELEASE.md).
 4. **Submit a Pull Request**:
    - Provide a clear summary of what was fixed or added.
    - Reference any related issues or discussions.

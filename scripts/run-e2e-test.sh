@@ -243,11 +243,12 @@ echo "placeholder" > "$DEL_TEST_WORK/keep.bin"
 git -C "$DEL_TEST_WORK" add keep.bin
 git -C "$DEL_TEST_WORK" commit -qm "test: remove last md"
 git -C "$DEL_TEST_WORK" push -q origin HEAD:main
+# shellcheck disable=SC2034 # referenced inside assert_ok eval
 DEL_OUT=$("$GTS_BIN" --reindex)
 assert_ok "删光单仓最后一篇可索引文档时精确触发删除 1 篇（无早期返回漏删）" "echo \"\$DEL_OUT\" | grep -q '删除 1 篇'"
 git -C "$DEL_TEST_WORK" push -qf origin "$ORIG_HEAD:main"
 rm -rf "$DEL_TEST_WORK"
-RESTORE_OUT=$("$GTS_BIN" --reindex)
+"$GTS_BIN" --reindex >/dev/null
 assert_ok "恢复文档后增量重建 1 篇且 doc_rowid 1:1 对齐" "python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute(\"SELECT COUNT(*) FROM docs_fts\").fetchone()[0]==c.execute(\"SELECT COUNT(*) FROM doc_rowid\").fetchone()[0]==9' \"$MIRROR_ROOT/state/gitea-fts.sqlite\""
 
 # ------------------------------------------------------------------------------
@@ -281,6 +282,7 @@ echo "[Phase 4] 测试 MCP Server stdio 协议 (probe-stdio.mjs + 4 工具全覆
 assert_ok "probe-stdio.mjs 冒烟探针 (6 项协议与 UTF-8/护栏断言)" "node \"$PROBE_STDIO\" \"$MCP_BIN\" gitea"
 
 # 进一步直接测试 search_docs / read_file / list_repositories
+# shellcheck disable=SC2034 # referenced inside assert_ok eval
 MCP_FULL_TEST=$(node - "$MCP_BIN" << 'EOF'
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -332,6 +334,7 @@ assert_ok "MCP 4 工具联合调用 (search_docs + read_file + list_repositories
 echo ""
 echo "[Phase 5] 测试 IoTracker、evaluate_perf_budget (OK/WARN/CRITICAL)、--doctor 与 dsh-session-health.mjs ..."
 
+# shellcheck disable=SC2034 # referenced inside assert_ok eval
 IO_UNIT_TEST=$(python3 - "$ROOT_DIR/lib" "$ROOT_DIR" "$MIRROR_ROOT" << 'PYEOF'
 import sys, os, json
 sys.path.insert(0, sys.argv[2])
@@ -419,6 +422,7 @@ fi
 if [ "$(node -p 'process.platform')" = "win32" ]; then
   echo "  ↷ [SKIP] sync.sh mock HTTP API：Windows Git Bash 缺 jq/timeout 同构环境；Linux E2E 负责此判据"
 else
+# shellcheck disable=SC2034 # referenced inside assert_ok eval
 GITEA_API_TEST=$(python3 - "$ROOT_DIR/scripts/sync.sh" "$MIRROR_ROOT" << 'PYEOF'
 import http.server, json, os, socketserver, subprocess, sys, threading
 
@@ -508,6 +512,7 @@ assert_ok "Node <22.15 兼容模式回退验证 (DSH_FORCE_ZSTD_CLI=1 DSH_FORCE_
 
 # 回归验证：当 GITEA_MIRROR_ROOT / GITEA_OWNERS 为未初始化占位符（0 镜像仓）时，server.mjs 显式输出空镜像告警而非静默 0 命中
 mkdir -p "$MIRROR_ROOT/empty-placeholder/test-owner"
+# shellcheck disable=SC2034 # referenced inside assert_ok eval
 EMPTY_MIRROR_TEST=$(GITEA_MIRROR_ROOT="$MIRROR_ROOT/empty-placeholder" GITEA_OWNERS="test-owner" GITQ_MIRROR_ROOT="$MIRROR_ROOT/empty-placeholder" GITQ_OWNER="test-owner" node - "$MCP_BIN" << 'EOF'
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -559,6 +564,7 @@ QUICK_CONFIG_DIR="$(mktemp -d "$MIRROR_ROOT/mock-quickstart-config.XXXXXX")"
 QUICK_CONFIG="$QUICK_CONFIG_DIR/config.json"
 rm -rf "$QUICK_DIR"
 GITEA_SEARCH_CONFIG="$QUICK_CONFIG" bash "$ROOT_DIR/scripts/quickstart-local.sh" "$QUICK_DIR" >/dev/null 2>&1
+# shellcheck disable=SC2034 # referenced inside assert_ok eval
 CONFIG_TEST=$(node - "$MCP_BIN" "$QUICK_CONFIG" << 'EOF'
 import { spawn } from 'node:child_process';
 const cmd = process.argv[2];

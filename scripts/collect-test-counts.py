@@ -44,6 +44,7 @@ PYTHON_SUITES = (
     "test/profile-yaml.test.py",
     "test/repo-zero-hit.test.py",
     "test/indexer-resilience.test.py",
+    "test/property-indexer-state.test.py",
     "test/documentation-contract.test.py",
 )
 

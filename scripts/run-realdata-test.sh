@@ -190,6 +190,7 @@ if [ -d "$SESS_SRC" ]; then
   git --git-dir="$BARE" symbolic-ref HEAD refs/heads/main
   SB=$(GITEA_MIRROR_ROOT="$SMIRROR" GITQ_MIRROR_ROOT="$SMIRROR" GITEA_OWNERS="$PRIMARY_OWNER" GITQ_OWNER="$PRIMARY_OWNER" "$GTS" --reindex 2>&1)
   echo "  session 镜像索引: $(echo "$SB" | tail -1)"
+  # shellcheck disable=SC2034 # referenced inside assert_ok eval
   SSTATS=$(GITEA_MIRROR_ROOT="$SMIRROR" GITQ_MIRROR_ROOT="$SMIRROR" "$GTS" --fts-stats 2>&1)
   assert_ok "真实会话仓索引文档数 = $MD_N" "echo \"\$SSTATS\" | grep -qE \"共索引 1 个仓库, $MD_N 篇文档\""
   assert_ok "真实会话 FTS 检索命中（session 分类）" "[ \$(GITEA_MIRROR_ROOT=\"$SMIRROR\" GITQ_MIRROR_ROOT=\"$SMIRROR\" \"$GTS\" -D --json --kind session 'DSH' 2>/dev/null | jcount) -ge 1 ]"
