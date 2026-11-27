@@ -94,6 +94,7 @@ done
 [ "$max_time" = 1 ] && [ "$header" = 1 ] || exit 2
 printf '%s\\n' "$url" >> "$API_CURL_CALLS"
 case "$url" in
+  *page=2) echo '[]'; exit 0 ;;
   *users/fixture/repos*) printf '[{"name":"demo","has_wiki":true}]\\n'; exit 0 ;;
   *) exit 22 ;;
 esac
@@ -292,4 +293,41 @@ exit 1
   assert.match(authText, /clone[\s\S]*fetch[\s\S]*head/, 'HTTPS clone and later fetch/head must use askpass');
   assert.doesNotMatch(observed, new RegExp(canary), 'credential canary must never be observable or persisted');
   assert.match(observed, /https:\/\/fixture-user@forge\.invalid\/fixture\/demo\.git/);
+});
+
+test('incomplete API enumeration preserves the cache and reports why it degraded', { skip: !POSIX }, (t) => {
+  const fx = baseFixture(t, 'pagination');
+  const cache = path.join(fx.dir, 'repos.cache');
+  const complete = '# gitea repos cache; owner=fixture; api=https://git.example.com; source=api; at=test\nknown\n';
+  fs.writeFileSync(cache, complete);
+  writeExecutable(path.join(fx.fakeBin, 'curl'), `#!/bin/bash
+url=\${!#}
+[[ $url == *users/fixture/repos* ]] || exit 22
+page=\${url##*page=}
+case "$MODE:$page" in
+  empty:*) echo '[]' ;;
+  *:1|repeated_page:*) echo '[{"name":"first"}]' ;;
+  invalid_page:*) echo '{"message":"temporarily unavailable"}' ;;
+  page_limit:*) printf '[{"name":"repo-%d"}]\\n' "$page" ;;
+esac
+`);
+  writeExecutable(path.join(fx.fakeBin, 'xargs'), '#!/bin/sh\nwhile read -r repo; do echo "ok $repo"; done\n');
+  for (const mode of ['repeated_page', 'invalid_page', 'page_limit', 'empty']) {
+    const result = spawnSync('bash', [fx.sync, '-q'], {
+      env: { ...fx.env, GITQ_ENUM: 'api', GITQ_REPOS_CACHE: cache, MODE: mode },
+      encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const state = fs.readFileSync(path.join(fx.state, 'last_status'), 'utf8');
+    if (mode === 'empty') {
+      assert.match(state, /total=0 .*degraded=0 enum_source=api/);
+      assert.doesNotMatch(fs.readFileSync(cache, 'utf8'), /\nknown\n/);
+    } else {
+      assert.match(state, /total=1 .*degraded=1 enum_source=cache/);
+      assert.ok(state.includes('enum_issue=' + mode), state);
+      assert.equal(fs.readFileSync(cache, 'utf8'), complete);
+      const syncLog = fs.readFileSync(path.join(fx.mirror, 'sync.log'), 'utf8');
+      assert.ok(syncLog.includes('原因=' + mode), syncLog);
+    }
+  }
 });

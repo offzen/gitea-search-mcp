@@ -68,6 +68,56 @@ class OwnerQualifiedReposTest(unittest.TestCase):
         self.assertIn("other/demo", ambiguous.stderr)
         self.assertIn("team/demo", ambiguous.stderr)
 
+    def test_scoped_full_build_preserves_other_owner_and_open_reader(self):
+        self.gts("--reindex", "--full")
+        db = sqlite3.connect(indexer.get_db_path(str(self.root)))
+        self.addCleanup(db.close)
+        db.execute("BEGIN")
+        old = db.execute("SELECT repo, body FROM docs_fts ORDER BY repo").fetchall()
+        work = self.root / "work-team-demo"
+        (work / "README.md").write_text("brandnewmarker", encoding="utf-8")
+        run("git", "commit", "-qam", "update", cwd=work)
+        run("git", "push", str(self.root / "team/demo.git"), "main", cwd=work)
+        self.gts("--owners", "team", "--reindex", "--full")
+        self.assertEqual(db.execute("SELECT repo, body FROM docs_fts ORDER BY repo").fetchall(), old)
+        db.rollback()
+        self.assertEqual(json.loads(self.gts("--owners", "other", "-D", "--json", "beta_unique").stdout)["total"], 1)
+        self.assertEqual(json.loads(self.gts("--owners", "team", "-D", "--json", "brandnewmarker").stdout)["total"], 1)
+        failed = self.gts("--owners", "team,missing", "--reindex", "--full", check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(json.loads(self.gts("--owners", "other", "-D", "--json", "beta_unique").stdout)["total"], 1)
+
+    def test_full_rebuild_recovers_from_corrupt_sqlite_index(self):
+        db_path = Path(indexer.get_db_path(str(self.root)))
+        db_path.write_bytes(b"NOT_A_VALID_SQLITE_FILE" * 64)
+        recovered = self.gts("--reindex", "--full", check=False)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertIn("现有索引已损坏", recovered.stderr)
+        self.assertEqual(json.loads(self.gts("--owners", "team", "-D", "--json", "alpha_unique").stdout)["total"], 1)
+        self.assertEqual(json.loads(self.gts("--owners", "other", "-D", "--json", "beta_unique").stdout)["total"], 1)
+
+    def test_scoped_full_build_fails_boundedly_on_locked_delete_mode_reader(self):
+        self.gts("--reindex", "--full")
+        db_path = indexer.get_db_path(str(self.root))
+        reader = sqlite3.connect(db_path)
+        self.addCleanup(reader.close)
+        reader.execute("PRAGMA journal_mode=DELETE")
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM docs_fts").fetchall()
+        env = {**self.env, "GITEA_INDEX_PUBLISH_TIMEOUT_MS": "300"}
+        blocked = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "gts"), "--owners", "team", "--reindex", "--full"],
+            env=env, text=True, capture_output=True, timeout=10,
+        )
+        reader.rollback()
+        reader.close()
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("INDEX_PUBLISH_LOCKED", blocked.stderr)
+        # Existing index remains intact and recovers cleanly once the reader finishes.
+        ok = self.gts("--owners", "team", "--reindex", "--full")
+        self.assertEqual(ok.returncode, 0)
+        self.assertEqual(json.loads(self.gts("--owners", "other", "-D", "--json", "beta_unique").stdout)["total"], 1)
+
     def test_git_search_preserves_both_owner_qualified_results(self):
         alpha = json.loads(self.gts("--json", "alpha_unique").stdout)
         beta = json.loads(self.gts("--json", "beta_unique").stdout)

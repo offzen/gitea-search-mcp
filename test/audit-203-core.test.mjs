@@ -38,7 +38,8 @@ function makeBareRepo(baseDir, mirrorRoot, owner, name, files, extraBranches = {
   const work = path.join(baseDir, `work-${owner}-${name}`);
   const bare = path.join(mirrorRoot, owner, `${name}.git`);
   fs.mkdirSync(path.dirname(bare), { recursive: true });
-  runGit(['init', '-q', '-b', 'main', work], baseDir);
+  runGit(['init', '-q', work], baseDir);
+  runGit(['symbolic-ref', 'HEAD', 'refs/heads/main'], work);
   runGit(['config', 'user.name', 'Audit Test'], work);
   runGit(['config', 'user.email', 'audit@example.invalid'], work);
   for (const [rel, content] of Object.entries(files)) {
@@ -784,4 +785,90 @@ test('v2.0.3 audit §3.2/§3.8/§3.9: replace refs are ignored uniformly across 
     assert.equal(readTag.isError, undefined, readTag.content[0].text);
     assert.match(readTag.content[0].text, /OriginalUnreplacedMarker3232/);
   });
+});
+
+test('v2.0.4 search pins branch/tag collisions and scans identical tips once', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-ref-scope-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mirror = path.join(dir, 'mirror');
+  const bare = makeBareRepo(dir, mirror, 'acme', 'demo', { 'doc.md': 'BranchMarker' },
+    { '功能/历史': { 'doc.md': 'TagMarker' } });
+  const git = (...args) => runGit(['--git-dir', bare, ...args], dir);
+  const historical = git('rev-parse', 'refs/heads/功能/历史');
+  git('update-ref', 'refs/tags/main', historical);
+  git('update-ref', '-d', 'refs/heads/功能/历史');
+  for (let i = 1; i < 20; i++) git('update-ref', 'refs/heads/topic-' + i, git('rev-parse', 'HEAD'));
+  const env = cleanEnvFor(dir, mirror, 'acme');
+  const trace = path.join(dir, 'trace');
+  const res = spawnSync(PY, [GTS, '--json', '-n', '1', 'BranchMarker'], {
+    env: { ...env, GIT_TRACE2_EVENT: trace }, encoding: 'utf8',
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(JSON.parse(res.stdout).total, 20);
+  const events = fs.readFileSync(trace, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(events.filter(e => e.event === 'cmd_name' && e.name === 'grep').length, 1);
+  assert.equal(events.filter(e => e.event === 'cmd_name' && e.name === 'rev-parse').length, 0);
+  const read = spawnSync(PY, [GTS, '--read', 'doc.md', '-r', 'acme/demo', '-b', 'refs/tags/main'],
+    { env, encoding: 'utf8' });
+  assert.equal(read.status, 0, read.stderr);
+  assert.equal(read.stdout.trim(), 'TagMarker');
+  const build = spawnSync(PY, [GTS, '--reindex', '--full'], { env, encoding: 'utf8' });
+  assert.equal(build.status, 0, build.stderr);
+  await withMcpClient(env, async client => {
+    const call = async (name, args) => {
+      const reply = await client.callTool({ name, arguments: args });
+      assert.ok(!reply.isError, JSON.stringify(reply.content));
+      return reply.content[0].text;
+    };
+    assert.match(await call('search_code', { query: 'BranchMarker', branch: 'main' }), /doc\.md:1:BranchMarker/);
+    assert.match(await call('search_code', { query: 'TagMarker' }), /返回 0 条/);
+    assert.match(await call('search_code', { query: 'TagMarker', branch: 'refs/tags/main', include_tags: true }), /doc\.md:1:TagMarker/);
+    const doc = await call('search_docs', { query: 'BranchMarker' });
+    const match = doc.match(/\[acme\/demo@([^\]]+)\] doc\.md/);
+    assert.ok(match, doc);
+    assert.match(await call('read_file', { repo: 'acme/demo', path: 'doc.md', ref: match[1] }), /BranchMarker/);
+    assert.match(await call('read_file', { repo: 'acme/demo', path: 'doc.md', ref: 'refs/tags/main' }), /TagMarker/);
+  });
+});
+
+test('v2.0.4 search peels annotated tags without rev-parse and skips blob tags cleanly', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-tag-types-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mirror = path.join(dir, 'mirror');
+  const bare = makeBareRepo(dir, mirror, 'acme', 'demo', { 'doc.md': 'AnnotatedMarker' });
+  const work = path.join(dir, 'work-acme-demo');
+  runGit(['-C', work, 'tag', '-a', 'v1.0', '-m', 'release v1.0'], dir);
+  runGit(['-C', work, 'push', '-q', bare, '--tags'], dir);
+  const blobOid = runGit(['--git-dir', bare, 'rev-parse', 'refs/heads/main:doc.md'], dir);
+  runGit(['--git-dir', bare, 'update-ref', 'refs/tags/key-blob', blobOid], dir);
+  const env = cleanEnvFor(dir, mirror, 'acme');
+  const trace = path.join(dir, 'trace');
+
+  const content = spawnSync(PY, [GTS, '--include-tags', '--json', 'AnnotatedMarker'], {
+    env: { ...env, GIT_TRACE2_EVENT: trace }, encoding: 'utf8',
+  });
+  assert.equal(content.status, 0, content.stderr);
+  const contentJson = JSON.parse(content.stdout);
+  assert.equal(contentJson.complete, true);
+  assert.equal(contentJson.repos_failed, 0);
+  assert.equal(contentJson.total, 2);
+  assert.deepEqual(contentJson.results.map(r => r.ref).sort(), ['main', 'v1.0']);
+  assert.ok(contentJson.results.every(r => r.path === 'doc.md'), JSON.stringify(contentJson.results));
+  const events = fs.readFileSync(trace, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  assert.equal(events.filter(e => e.event === 'cmd_name' && e.name === 'grep').length, 1);
+  assert.equal(events.filter(e => e.event === 'cmd_name' && e.name === 'rev-parse').length, 0);
+
+  const byPath = spawnSync(PY, [GTS, '--include-tags', '-p', '--json', 'doc.md'], { env, encoding: 'utf8' });
+  assert.equal(byPath.status, 0, byPath.stderr);
+  const pathJson = JSON.parse(byPath.stdout);
+  assert.equal(pathJson.complete, true);
+  assert.equal(pathJson.repos_failed, 0);
+  assert.equal(pathJson.total, 2);
+
+  const byMsg = spawnSync(PY, [GTS, '--include-tags', '-m', '--json', 'seed'], { env, encoding: 'utf8' });
+  assert.equal(byMsg.status, 0, byMsg.stderr);
+  const msgJson = JSON.parse(byMsg.stdout);
+  assert.equal(msgJson.complete, true);
+  assert.equal(msgJson.repos_failed, 0);
+  assert.equal(msgJson.total, 1);
 });

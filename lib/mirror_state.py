@@ -46,6 +46,7 @@ def parse_sync_status(raw):
     return {
         "degraded": fields.get("degraded") == "1",
         "enum_source": fields.get("enum_source"),
+        **({"enum_issue": fields["enum_issue"]} if fields.get("enum_issue") else {}),
         "cache_stale": fields.get("cache_stale") == "1",
         **{key: int(fields[key]) if re.fullmatch(r"[0-9]+", fields.get(key, "")) else None
            for key in ("ok", "fail", "total")},

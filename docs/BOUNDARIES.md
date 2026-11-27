@@ -4,7 +4,7 @@
 
 ## 支持的范围
 
-- `search_code`（兼容旧名 `search_gitea` / `search_gitorca`）检索已同步到本地 bare mirror 的仓库和本地 refs；尚未推送或尚未同步的内容不可见。
+- `search_code`（兼容旧名 `search_gitea` / `search_gitorca`）检索已同步到本地 bare mirror 的仓库，默认覆盖全部本地分支，传入 `include_tags: true` 可同时检索本地标签；尚未推送或尚未同步的内容不可见。
 - `search_docs`（兼容旧名 `search_gitea_docs` / `search_gitorca_docs`）用 SQLite FTS5 检索当前已建索引的文档、会话、配置与脚本；默认仅覆盖每仓默认分支（`scope: default-branches`）。中文查询依赖 Python 3.10+ 与 `jieba`。
 - `read_file`（兼容旧名 `read_gitea_file` / `read_gitorca_file`）按仓库（推荐 `owner/repo`）、ref 和仓内路径读取；建议先搜索定位，再小窗口读取。单文件超过 `GITEA_MAX_BLOB_BYTES`（默认 32 MiB）不可读（`FILE_TOO_LARGE`）；`ref` 必须是普通修订名。
 - `list_repositories`（兼容旧名 `list_gitea_repos` / `list_gitorca_repos`）展示本地镜像仓，不会查询远端实时仓库清单。

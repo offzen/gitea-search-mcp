@@ -94,7 +94,8 @@ DEMO_REPO="${MIRROR_PATH}/demo-project.git"
 if [[ ! -d "${DEMO_REPO}" ]]; then
   echo "[1/4] Creating demo bare repo (demo-project.git) ..."
   TMP_SRC="$(mktemp -d /tmp/demo-src-XXXXXX)"
-  git -C "${TMP_SRC}" init -q -b main
+  git -C "${TMP_SRC}" init -q
+  git -C "${TMP_SRC}" symbolic-ref HEAD refs/heads/main
   cat << 'MD' > "${TMP_SRC}/README.md"
 # Demo Project for Local Code and Doc Search
 Demo project for cross repo search without Gitea server.

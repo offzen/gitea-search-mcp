@@ -233,9 +233,10 @@ log() { echo "$(date '+%F %T') [$HOST] $*" >> "$LOG"; }
 #   ssh → 可选 ssh 管理端枚举仓库目录（需显式配置 GITQ_SSH_HOST）
 # 缓存 = 最近一次成功枚举（任一来源），供本次不可达时救急（可能过期，见 cache_stale）。
 ENUM_SOURCE=""        # 本轮实际用的来源：api / ssh / cache / disk / (empty=未枚举)
+ENUM_ISSUE=""
 CACHE_STALE=0         # 1 = 用的是过期缓存救急
 _fetch_gitea_endpoint_repos() {
-  local ep="$1" page=1 n=0 out name has_wiki emitted=0 tmp prev_sig="" page_sig="" tmp_dir
+  local ep="$1" page=1 out rows tmp previous="" tmp_dir
   if [ -d "$ROOT" ] && [ -w "$ROOT" ]; then
     tmp_dir="$ROOT"
   else
@@ -250,55 +251,52 @@ _fetch_gitea_endpoint_repos() {
           "$API_BASE/api/v1/$ep?limit=50&page=$page" \
           <<< "Authorization: token $API_TOKEN" 2>/dev/null) || {
         rm -f "$tmp"
-        return 1
+        [ "$page" -eq 1 ] && return 1
+        return 2
       }
     else
       out=$(curl -fsS --connect-timeout 8 --max-time 30 \
           "$API_BASE/api/v1/$ep?limit=50&page=$page" 2>/dev/null) || {
         rm -f "$tmp"
-        return 1
+        [ "$page" -eq 1 ] && return 1
+        return 2
       }
     fi
-    n=$(printf '%s' "$out" | jq 'if type=="array" then length else 0 end' 2>/dev/null || echo 0)
-    [ "${n:-0}" -eq 0 ] && break
-    # 服务端若忽略 page 参数会一直返回同一页：与上一页内容相同即视为翻完。
-    page_sig=$(printf '%s' "$out" | jq -r '[.[].name] | join(",")' 2>/dev/null || echo "")
-    [ -n "$prev_sig" ] && [ "$page_sig" = "$prev_sig" ] && break
-    prev_sig=$page_sig
-    while IFS= read -r name; do
-      [ -z "$name" ] && continue
-      printf '%s\n' "$name" >> "$tmp"
-      emitted=$((emitted + 1))
-      has_wiki=$(printf '%s' "$out" | jq -r --arg n "$name" '.[] | select(.name==$n) | .has_wiki // false' | head -1)
-      [ "$has_wiki" = "true" ] && printf '%s.wiki\n' "$name" >> "$tmp"
-    done < <(printf '%s' "$out" | jq -r '.[].name')
-    # 2.0.3：不再假设「本页不足 50 条即末页」（服务端 MAX_RESPONSE_ITEMS 可被调小，旧逻辑会静默截断枚举）；
-    # 一直翻到空页为止，并设 200 页（1 万仓）硬上限防止服务端忽略 page 参数时死循环。
+    # Only a single, valid empty array proves the enumeration has ended.
+    # Parse names and wiki flags once per page, including on jq 1.6.
+    if ! rows=$(printf '%s' "$out" | jq -rs '
+      if length != 1 or (.[0] | type) != "array" then error("invalid page")
+      else .[0][] | if (.name | type) == "string" and (.name | length) > 0
+        and (.name | test("[[:cntrl:]]") | not)
+        then .name, (if .has_wiki == true then .name + ".wiki" else empty end)
+        else error("invalid repository") end end'); then
+      rm -f "$tmp"
+      return 3
+    fi
+    [ -n "$rows" ] || break
+    if [ "$rows" = "$previous" ]; then rm -f "$tmp"; return 4; fi
+    if [ "$page" -gt 200 ]; then rm -f "$tmp"; return 5; fi
+    previous=$rows
+    printf '%s\n' "$rows" >> "$tmp" || { rm -f "$tmp"; return 1; }
     page=$((page + 1))
-    [ "$page" -gt 200 ] && break
   done
-  if [ "$emitted" -gt 0 ]; then
-    cat "$tmp"
-    rm -f "$tmp"
-    return 0
-  fi
+  cat "$tmp"
   rm -f "$tmp"
-  return 1
 }
 list_from_gitea_api() {
-  # 标准 Gitea 兼容：OWNER 既可能是 User（/users/$OWNER/repos），也可能是 Organization（/orgs/$OWNER/repos）。
-  # .wiki 仓 API 不单独列出，按 repo 的 has_wiki 字段自动推导补齐。
   [ -n "$API_TOKEN" ] || [ "$ENUM" = "api" ] || return 1
-  local got=""
-  if ! got=$(_fetch_gitea_endpoint_repos "users/$OWNER/repos" 2>/dev/null); then
-    got=""
-  fi
+  local got="" user_rc=0 org_rc=0
+  got=$(_fetch_gitea_endpoint_repos "users/$OWNER/repos") || user_rc=$?
   if [ -z "$got" ]; then
-    if ! got=$(_fetch_gitea_endpoint_repos "orgs/$OWNER/repos" 2>/dev/null); then
-      got=""
+    got=$(_fetch_gitea_endpoint_repos "orgs/$OWNER/repos") || org_rc=$?
+    if [ -z "$got" ]; then
+      # A broken later page must never be reclassified as an empty owner.
+      [ "$user_rc" -lt 2 ] || return "$user_rc"
+      [ "$org_rc" -lt 2 ] || return "$org_rc"
+      [ "$user_rc" -eq 0 ] || [ "$org_rc" -eq 0 ] || return 1
+      return 0
     fi
   fi
-  [ -n "$got" ] || return 1
   printf '%s\n' "$got" | awk '!seen[$0]++'
 }
 list_from_gitea_ssh() {
@@ -330,10 +328,21 @@ list_from_disk() {
 # 尝试一个枚举来源；成功（≥1 行）则把仓名填进全局数组 repos、记 ENUM_SOURCE、刷新缓存并返回 0。
 try_enum() {
   local fn=$1 label=$2 got
-  got=$("$fn" 2>/dev/null)
-  [ -n "$got" ] || return 1
+  local rc=0
+  got=$("$fn" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$label" = api ]; then
+      case "$rc" in
+        2) ENUM_ISSUE=page_fetch_failed ;;
+        3) ENUM_ISSUE=invalid_page ;;
+        4) ENUM_ISSUE=repeated_page ;;
+        5) ENUM_ISSUE=page_limit ;;
+      esac
+    fi
+    return 1
+  fi
+  [ "$label" = api ] || [ -n "$got" ] || return 1
   _fill_repos <<< "$got"
-  [ ${#repos[@]} -gt 0 ] || return 1
   ENUM_SOURCE=$label
   if [ "$label" = api ] || [ "$label" = ssh ]; then
     local cache_dir tmp_cache
@@ -415,7 +424,10 @@ else
     _fill_repos <<< "$(list_from_disk)"
   fi
 fi
-[ ${#repos[@]} -eq 0 ] && { echo "没有可同步的仓" >&2; exit 1; }
+if [ ${#repos[@]} -eq 0 ] && [ "$ENUM_SOURCE" != api ]; then
+  echo "没有可同步的仓" >&2
+  exit 1
+fi
 
 # ── 全局同步锁（2.0.3）──────────────────────────────────────────────────────
 # cron 与 MCP `sync:true`（gts --sync）、或多个 agent 同时触发时，两轮同步会在同一批仓库上并发
@@ -1135,7 +1147,9 @@ trap 'rm -f "$OUT" "$GITQ_ASKPASS"; _release_sync_lock_dir' EXIT
 xargs_rc=0
 # 审计 #6：不关闭锁描述符 fd 9，避免工作进程仍在写镜像时外层锁被提前释放；
 # 搭配 `_run_timeout`（GNU timeout --foreground）确保取消时 sync.sh 与所有 git 工作进程同组退出并原子释放锁。
-printf '%s\n' "${repos[@]+"${repos[@]}"}" | xargs -P "$JOBS" -I{} bash -c 'sync_one "$@"' _ {} > "$OUT" 2>&1 || xargs_rc=$?
+if [ "${#repos[@]}" -gt 0 ]; then
+  printf '%s\n' "${repos[@]+"${repos[@]}"}" | xargs -P "$JOBS" -I{} bash -c 'sync_one "$@"' _ {} > "$OUT" 2>&1 || xargs_rc=$?
+fi
 fail=$(grep -c '^FAIL[[:space:]]' "$OUT" 2>/dev/null || true)
 ok=$(grep -c '^ok[[:space:]]' "$OUT" 2>/dev/null || true)
 accounted=$((ok + fail))
@@ -1215,6 +1229,9 @@ fi
 status_record=$(printf 'time=%s host=%s ok=%d fail=%d total=%d dur=%ds degraded=%d enum_source=%s cache_stale=%d transport=%s sync_scope=%s sync_status=%s last_ok_age_h=%s index_status=%s index_rc=%d' \
     "$(date '+%F %T')" "$HOST" "$ok" "$fail" "${#repos[@]}" "$dur" "$DEGRADED" \
     "${ENUM_SOURCE:-none}" "$CACHE_STALE" "$TRANSPORT" "$sync_scope" "$sync_status" "$last_ok_age_h" "$index_status" "$index_rc")
+if [ "$DEGRADED" = 1 ] && [ -n "$ENUM_ISSUE" ]; then
+  status_record="$status_record enum_issue=$ENUM_ISSUE"
+fi
 printf '%s\n' "$status_record" > "$ROOT/state/last_status"
 if [ "${GITQ_SYNC_STATUS_STDOUT:-0}" = 1 ]; then
   printf 'SYNC_STATUS_RECORD %s\n' "$status_record"
@@ -1222,11 +1239,13 @@ fi
 [ "$sync_scope" = full ] && [ "$fail" -eq 0 ] && [ "$sync_status" = ok ] && [ "$index_status" != failed ] && date '+%F %T' > "$ROOT/state/last_ok"
 summary="完成：成功 ${ok}，失败 ${fail}，用时 ${dur}s（${#repos[@]} 个仓，枚举源=${ENUM_SOURCE:-none}）"
 if [ "$DEGRADED" = 1 ]; then
+  _issue_note=""
+  [ -n "$ENUM_ISSUE" ] && _issue_note="，原因=${ENUM_ISSUE}"
   case "${ENUM_SOURCE:-}" in
-    cache) [ "$CACHE_STALE" = 1 ] && summary="${summary}【枚举降级：用过期缓存，新仓可能未被发现】" \
-                                || summary="${summary}【枚举降级：用缓存，新仓可能未被发现】" ;;
-    disk)  summary="${summary}【枚举降级：按本地目录同步，新仓不会被发现】" ;;
-    *)     summary="${summary}【枚举降级】" ;;
+    cache) [ "$CACHE_STALE" = 1 ] && summary="${summary}【枚举降级：用过期缓存${_issue_note}，新仓可能未被发现】" \
+                                || summary="${summary}【枚举降级：用缓存${_issue_note}，新仓可能未被发现】" ;;
+    disk)  summary="${summary}【枚举降级：按本地目录同步${_issue_note}，新仓不会被发现】" ;;
+    *)     summary="${summary}【枚举降级${_issue_note}】" ;;
   esac
 fi
 say "$summary"

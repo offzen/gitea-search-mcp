@@ -624,49 +624,36 @@ def get_head_ref(gitdir):
 
 
 def get_head_ref_and_sha(gitdir):
-    """取回默认分支名与 HEAD commit sha（优先直接读 HEAD 符号引用，每仓仅需 1 次 rev-parse）。"""
+    """Read the exact head and a ref name that callers can pass back to Git."""
+    git = GN + [f"--git-dir={gitdir}", "-c", "core.warnAmbiguousRefs=true"]
+    fmt = "--format=%(refname)%09%(refname:short)%09%(objectname)"
+
+    def heads(prefix):
+        proc = subprocess.run(git + ["for-each-ref", fmt, prefix], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", check=True)
+        return {full: (display, oid) for full, display, oid in
+                (row.split("\t") for row in proc.stdout.splitlines())}
+
     try:
-        head_file = os.path.join(gitdir, "HEAD")
-        if os.path.isfile(head_file):
-            with open(head_file, "r", encoding="utf-8", errors="replace") as f:
-                raw = f.read().strip()
-            if raw.startswith("ref: refs/heads/"):
-                ref = raw[len("ref: refs/heads/"):].strip()
-                sha = get_head_commit_sha(gitdir, ref)
-                if sha:
-                    return ref, sha
-    except Exception:
+        # The usual files backend only needs one Git subprocess per repository.
+        with open(os.path.join(gitdir, "HEAD"), encoding="utf-8", errors="replace") as stream:
+            full = stream.read().strip().removeprefix("ref: ")
+        if full.startswith("refs/heads/"):
+            match = heads(full).get(full)
+            if match:
+                return match
+    except (OSError, ValueError, subprocess.CalledProcessError):
         pass
     try:
-        p = subprocess.run(
-            GN + [f"--git-dir={gitdir}", "symbolic-ref", "--short", "HEAD"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True
-        )
-        head = p.stdout.strip()
-        if head:
-            sha = get_head_commit_sha(gitdir, head)
-            if sha:
-                return head, sha
-    except Exception:
-        pass
-    # 兜底试 main / master
-    for cand in ["main", "master"]:
-        sha = get_head_commit_sha(gitdir, cand)
-        if sha:
-            return cand, sha
-    # HEAD 悬空（指向不存在的分支）但仓库里有别的分支：取字典序第一个本地分支，避免整仓被漏索引。
-    try:
-        p = subprocess.run(
-            GN + [f"--git-dir={gitdir}", "for-each-ref", "--count=1", "--sort=refname",
-                  "--format=%(refname:short)", "refs/heads/"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
-        first = p.stdout.strip() if p.returncode == 0 else ""
-        if first:
-            sha = get_head_commit_sha(gitdir, first)
-            if sha:
-                return first, sha
-    except Exception:
+        branches = heads("refs/heads/")
+        if branches:
+            symbolic = subprocess.run(git + ["symbolic-ref", "-q", "HEAD"], capture_output=True,
+                                      text=True, encoding="utf-8", errors="replace")
+            for full in (symbolic.stdout.strip(), "refs/heads/main", "refs/heads/master"):
+                if full in branches:
+                    return branches[full]
+            return branches[min(branches)]
+    except (OSError, ValueError, subprocess.CalledProcessError):
         pass
     return "HEAD", None
 
@@ -968,7 +955,7 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
         if row and row[0] == head_commit:
             return 0, 0, 0
 
-    tree_entries = get_tree_entries(gitdir, ref, exts)
+    tree_entries = get_tree_entries(gitdir, head_commit, exts)
     now = int(time.time())
 
     # 读取已有记录（必须在判空 tree_entries 之前查，防止“删光最后一篇可索引文档”时漏删）
@@ -1016,7 +1003,7 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False):
     try:
         # 1. 处理新增或修改（惰性常驻 batch 读取器 + 按批写入同一仓事务）
         if to_update:
-            head_mtime = get_head_commit_time(gitdir, ref)
+            head_mtime = get_head_commit_time(gitdir, head_commit)
             has_body_raw_col = "body_raw" in {
                 r[1] for r in conn.execute("PRAGMA table_info(docs_fts)")
             }
@@ -1291,6 +1278,62 @@ def _existing_index_is_usable(path):
         probe.close()
 
 
+def _is_sqlite_locked_error(exc):
+    msg = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+
+def _retain_other_owners(conn, db_path, owners):
+    """Seed a fresh schema with the rows outside the requested rebuild scope.
+
+    Returns True when the existing database is corrupt/unreadable so publish
+    can recover via clean file replacement instead of failing in backup().
+    """
+    if not os.path.isfile(db_path):
+        return False
+    conn.execute("PRAGMA busy_timeout=5000;")
+    attached = False
+    try:
+        conn.execute("ATTACH DATABASE ? AS previous", (db_path,))
+        attached = True
+        tables = {r[0] for r in conn.execute("SELECT name FROM previous.sqlite_master")}
+        if "docs_fts" not in tables:
+            return False
+        # Legacy unqualified identities cannot be attributed to an owner.
+        placeholders = ",".join("?" for _ in owners)
+        scope = ("instr(repo, '/') > 1 AND substr(repo, 1, instr(repo, '/') - 1) "
+                 f"NOT IN ({placeholders})")
+        with conn:
+            for table in ("repo_heads", "file_blobs", "doc_rowid", "docs_fts"):
+                if table not in tables:
+                    continue
+                # Old FTS schemas may lack kind, mtime or body_raw.
+                old_cols = {r[1] for r in conn.execute(f"PRAGMA previous.table_info({table})")}
+                cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")
+                        if r[1] in old_cols]
+                if table == "docs_fts":
+                    cols.insert(0, "rowid")
+                names = ", ".join(cols)
+                conn.execute(f"INSERT INTO main.{table} ({names}) "
+                             f"SELECT {names} FROM previous.{table} WHERE {scope}", owners)
+        return False
+    except sqlite3.DatabaseError as exc:
+        if _is_sqlite_locked_error(exc):
+            raise IndexReadError(
+                f"INDEX_LOCKED: 现有索引正被占用，无法保留其他 owner 行，已放弃全量重建: {exc}"
+            ) from exc
+        with contextlib.suppress(sqlite3.Error):
+            conn.rollback()
+        _write_stderr_utf8(
+            f"[indexer] 警告: 现有索引已损坏（{exc}），已跳过旧 owner 行保留并执行干净重建。\n"
+        )
+        return True
+    finally:
+        if attached:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("DETACH DATABASE previous")
+
+
 def build_index(mirror_root, owners=None, repo_filter=None, exts=DEFAULT_EXTS, full=False,
                 verbose=True, allow_global_prune=True, skip_repos=None):
     # 缺 jieba 时默认 fail-closed：若无分词直接建库，中文会被当作整段连续字符写入 FTS5，
@@ -1342,6 +1385,17 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
         conn.close()
         raise
 
+    if not owners:
+        owners = get_configured_owners()
+    elif isinstance(owners, str):
+        owners = [o.strip() for o in owners.split(",") if o.strip()]
+    if not owners:
+        raise ValueError("CONFIG_ERROR: owners are not configured")
+
+    previous_corrupt = False
+    if atomic_full:
+        previous_corrupt = _retain_other_owners(conn, db_path, owners)
+
     # 旧库升级与一致性自愈：一次性为 docs_fts 补建 rowid 映射，并清理可能存在的历史重复行/孤儿行
     n_map = conn.execute("SELECT COUNT(*) FROM doc_rowid").fetchone()[0]
     n_docs = conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0]
@@ -1364,13 +1418,6 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
             )
         if verbose:
             print(f"[migrate] 已同步 {len(latest)} 篇文档的 rowid 映射（清理重复行 {len(dup_rowids)} 条）")
-
-    if not owners:
-        owners = get_configured_owners()
-    elif isinstance(owners, str):
-        owners = [o.strip() for o in owners.split(",") if o.strip()]
-    if not owners:
-        raise ValueError("CONFIG_ERROR: owners are not configured")
 
     t0 = time.time()
     op_name = "index_build" if full else "index_incremental"
@@ -1463,25 +1510,54 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
         conn.execute(f"PRAGMA user_version={INDEX_IDENTITY_VERSION}")
 
     if atomic_full:
-        with contextlib.suppress(sqlite3.Error):
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        conn.close()
         if missing_owners:
-            # 审计 #3：配置的 owner 目录缺失（挂载暂不可用等）= 输入不完整，候选库缺这些 owner 的行，
-            # 绝不能替换旧库（哪怕全部缺失）；丢弃候选并显式报告，目录恢复后重试即可。
-            _remove_db_files(work_path)
             raise IndexReadError(
                 "INDEX_INPUT_INCOMPLETE: 配置的 owner 镜像目录不存在，已放弃全量重建并保留现有索引: "
                 + ", ".join(missing_owners)
             )
-        if failures and _existing_index_is_usable(db_path):
-            # 全量重建有失败仓，而旧库仍健康：保留旧库，丢弃不完整的新库。
-            _remove_db_files(work_path)
-        else:
-            # 旧库的 -wal/-shm 不能与新库文件混用，先清理再原子替换。
-            _remove_db_files(db_path, ("-wal", "-shm"))
-            os.replace(work_path, db_path)
-            _remove_db_files(work_path, ("-wal", "-shm"))
+        if not (failures and _existing_index_is_usable(db_path)):
+            def _replace_db_file():
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.close()
+                _remove_db_files(db_path, ("-wal", "-shm"))
+                os.replace(work_path, db_path)
+                _remove_db_files(work_path, ("-wal", "-shm"))
+
+            if os.path.exists(db_path) and not previous_corrupt:
+                # Publish as one SQLite write transaction. Existing WAL readers
+                # keep their snapshot, including on systems locking open files.
+                try:
+                    raw_timeout = int(os.environ.get("GITEA_INDEX_PUBLISH_TIMEOUT_MS", "5000"))
+                except ValueError:
+                    raw_timeout = 5000
+                timeout_ms = max(200, raw_timeout)
+                try:
+                    with contextlib.closing(sqlite3.connect(db_path, timeout=timeout_ms / 1000.0)) as live:
+                        live.execute(f"PRAGMA busy_timeout={timeout_ms};")
+                        mode_row = live.execute("PRAGMA journal_mode;").fetchone()
+                        if not mode_row or str(mode_row[0]).lower() != "wal":
+                            # Upgrading a non-WAL DB respects busy_timeout and fails boundedly
+                            # when a DELETE-mode reader holds a shared lock, preventing backup()
+                            # from retrying SQLITE_BUSY indefinitely.
+                            live.execute("PRAGMA journal_mode=WAL;")
+                        # Pre-verify write-lock availability under busy_timeout before backup().
+                        live.execute("BEGIN IMMEDIATE")
+                        live.rollback()
+                        conn.backup(live)
+                except sqlite3.DatabaseError as exc:
+                    if _is_sqlite_locked_error(exc):
+                        raise IndexReadError(
+                            f"INDEX_PUBLISH_LOCKED: 无法发布新索引（数据库正被占用，已保留旧库）: {exc}"
+                        ) from exc
+                    _write_stderr_utf8(
+                        f"[indexer] 警告: 目标索引文件损坏（{exc}），改为直接替换文件。\n"
+                    )
+                    _replace_db_file()
+            else:
+                _replace_db_file()
+        conn.close()
+        _remove_db_files(work_path)
     else:
         conn.close()
 
@@ -1715,6 +1791,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
     # 立即抛 "database is locked"。这里给一个有界等待（2000ms），避免瞬时 BUSY 误判，
     # 也绝不无限期卡住搜索（有界上限=2s，超时按未命中返回，不会拖出 600s 级超时）。
     conn.execute("PRAGMA busy_timeout=2000;")
+    conn.execute("BEGIN")  # Rank and hydrate snippets from the same read snapshot.
     cursor = conn.cursor()
 
     # 清洗/规范化 query 为 FTS5 合法表达式
@@ -1744,7 +1821,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
     fetch_n = max(limit * 4, limit + 20)
     if fetch_n > 500:
         fetch_n = 500
-    sel_snip = ("docs_fts.body_raw" if has_body_raw
+    sel_snip = ("docs_fts.rowid" if has_body_raw
                 else "snippet(docs_fts, 4, '【', '】', '...', 32)")
     sel_kind = "docs_fts.kind AS kind" if has_kind else "NULL AS kind"
     sel_mtime = "docs_fts.mtime AS mtime" if has_mtime else "NULL AS mtime"
@@ -1824,43 +1901,46 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                 conn.close()
                 return {"total": 0, "results": [], "error": f"FTS 查询错误: {e}"}
 
-    results = []
-    seen_blobs = set()
-    has_more_seen = False
-    q_tokens = [t for t in qtok if t]
-    for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup in rows:
-        # 内容级去重只在同一仓内折叠副本；相同 blob 出现在不同仓时仍须保留仓身份。
-        if blob_sha:
-            blob_key = (r, blob_sha)
-            if blob_key in seen_blobs:
-                continue
-            seen_blobs.add(blob_key)
-        if len(results) >= limit:
-            # 只需在既有 candidate window 内确认存在下一条唯一结果；不改变 legacy total/page。
-            has_more_seen = True
-            break
-        if has_body_raw:
-            rendered_snippet = make_snippet(snip, q_tokens)
-        elif not _redact_secrets_enabled():
-            rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip()
-        else:
-            # 审计 #5：旧版 FTS 库无 body_raw 列时，SQLite snippet() 缺少多行私钥完整上下文；
-            # 尝试从本地裸镜像读取完整文件并按整块脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
-            legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
-            if legacy_raw is not None:
-                rendered_snippet = make_snippet(legacy_raw, q_tokens)
+        results = []
+        seen_blobs = set()
+        has_more_seen = False
+        q_tokens = [t for t in qtok if t]
+        for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup in rows:
+            # 内容级去重只在同一仓内折叠副本；相同 blob 出现在不同仓时仍须保留仓身份。
+            if blob_sha:
+                blob_key = (r, blob_sha)
+                if blob_key in seen_blobs:
+                    continue
+                seen_blobs.add(blob_key)
+            if len(results) >= limit:
+                # 只需在既有 candidate window 内确认存在下一条唯一结果；不改变 legacy total/page。
+                has_more_seen = True
+                break
+            if has_body_raw:
+                raw_row = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (snip,)).fetchone()
+                snip = raw_row[0] if raw_row else None
+            if has_body_raw and snip is not None:
+                rendered_snippet = make_snippet(snip, q_tokens)
+            elif not has_body_raw and not _redact_secrets_enabled():
+                rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip()
             else:
-                rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
-        results.append({
-            "repo": r,
-            "ref": ref,
-            "path": p,
-            "title": title,
-            "snippet": rendered_snippet,
-            "score": round(rank, 4),
-            "kind": kind_v,
-            "is_backup": bool(is_backup),
-        })
+                # 审计 #5：旧版 FTS 库无 body_raw 列时，SQLite snippet() 缺少多行私钥完整上下文；
+                # 尝试从本地裸镜像读取完整文件并按整块脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
+                legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
+                if legacy_raw is not None:
+                    rendered_snippet = make_snippet(legacy_raw, q_tokens)
+                else:
+                    rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
+            results.append({
+                "repo": r,
+                "ref": ref,
+                "path": p,
+                "title": title,
+                "snippet": rendered_snippet,
+                "score": round(rank, 4),
+                "kind": kind_v,
+                "is_backup": bool(is_backup),
+            })
 
     conn.close()
     judgment = evaluate_perf_budget(

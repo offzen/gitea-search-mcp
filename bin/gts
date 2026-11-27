@@ -293,18 +293,27 @@ def _git_error(stage, rc, message):
     return {"stage": stage, "rc": rc, "message": text[:500]}
 
 
-def refs_of(gitdir, all_refs=False):
-    prefix = "refs/" if all_refs else "refs/heads/"
+def refs_of(gitdir, all_refs=False, include_tags=False):
+    prefixes = ["refs/"] if all_refs else ["refs/heads/"]
+    if include_tags and not all_refs:
+        prefixes.append("refs/tags/")
+    fmt = "%(refname)%09%(refname:short)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)"
     try:
         p = subprocess.run(
-            GN + [f"--git-dir={gitdir}", "for-each-ref", "--format=%(refname:short)", prefix],
+            GN + [f"--git-dir={gitdir}", "-c", "core.warnAmbiguousRefs=true", "for-each-ref", f"--format={fmt}", *prefixes],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
     except OSError as exc:
         return [], _git_error("refs", None, exc)
     if p.returncode != 0:
         return [], _git_error("refs", p.returncode, p.stderr)
-    return [l for l in p.stdout.splitlines() if l.strip()], None
+    refs = []
+    for line in p.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 6:
+            return [], _git_error("refs", None, "unexpected for-each-ref output")
+        refs.append(fields)
+    return refs, None
 
 
 STREAM_LINE_CAP = 65536
@@ -380,32 +389,43 @@ def split_grep(line, ref, files_only=False):
 
 
 def resolve_search_oid(git_cmd, ref):
-    for suffix in ("^{commit}", "^{}"):
+    for suffix, expected_type in (("^{commit}", "commit"), ("^{}", None)):
         try:
             p = subprocess.run(
-                git_cmd + ["rev-parse", "--verify", "--end-of-options", f"{ref}{suffix}"],
+                git_cmd + ["rev-parse", "--verify", f"{ref}{suffix}"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
         except OSError as exc:
-            return None, _git_error("rev-parse", None, exc)
+            return None, None, _git_error("rev-parse", None, exc)
         oid = p.stdout.strip()
         if p.returncode == 0 and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
-            return oid, None
-    return None, _git_error("rev-parse", p.returncode, p.stderr)
+            if expected_type is not None:
+                return oid, expected_type, None
+            try:
+                tp = subprocess.run(
+                    git_cmd + ["cat-file", "-t", oid],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+            except OSError as exc:
+                return None, None, _git_error("cat-file", None, exc)
+            if tp.returncode != 0:
+                return None, None, _git_error("cat-file", tp.returncode, tp.stderr)
+            return oid, tp.stdout.strip(), None
+    return None, None, _git_error("rev-parse", p.returncode, p.stderr)
 
 
 def search_repo(repo, a, and_words=None):
     """返回 (records, capped, error)；repo 是 canonical owner/repo。"""
     owner, name = repo.split("/", 1)
     gitdir = os.path.join(ROOT, owner, name + ".git")
-    rl, error = refs_of(gitdir, a.all_refs)
+    rl, error = refs_of(gitdir, a.all_refs, a.include_tags)
     if error:
         return [], False, error
     if a.branch:
         want = a.branch.split(",")
         if any(w.upper() == "HEAD" for w in want):
             try:
-                p = subprocess.run(GN + [f"--git-dir={gitdir}", "symbolic-ref", "--short", "HEAD"],
+                p = subprocess.run(GN + [f"--git-dir={gitdir}", "symbolic-ref", "HEAD"],
                                    capture_output=True, text=True, encoding="utf-8", errors="replace")
             except OSError as exc:
                 return [], False, _git_error("symbolic-ref", None, exc)
@@ -413,7 +433,10 @@ def search_repo(repo, a, and_words=None):
                 return [], False, _git_error("symbolic-ref", p.returncode, p.stderr)
             head = p.stdout.strip()
             want = [w for w in want if w.upper() != "HEAD"] + ([head] if head else [])
-        rl = [r for r in rl if any(branch_matches(r, w) for w in want)]
+        rl = [r for r in rl if any(
+            branch_matches(name, w) for w in want
+            for name in (r[0], r[1], r[0].removeprefix("refs/heads/"))
+        )]
     if not rl:
         return [], False, None
     recs, capped = [], False
@@ -432,12 +455,32 @@ def search_repo(repo, a, and_words=None):
             pattern_args += ["-e", w]
 
     git_cmd = GN + [f"--git-dir={gitdir}"]
-    for ref in rl:
-        # Resolve each ref once under --no-replace-objects so content/path/message
-        # modes and downstream secret scans all observe the exact same immutable snapshot.
-        oid, error = resolve_search_oid(git_cmd, ref)
-        if error:
-            return recs, capped, error
+    # Cache result ranges, not a second copy of the grep output. Replay the
+    # original order so counts, branch labels and stable sorts stay intact.
+    scanned = {}
+    for _, ref, oid, object_type, peeled_oid, peeled_type in rl:
+        target_oid, target_type = oid, object_type
+        if object_type == "tag":
+            if peeled_oid and peeled_type and peeled_type != "tag":
+                target_oid, target_type = peeled_oid, peeled_type
+            else:
+                target_oid, target_type, error = resolve_search_oid(git_cmd, oid)
+                if error:
+                    return recs, capped, error
+        # Skip refs pointing to blobs (e.g. GPG key tags) which cannot be tree-searched,
+        # and skip tree-only refs in commit-log mode.
+        if a.mode == "message":
+            if target_type != "commit":
+                continue
+        elif target_type not in ("commit", "tree"):
+            continue
+        oid = target_oid
+        if oid in scanned:
+            begin, end = scanned[oid]
+            if a.mode != "message":
+                recs.extend((repo, ref, *recs[i][2:]) for i in range(begin, end))
+            continue
+        begin = len(recs)
         if a.mode == "content":
             if a.count:
                 cmd = git_cmd + ["grep", "-n", "-I", "--no-color"]
@@ -452,6 +495,7 @@ def search_repo(repo, a, and_words=None):
                 if error:
                     return recs, capped, error
                 recs.append((repo, ref, "", "", str(len(out)), oid))
+                scanned[oid] = (begin, len(recs))
                 continue
             if a.files:
                 cmd = git_cmd + ["grep", "-l", "-I", "--no-color"]
@@ -516,6 +560,7 @@ def search_repo(repo, a, and_words=None):
                     if len(recs) >= per_cap:
                         capped = True
                         break
+        scanned[oid] = (begin, len(recs))
     return recs, capped, None
 
 
@@ -676,6 +721,7 @@ def main():
     ap.add_argument("-c", "--count", action="store_true", help="每仓命中数排行")
     ap.add_argument("-r", "--repo", action="append", default=[], help="限定仓（可重复/逗号分隔/支持 *）")
     ap.add_argument("-b", "--branch", default=None, help="限定分支（默认全部分支；HEAD=默认分支）")
+    ap.add_argument("--include-tags", action="store_true", help="搜索本地分支和标签")
     ap.add_argument("-A", "--all-refs", action="store_true", help="连 tags 一起搜")
     ap.add_argument("-D", "--doc", "--session", dest="doc_mode", action="store_true",
                     help="使用 SQLite FTS5 毫秒级全文检索文档与会话")
@@ -785,6 +831,7 @@ def main():
                 "owners": OWNERS,
                 "degraded": degraded,
                 "enum_source": enum_source,
+                **({"enum_issue": details["enum_issue"]} if details.get("enum_issue") else {}),
                 "cache_stale": details.get("cache_stale", False),
                 "complete_repo_list": not sync_busy and not degraded and enum_source in ("api", "ssh"),
                 **{key: details.get(key) for key in ("ok", "fail", "total")},
@@ -829,12 +876,12 @@ def main():
             die(f"INVALID_REF: ref 含非法字符或以 '-' 开头：{ref}")
         clean_rel_path = normalize_git_path(a.read_path)
         rev = subprocess.run(
-            GN + [f"--git-dir={gd}", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{}}"],
+            GN + [f"--git-dir={gd}", "rev-parse", "--verify", f"{ref}^{{}}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-        if rev.returncode != 0 or not rev.stdout.strip():
-            die(rev.stderr.strip() or f"无法读取 {a.repo[0]}@{ref}:{a.read_path}", code=1)
         oid = rev.stdout.strip()
+        if rev.returncode != 0 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
+            die(rev.stderr.strip() or f"无法读取 {a.repo[0]}@{ref}:{a.read_path}", code=1)
         p = subprocess.run(
             GN + [f"--git-dir={gd}", "show", f"{oid}:{clean_rel_path}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",

@@ -31,6 +31,7 @@
 | `query` | string | **必填**。检索关键词或短语；当 `regex: true` 时按扩展正则表达式（egrep）解析 |
 | `mode` | string | 检索模式：`content`（默认，搜文件内容）/ `path`（搜文件名与路径）/ `message`（搜 commit 提交日志；默认按字面量匹配，`fix(auth`、`[WIP` 等含括号的查询无需转义，`regex: true` 才按正则解释） |
 | `repo` | string | 限定仓库范围：`owner/repo` 按完整身份子串匹配；不含 `/` 的裸名按**仓名子串**匹配各 owner 的仓（`app` 命中 `myapp`）；含 `*` `?` 时按整名通配；逗号分隔多个（如 `"acme/dsh-*"`）。`search_docs` 使用同一套规则 |
+| `include_tags` | boolean | 同时检索本地标签。默认仅搜索本地分支。查历史版本时可指定 `include_tags: true` 与 `branch: "refs/tags/v2.0.3"`。CLI 对应 `--include-tags`。 |
 | `branch` | string | 限定分支（v2.0.3 起**精确匹配**，前缀/模糊请写 `main*`，逗号分隔多个）；省略时检索全部本地分支；`HEAD` 代表仅检索默认分支 |
 | `files_only` | boolean | **省上下文利器**。为 `true` 时仅返回匹配的文件名列表，不返回匹配行文本 |
 | `regex` | boolean | 是否开启正则表达式匹配（默认 `false`） |
@@ -70,7 +71,7 @@
 |---|---|---|
 | `repo` | string | **必填**。目标仓库名称，推荐 `owner/repo`（如 `"myorg/dsh-toolkit"`） |
 | `path` | string | **必填**。仓内相对路径（如 `"deploy/docker-compose.yml"`） |
-| `ref` | string | 分支名、Tag 或 Commit SHA；省略时取该仓默认分支。必须是普通修订名：不得以 `-` 开头，不含 `:`、空白或控制字符，否则返回 `INVALID_REF` |
+| `ref` | string | 分支名、Tag 或 Commit SHA；省略时取该仓默认分支。必须是普通修订名：不得以 `-` 开头，不含 `:`、空白或控制字符，否则返回 `INVALID_REF`。若仓库中分支与标签同名（例如同时存在 `refs/heads/main` 与 `refs/tags/main`），Git 默认优先解析标签，建议显式传 `heads/<分支名>` 或 `refs/heads/<分支名>`（搜索结果中已自动给出消歧后的短名） |
 | `offset` | integer | 起始行号（基于 0 开始，默认为 `0`） |
 | `limit` | integer | 返回行数。**默认 400 行**；若需获取全文可显式传 `0`（受单次字节上限约束） |
 

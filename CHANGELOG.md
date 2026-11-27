@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 2.0.4 (unreleased)
+
+- Scoped full FTS builds preserve other owners, publish a consistent SQLite snapshot to concurrent WAL readers with bounded lock timeouts, and still recover cleanly when an existing SQLite index is corrupt.
+- Branch searches and indexing pin the exact branch tip even when a tag has the same name. Set `search_code.include_tags` to search local tags too; annotated tags peel via `for-each-ref` without extra `rev-parse` calls and non-tree blob tags are skipped safely.
+- Code search scans identical tips once per repository. FTS loads raw bodies after ranking and deduplication.
+- Sync accepts only a valid empty API page as the end of pagination. Incomplete pages leave the last complete cache intact and report the reason (`enum_issue`) in status records, CLI summaries, and MCP fallback banners.
+
 ## [2.0.3] - 2026-11-26
 
 Comprehensive fix release from the independent 2.0.2 audit (15 findings), the independent 2.0.3 audit (18 findings + 2 follow-ups, #19/#20), the post-fix audit of `b5269d7` (N1–N8), and the re-audit of `ce6ae17` (cross-tool PEM parity, pinned Git objects, upgrade-time sensitive-path purge, sync coverage visibility, `sync_mirror` usage accounting, stale `.reclaim` lock takeover, root-mount redaction boundary, and private RC workflow handling). One MCP contract change: `search_code` is now strictly read-only and the mirror sync moved to a new `sync_mirror` tool (see N3 and `UPGRADING.md`). No configuration change is required.
