@@ -22,7 +22,6 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -105,23 +104,39 @@ function scanSessionsDir(sessionsRoot) {
   const counts = { v4: 0, v3: 0, v2: 0, v1: 0 };
   const legacyItems = [];
   const allById = new Map();
+  const scanErrors = [];
   if (!fs.existsSync(sessionsRoot)) {
-    return { counts, legacyItems, allById, total: 0 };
+    return { counts, legacyItems, allById, total: 0, scanErrors };
   }
   let projEntries;
-  try { projEntries = fs.readdirSync(sessionsRoot, { withFileTypes: true }); } catch { projEntries = []; }
+  try {
+    projEntries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+  } catch (err) {
+    scanErrors.push(`${sessionsRoot}: ${err instanceof Error ? err.message : String(err)}`);
+    projEntries = [];
+  }
   for (const projEnt of projEntries) {
     // 跳过符号链接，防止软链环或目录逃逸（withFileTypes 下 symlink 的 isDirectory() 为 false）。
     if (!projEnt.isDirectory()) continue;
     const pp = path.join(sessionsRoot, projEnt.name);
     let sessEntries;
-    try { sessEntries = fs.readdirSync(pp, { withFileTypes: true }); } catch { continue; }
+    try {
+      sessEntries = fs.readdirSync(pp, { withFileTypes: true });
+    } catch (err) {
+      scanErrors.push(`${pp}: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
     for (const sessEnt of sessEntries) {
       if (!sessEnt.isDirectory()) continue;
       const sdir = sessEnt.name;
       const sp = path.join(pp, sdir);
       let files;
-      try { files = fs.readdirSync(sp); } catch { continue; }
+      try {
+        files = fs.readdirSync(sp);
+      } catch (err) {
+        scanErrors.push(`${sp}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
       const det = detectSessionVersion(files);
       if (det.version >= 1 && det.version <= 4) {
         counts[`v${det.version}`] += 1;
@@ -134,7 +149,7 @@ function scanSessionsDir(sessionsRoot) {
     }
   }
   const total = counts.v4 + counts.v3 + counts.v2 + counts.v1;
-  return { counts, legacyItems, allById, total };
+  return { counts, legacyItems, allById, total, scanErrors };
 }
 
 async function findPersistenceModule() {
@@ -210,26 +225,46 @@ function builtinFallbackMigrateToV4(item) {
   return true;
 }
 
-// 2.0.3：--fix 只改写「当前没有进程持有 session.lock」的会话（与 session-export-incremental.py 的 is_active 同一判据）。
-// Node 没有 flock，借 python3（本项目硬依赖）做非阻塞探测；探测不了（无 python / Windows）一律按活跃处理——宁可跳过也不改写正在写入的会话。
+// 2.0.3 / 2.0.4：--fix 只改写「当前没有进程持有 session.lock」的会话（与 session-export-incremental.py 的 is_active 同一判据）。
+// POSIX 用 fcntl.flock；Windows 用 msvcrt.locking 探测第 0 字节锁；探测不了（无 python）一律按活跃处理。
 const LOCK_PROBE = [
-  'import fcntl, os, sys',
+  'import os, sys',
+  'p = sys.argv[1]',
+  'if os.name == "nt":',
+  '    import msvcrt',
+  '    try:',
+  '        f = open(p, "r+b")',
+  '    except OSError:',
+  '        sys.exit(0)',
+  '    try:',
+  '        f.seek(0)',
+  '        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)',
+  '        f.seek(0)',
+  '        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)',
+  '        sys.exit(0)',
+  '    except OSError:',
+  '        sys.exit(10)',
+  '    finally:',
+  '        f.close()',
+  'import fcntl',
   'try:',
-  '    fd = os.open(sys.argv[1], os.O_RDONLY)',
+  '    fd = os.open(p, os.O_RDONLY)',
   'except OSError:',
   '    sys.exit(0)',
   'try:',
   '    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)',
   'except OSError:',
   '    sys.exit(10)',
+  'finally:',
+  '    os.close(fd)',
   'sys.exit(0)',
 ].join('\n');
 
 function isSessionActive(sessionDir) {
   const lock = path.join(sessionDir, 'session.lock');
   if (!fs.existsSync(lock)) return false;
-  if (process.platform === 'win32') return true;
-  const r = spawnSync(process.env.DSH_LOCK_PROBE_PYTHON || 'python3', ['-c', LOCK_PROBE, lock], { timeout: 5000 });
+  const pyBin = process.env.DSH_LOCK_PROBE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const r = spawnSync(pyBin, ['-c', LOCK_PROBE, lock], { timeout: 5000 });
   if (r.error || r.status === null) return true;
   return r.status !== 0;
 }
@@ -261,6 +296,7 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
     }
   }
   const skippedActiveIds = new Set(skippedActive.flatMap((it) => [it.id, it.bareId]));
+  const failedMigrateIds = new Set();
 
   if (doFix && fixableItems.length > 0) {
     const mod = await findPersistenceModule();
@@ -275,9 +311,11 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
         } catch {
           try {
             if (builtinFallbackMigrateToV4(item)) migratedCount += 1;
-            else migrationFailed += 1;
+            else { migrationFailed += 1; failedMigrateIds.add(item.id); failedMigrateIds.add(item.bareId); }
           } catch {
             migrationFailed += 1;
+            failedMigrateIds.add(item.id);
+            failedMigrateIds.add(item.bareId);
           }
         }
       }
@@ -286,9 +324,11 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
       for (const item of fixableItems) {
         try {
           if (builtinFallbackMigrateToV4(item)) migratedCount += 1;
-          else migrationFailed += 1;
+          else { migrationFailed += 1; failedMigrateIds.add(item.id); failedMigrateIds.add(item.bareId); }
         } catch {
           migrationFailed += 1;
+          failedMigrateIds.add(item.id);
+          failedMigrateIds.add(item.bareId);
         }
       }
     }
@@ -340,7 +380,7 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
       const migratedSet = new Set(fixableItems.flatMap((it) => [it.id, it.bareId]));
       const toUpdate = [];
       for (const r of rows) {
-        if (skippedActiveIds.has(r.id)) continue; // 活跃会话：不碰它的 session-query 记录
+        if (skippedActiveIds.has(r.id) || failedMigrateIds.has(r.id)) continue; // 活跃或迁移失败的会话：不碰它的 session-query 记录
         const rev = String(r.revision || '');
         const isLongRev = rev.split(':').length > 5 || rev.length > 100;
         if (isLongRev) sqliteInfo.long_revisions += 1;
@@ -352,10 +392,6 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
               sqliteInfo.mismatched_revisions += 1;
               toUpdate.push([expectedRev, r.id]);
             }
-          } else if (isLongRev) {
-            const strippedRev = rev.split(':').slice(0, 5).join(':');
-            sqliteInfo.mismatched_revisions += 1;
-            toUpdate.push([strippedRev, r.id]);
           }
         }
       }
@@ -402,16 +438,31 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
       }
       if (doFix && sqliteInfo.wal_mb > 32) {
         try {
+          let busyFlag = 0;
           if (db) {
-            db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+            const cpRow = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+            busyFlag = Number(cpRow?.busy ?? Object.values(cpRow || {})[0] ?? 0);
           } else {
-            execFileSync('sqlite3', ['-cmd', '.timeout 5000', sqPath, 'PRAGMA wal_checkpoint(TRUNCATE);'], { encoding: 'utf8' });
+            const cpOut = execFileSync(
+              'sqlite3',
+              ['-bail', '-cmd', '.timeout 5000', sqPath, 'PRAGMA wal_checkpoint(TRUNCATE);'],
+              { encoding: 'utf8' }
+            ).trim();
+            const lastLine = cpOut.split('\n').pop() || '';
+            busyFlag = Number(lastLine.split('|')[0] || 0);
           }
-          walCheckpointed = true;
+          if (busyFlag === 0) {
+            walCheckpointed = true;
+          } else {
+            sqliteInfo.checkpoint_busy = true;
+          }
           if (fs.existsSync(sqPath + '-wal')) {
             sqliteInfo.wal_mb = Number((fs.statSync(sqPath + '-wal').size / (1024 * 1024)).toFixed(2));
           }
-        } catch { /* ignore if active reader prevents full truncate */ }
+        } catch (cpErr) {
+          sqliteInfo.checkpoint_busy = true;
+          sqliteInfo.checkpoint_error = cpErr instanceof Error ? cpErr.message : String(cpErr);
+        }
       }
       if (db) {
         db.close();
@@ -446,6 +497,7 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
   const reasons = [];
   const hints = [];
 
+  const scanErrorCount = (beforeScan.scanErrors?.length || 0) + (doFix ? (afterScan.scanErrors?.length || 0) : 0);
   if (legacyRemaining >= 50 || sqliteInfo.long_revisions >= 50 || sqliteInfo.wal_mb > 256) {
     status = 'CRITICAL';
     reasons.push(`存在 ${legacyRemaining} 个旧版 (<v4) 会话、${sqliteInfo.long_revisions} 条长 revision 记录，WAL=${sqliteInfo.wal_mb}MB`);
@@ -455,14 +507,28 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
     sqliteInfo.long_revisions > 0 ||
     sqliteInfo.mismatched_revisions > 0 ||
     sqliteInfo.wal_mb > 64 ||
-    unindexedSessions > 20
+    unindexedSessions > 20 ||
+    Boolean(sqliteInfo.error) ||
+    Boolean(sqliteInfo.checkpoint_busy) ||
+    scanErrorCount > 0
   ) {
     status = 'WARN';
-    reasons.push(
-      `存在 ${legacyRemaining} 个旧版 (<v4) 会话, ${sqliteInfo.long_revisions} 条长 revision, ` +
-      `${sqliteInfo.mismatched_revisions} 条待对齐 revision, 未入库会话=${unindexedSessions}, WAL=${sqliteInfo.wal_mb}MB`
-    );
-    hints.push(`运行: node scripts/dsh-session-health.mjs --fix --dsh-home ${dshHome}`);
+    if (legacyRemaining > 0 || sqliteInfo.long_revisions > 0 || sqliteInfo.mismatched_revisions > 0 || sqliteInfo.wal_mb > 64 || unindexedSessions > 20) {
+      reasons.push(
+        `存在 ${legacyRemaining} 个旧版 (<v4) 会话, ${sqliteInfo.long_revisions} 条长 revision, ` +
+        `${sqliteInfo.mismatched_revisions} 条待对齐 revision, 未入库会话=${unindexedSessions}, WAL=${sqliteInfo.wal_mb}MB`
+      );
+      hints.push(`运行: node scripts/dsh-session-health.mjs --fix --dsh-home ${dshHome}`);
+    }
+  }
+  if (scanErrorCount > 0) {
+    reasons.push(`sessions 目录扫描存在 ${scanErrorCount} 处权限或读取错误`);
+  }
+  if (sqliteInfo.checkpoint_busy) {
+    reasons.push('WAL checkpoint(TRUNCATE) 因活跃读取未完成截断 (busy != 0)');
+  }
+  if (sqliteInfo.error) {
+    reasons.push(`session-query.sqlite 检查异常: ${sqliteInfo.error}`);
   }
 
   return {
@@ -477,6 +543,7 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
       migrated: migratedCount,
       migration_failed: migrationFailed,
       skipped_active: skippedActive.length,
+      scan_errors: afterScan.scanErrors?.length || 0,
       migration_engine: migrationEngine,
     },
     sqlite: {
@@ -524,6 +591,9 @@ async function main() {
     console.log(`耗时与磁盘IO : elapsed=${report.metrics.elapsed_ms}ms, rchar=${report.metrics.rchar}B, wchar=${report.metrics.wchar}B, read_bytes=${report.metrics.read_bytes}B, write_bytes=${report.metrics.write_bytes}B`);
     for (const r of report.reasons) console.log(`  ! ${r}`);
     for (const h of report.hints) console.log(`  -> ${h}`);
+  }
+  if (doFix && (report.sessions.migration_failed > 0 || report.sessions.scan_errors > 0 || Boolean(report.sqlite.error) || Boolean(report.sqlite.checkpoint_busy))) {
+    process.exit(1);
   }
   process.exit(report.status === 'CRITICAL' && !doFix ? 2 : 0);
 }

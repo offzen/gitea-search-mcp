@@ -122,13 +122,21 @@ else
   echo "[1/4] demo bare repo exists."
 fi
 
-date -u +"%Y-%m-%dT%H:%M:%SZ" > "${TARGET_DIR}/last_sync"
+NOW_ISO="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+printf '%s\n' "$NOW_ISO" > "${TARGET_DIR}/last_sync"
 
 echo "[2/4] Generating config.json ..."
 config_publish create
 
 echo "[3/4] Building FTS5 index ..."
-env GITEA_MIRROR_ROOT="${TARGET_DIR}" GITQ_MIRROR_ROOT="${TARGET_DIR}" GITEA_OWNERS="${OWNER}" GITQ_OWNER="${OWNER}" python3 "${PROJECT_DIR}/lib/indexer.py" --build
+PY_RUNNER="python3"
+if [[ -x "${PROJECT_DIR}/.venv/bin/python3" ]]; then
+  PY_RUNNER="${PROJECT_DIR}/.venv/bin/python3"
+fi
+env GITEA_MIRROR_ROOT="${TARGET_DIR}" GITQ_MIRROR_ROOT="${TARGET_DIR}" GITEA_OWNERS="${OWNER}" GITQ_OWNER="${OWNER}" "$PY_RUNNER" "${PROJECT_DIR}/lib/indexer.py" --build
+mkdir -p "${TARGET_DIR}/state"
+printf '%s\n' "$NOW_ISO" > "${TARGET_DIR}/state/last_ok"
+printf 'time=%s ok=1 fail=0 total=1 degraded=0 enum_source=local cache_stale=0 sync_scope=full sync_status=ok index_status=ok\n' "$NOW_ISO" > "${TARGET_DIR}/state/last_status"
 
 echo "[4/4] Local mode ready!"
 echo "--------------------------------------------------"

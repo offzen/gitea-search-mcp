@@ -76,23 +76,39 @@ class DocumentationContractTest(unittest.TestCase):
             ROOT / "CONTRIBUTING.md",
             *sorted((ROOT / "docs").glob("*.md")),
             *sorted((ROOT / "docs" / "dev").glob("*.md")),
+            *sorted((ROOT / "extras").rglob("*.md")),
         ]
+        shipped_mds = {
+            (ROOT / "README.md").resolve(),
+            (ROOT / "CHANGELOG.md").resolve(),
+            (ROOT / "UPGRADING.md").resolve(),
+            *(p.resolve() for p in (ROOT / "docs").glob("*.md")),
+            *(p.resolve() for p in (ROOT / "extras").rglob("*.md")),
+        }
         slug_cache: dict[pathlib.Path, set[str]] = {
             doc.resolve(): github_heading_slugs(doc.read_text(encoding="utf-8"))
             for doc in doc_files
         }
         for doc in doc_files:
+            doc_resolved = doc.resolve()
+            is_shipped = doc_resolved in shipped_mds
             body = strip_fenced_code(doc.read_text(encoding="utf-8"))
             for raw_target in MARKDOWN_LINK_RE.findall(body):
                 target = raw_target.strip().split()[0]
                 if target.startswith(("http://", "https://", "mailto:")):
                     continue
                 rel_path, sep, fragment = target.partition("#")
-                resolved = doc.resolve() if not rel_path else (doc.parent / rel_path).resolve()
+                resolved = doc_resolved if not rel_path else (doc.parent / rel_path).resolve()
                 self.assertTrue(
                     resolved.exists(),
                     f"Broken relative link in {doc.relative_to(ROOT)}: {raw_target!r} -> {resolved}",
                 )
+                if is_shipped:
+                    rel_from_root = resolved.relative_to(ROOT).as_posix()
+                    self.assertFalse(
+                        rel_from_root == "CONTRIBUTING.md" or rel_from_root.startswith(("docs/dev/", "test/", "scripts/ci/")),
+                        f"Shipped npm doc {doc.relative_to(ROOT)} links relatively to excluded path {rel_from_root!r}; use an absolute GitHub URL",
+                    )
                 if sep and fragment and resolved.suffix.lower() == ".md":
                     slugs = slug_cache.setdefault(
                         resolved,

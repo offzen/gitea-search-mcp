@@ -98,7 +98,7 @@ jobs:
           $scripts = Split-Path (Get-Command python).Source
           Write-Host "scripts = $scripts"
           Write-Host "site-packages = $sp"
-          # 数据文件应落在 share\dsh-gitea-search 下，而不是 Scripts\ 里
+          # 数据文件应落在 share\gitea-search-mcp 下，而不是 Scripts\ 里
           $bad = Get-ChildItem -Path $scripts -Filter 'gts' -File -ErrorAction SilentlyContinue |
                    Where-Object { $_.Length -gt 4096 }
           if ($bad) { throw "Scripts 下的 gts 被数据文件覆盖（$($bad.FullName), $($bad.Length) B）" }

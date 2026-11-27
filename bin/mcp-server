@@ -6,8 +6,8 @@
  * 用法：
  *   mcp-server                    启动 MCP stdio 服务（供 Claude / Cursor / Cline / DSH 等挂载）。
  *   mcp-server --dump-schema      静态导出 Function Calling JSON Schema 到 stdout 后退出。
- *   mcp-server --dump-schema --compact
- *                                 仅输出 { functions: [...] }（不含 service/version/transport）。
+ *   mcp-server --dump-schema --compact [--compact-desc]
+ *                                 仅输出 { functions: [...] }（加 --compact-desc 输出精简工具描述）。
  *
  * 约定：
  *   · --dump-schema 纯静态导出：不读镜像、不读配置、不 spawn 子进程、不连接传输层。

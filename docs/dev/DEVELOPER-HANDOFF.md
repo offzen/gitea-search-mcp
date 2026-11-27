@@ -1,10 +1,10 @@
-# 开发者接手指南 · dev/v2.0.4
+# 开发者接手指南 · v2.0.4
 
-当前 [package.json](../../package.json) 和 [pyproject.toml](../../pyproject.toml) 声明的版本均为 2.0.4（分支 `dev/v2.0.4`）。排查问题时请同时记录提交号、操作系统、Git 版本和有效配置；同一版本号在不同环境或可选配置下可能对应不同的搜索与索引行为。
+当前 [package.json](../../package.json) 和 [pyproject.toml](../../pyproject.toml) 声明的版本均为 2.0.4。排查问题时请同时记录提交号、操作系统、Git 版本和有效配置；同一版本号在不同环境或可选配置下可能对应不同的搜索与索引行为。
 
 ## 先跑通一次请求
 
-在仓库根目录运行以下 Bash 命令。使用独立 Python 虚拟环境和新的临时目录，Node ≥ 20.11，Python ≥ 3.10 且 SQLite 支持 FTS5。演示脚本使用 `git init -b`，建议在较新的 Git 上运行。CI 的完整回归还会用到 zstd。
+在仓库根目录运行以下 Bash 命令。使用独立 Python 虚拟环境和新的临时目录，Node ≥ 20.11，Python ≥ 3.10 且 SQLite 支持 FTS5，Git ≥ 2.25。CI 的完整回归还会用到 zstd。
 
 ```bash
 work=$(mktemp -d)

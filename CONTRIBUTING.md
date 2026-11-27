@@ -11,7 +11,7 @@ We actively welcome community contributions, bug reports, and pull requests!
 - **CI Automation**: Every Pull Request triggers automated GitHub Actions workflows running the 31-assertion E2E regression suite plus unit and packaging gates across supported Node.js and Python versions.
 - **Release Discipline**: Pull requests are verified by the workflows in this repository. Merging a PR does **not** imply automatic synchronization or release to another forge; maintainers handle any downstream candidate or release step separately, without force-moving existing tags.
 
-For the v2.0.4 development branch, start with the [developer handoff guide (中文)](docs/dev/DEVELOPER-HANDOFF.md) for the request paths, index lifecycle, and review cases.
+Start with the [developer handoff guide (中文)](docs/dev/DEVELOPER-HANDOFF.md) for the request paths, index lifecycle, and review cases.
 
 ## How to Contribute
 

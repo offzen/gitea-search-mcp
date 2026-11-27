@@ -70,12 +70,36 @@ if [ -z "$MIRROR_ROOT" ] || [ -z "$OWNERS" ]; then
   exit 2
 fi
 
-case "$OWNERS" in
-  myorg|your-org|example-org|your-owner)
-    echo "CONFIG_ERROR: --owners 不能使用示例占位词 '${OWNERS}'" >&2
-    exit 2
-    ;;
-esac
+_norm_owners=""
+_valid_owner_cnt=0
+_rem_owners="${OWNERS},"
+while [ -n "$_rem_owners" ]; do
+  _o="${_rem_owners%%,*}"
+  _rem_owners="${_rem_owners#*,}"
+  _o="${_o#"${_o%%[![:space:]]*}"}"
+  _o="${_o%"${_o##*[![:space:]]}"}"
+  [ -n "$_o" ] || continue
+  _o_lc="$(printf '%s' "$_o" | tr 'A-Z' 'a-z')"
+  case "$_o_lc" in
+    myorg|your-org|example-org|your-owner)
+      echo "CONFIG_ERROR: --owners 不能使用示例占位词 '${_o}'" >&2
+      exit 2
+      ;;
+  esac
+  case "$_o" in
+    .|..|*[!A-Za-z0-9._-]*)
+      echo "CONFIG_ERROR: --owners 含非法字符 '${_o}'（仅允许字母/数字/._-）" >&2
+      exit 2
+      ;;
+  esac
+  _norm_owners="${_norm_owners:+${_norm_owners},}${_o}"
+  _valid_owner_cnt=$((_valid_owner_cnt + 1))
+done
+if [ "$_valid_owner_cnt" -eq 0 ]; then
+  echo "CONFIG_ERROR: --owners 不能为空" >&2
+  exit 2
+fi
+OWNERS="$_norm_owners"
 
 if [ -z "$NODE_BIN" ]; then
   NODE_BIN="$(command -v node 2>/dev/null || true)"
@@ -91,12 +115,17 @@ if [ ! -f "$MCP_SERVER_BIN" ]; then
   exit 1
 fi
 
+if [ -e "$OUT_DIR" ] && [ -L "$OUT_DIR" ]; then
+  echo "CONFIG_ERROR: 输出目录不能是符号链接: ${OUT_DIR}" >&2
+  exit 1
+fi
 mkdir -p "$OUT_DIR"
 
 python3 - "$NODE_BIN" "$MCP_SERVER_BIN" "$MIRROR_ROOT" "$OWNERS" "$OUT_DIR" <<'PY'
 import json
 import os
 import pathlib
+import stat
 import sys
 
 for s in (sys.stdout, sys.stderr):
@@ -108,8 +137,28 @@ for s in (sys.stdout, sys.stderr):
 
 node_bin, server_bin, mirror_root, owners, out_dir_raw = sys.argv[1:6]
 mirror_abs = os.path.abspath(os.path.expanduser(mirror_root))
-out_dir = pathlib.Path(out_dir_raw).resolve()
+out_dir_exp = os.path.expanduser(out_dir_raw)
+if os.path.islink(out_dir_exp):
+    print(f"CONFIG_ERROR: refusing symlink out-dir: {out_dir_exp}", file=sys.stderr)
+    sys.exit(1)
+out_dir = pathlib.Path(out_dir_exp).resolve()
 out_dir.mkdir(parents=True, exist_ok=True)
+
+def _write_safe_0600(target: pathlib.Path, content: str) -> None:
+    try:
+        st = os.lstat(target)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing to overwrite non-regular file: {target}")
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        try:
+            os.fchmod(fh.fileno(), 0o600)
+        except OSError:
+            pass
+        fh.write(content)
 
 base_env = {
     "GITEA_MIRROR_ROOT": mirror_abs,
@@ -188,10 +237,11 @@ for filename, payload in configs.items():
     target = out_dir / filename
     raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     json.loads(raw)
-    target.write_text(raw, encoding="utf-8")
+    _write_safe_0600(target, raw)
 
 place_guide = out_dir / "PLACE-THEM-HERE.txt"
-place_guide.write_text(
+_write_safe_0600(
+    place_guide,
     "Rendered MCP Client Configurations\n"
     "==================================\n\n"
     "1. 01-claude-desktop.json\n"
@@ -208,7 +258,6 @@ place_guide.write_text(
     "5. 05-zed.json\n"
     "   - macOS/Linux: ~/.config/zed/settings.json\n"
     "   - Windows:     %APPDATA%\\Zed\\settings.json\n",
-    encoding="utf-8",
 )
 print(f"RENDER_OK: generated {len(configs)} validated JSON files in {out_dir}")
 PY

@@ -4,6 +4,7 @@ param(
   [switch]$Help
 )
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ($Help) {
   @'
@@ -12,9 +13,26 @@ Read-only post-install checks. Never syncs, indexes, edits profiles, or reloads 
 '@ | Write-Output
   exit 0
 }
+function Expand-HomePath([string]$Raw) {
+  if (-not $Raw) { return '' }
+  $h = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+  if ($Raw -eq '~') { return $h }
+  if ($Raw.StartsWith('~\') -or $Raw.StartsWith('~/')) { return Join-Path $h $Raw.Substring(2) }
+  return $Raw
+}
+function Invoke-NativeStdout([string]$Exe, [string[]]$CliArgs) {
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = & $Exe @CliArgs 2>$null
+    return @($LASTEXITCODE, ($out -join "`n"))
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+}
 function Resolve-GtsCli([string]$Root) {
-  if ($env:GITEA_SEARCH_CLI) { return $env:GITEA_SEARCH_CLI }
-  if ($env:GTS_BIN) { return $env:GTS_BIN }
+  if ($env:GITEA_SEARCH_CLI) { return (Expand-HomePath $env:GITEA_SEARCH_CLI) }
+  if ($env:GTS_BIN) { return (Expand-HomePath $env:GTS_BIN) }
   $cmd = Get-Command gts -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source -and ($cmd.Source -match '\.(exe|com|cmd|bat)$')) { return $cmd.Source }
   $cands = @(
@@ -45,9 +63,9 @@ if (-not $gts -or -not (Test-Path -LiteralPath $gts -PathType Leaf) -or ($gts -n
   Write-Error "FAIL: Windows executable gts.exe was not found (resolved='$gts'). Run scripts\setup-windows.ps1 first or set GITEA_SEARCH_CLI to gts.exe."
   exit 1
 }
-$configText = & $gts --show-effective-config
-if ($LASTEXITCODE -ne 0) { throw 'gts --show-effective-config failed.' }
-$config = $configText | ConvertFrom-Json
+$r1 = Invoke-NativeStdout $gts @('--show-effective-config')
+if ($r1[0] -ne 0) { throw 'gts --show-effective-config failed.' }
+$config = $r1[1] | ConvertFrom-Json
 if (-not $config.valid) {
   Write-Error 'FAIL: effective config is invalid. Set GITEA_OWNERS/GITEA_MIRROR_ROOT in the host profile and reload it.'
   exit 1
@@ -55,17 +73,17 @@ if (-not $config.valid) {
 Write-Output 'Configuration: valid'
 Write-Output "Mirror root: $($config.mirror_root)"
 Write-Output "Owners: $($config.owners -join ',')"
-$reposText = & $gts --repos --json
-if ($LASTEXITCODE -ne 0) { throw 'gts --repos failed.' }
-$repos = $reposText | ConvertFrom-Json
+$r2 = Invoke-NativeStdout $gts @('--repos', '--json')
+if ($r2[0] -ne 0) { throw 'gts --repos failed.' }
+$repos = $r2[1] | ConvertFrom-Json
 Write-Output "Mirrored repositories: $($repos.count)"
 if ($repos.count -eq 0) {
   Write-Warning 'No mirrored repositories are available.'
   Write-Output 'Next (explicit write): use Git Bash to run scripts/sync.sh -q; this PowerShell helper does not sync.'
 }
-$doctorText = & $gts --doctor --json
-if ($LASTEXITCODE -ne 0) { throw 'gts --doctor failed.' }
-$doctor = $doctorText | ConvertFrom-Json
+$r3 = Invoke-NativeStdout $gts @('--doctor', '--json')
+if ($r3[0] -ne 0) { throw 'gts --doctor failed.' }
+$doctor = $r3[1] | ConvertFrom-Json
 $ftsDb = Join-Path (Join-Path $config.mirror_root 'state') 'gitea-fts.sqlite'
 Write-Output ("FTS index: " + $(if ($doctor.fts_index.exists) { 'present' } else { 'missing' }))
 Write-Output ("FTS alignment: " + $(if ($doctor.fts_index.aligned_1to1) { 'aligned' } else { 'check required' }))

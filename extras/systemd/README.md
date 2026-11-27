@@ -34,7 +34,7 @@ systemctl --user list-timers gitea-search-sync.timer
 > ⚠️ **安全必读**：
 > - `mcp-proxy` 默认监听 `"::"`（全网卡），模板已强制指定 `--host 127.0.0.1`，**切勿删除**。
 > - `--apiKey` 参数经 shell 展开后在单机 `/proc/<pid>/cmdline`（`ps aux`）中对同机其他系统用户可见；本模板仅适用于**单人独享机器**，且不提供多租户请求级 owner 隔离。
-> - 单元开启了 `ProtectSystem=strict` 与 `ProtectHome=read-only`：请务必把 `ReadWritePaths=` 中的镜像路径改为你的真实 `GITEA_MIRROR_ROOT`（即使只执行只读 `search_docs`，SQLite 打开 WAL 模式数据库也需要在 `<mirror_root>/state/` 下读写 `-shm` 文件）。
+> - 单元默认开启 `ProtectSystem=strict` 与 `ProtectHome=read-only`：`v2.0.4+` 纯静态只读检索可经 `?immutable=1` 直接读取只读挂载上的 SQLite WAL 索引（无需写 `-shm`）；若需要调用 `sync_mirror` 或与后台 `gitea-search-sync.timer` 并发共享 WAL 索引，请将 `ReadWritePaths=` 中的路径改为你的真实 `GITEA_MIRROR_ROOT`。
 
 安装与验证步骤详见 [`gitea-search-mcp-proxy.service`](gitea-search-mcp-proxy.service) 顶部注释。改完单元文件后可用以下命令做静态语法校验：
 

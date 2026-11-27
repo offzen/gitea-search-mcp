@@ -21,7 +21,7 @@
 
 ## 快速安装
 
-**环境要求**：Node.js `≥ 20.11`、Python `≥ 3.10`（含 SQLite FTS5 与 `jieba`，必备依赖）、Git `≥ 2.25`；原生支持 Linux / macOS / Windows。（既可 `git clone` 源码安装，也可从 GitHub Release 下载附 Sigstore 证明的源码归档/`.tgz`/`.whl` 离线安装。）
+**环境要求**：Node.js `≥ 20.11`、Python `≥ 3.10`（含 SQLite FTS5 与 `jieba`，必备依赖）、Git `≥ 2.25`；原生支持 Linux / macOS / Windows。（完整 MCP Server + CLI 请 `git clone` 源码或从 GitHub Release 下载附 Sigstore 证明的源码归档 / `.tgz` 离线安装；Release 中的 `.whl` / Python `sdist` 仅包含 Python `gts` CLI 与索引器，不含 Node MCP 服务端。）
 
 ```bash
 # Linux / macOS
@@ -121,8 +121,8 @@ codex mcp list   # 核对；codex mcp get gitea-search 查看详情（env 值会
 | **[docs/OPERATIONS.md](docs/OPERATIONS.md)** | Linux / macOS / Windows 部署、定时同步、环境变量全表与排障 |
 | **[UPGRADING.md](UPGRADING.md)** | `v1.2.x` 老用户平滑升级、索引兼容与回滚指南 |
 | **[docs/BOUNDARIES.md](docs/BOUNDARIES.md)** / **[docs/TOOL-NAMING.md](docs/TOOL-NAMING.md)** | 能力边界说明 / 三层工具命名与兼容别名模型 |
-| **[CHANGELOG.md](CHANGELOG.md)** / **[CONTRIBUTING.md](CONTRIBUTING.md)** | 版本变更记录 / 本地测试与贡献指南 |
-| **[docs/dev/RELEASE.md](docs/dev/RELEASE.md)** / **[docs/dev/ENGINEERING-NOTES.md](docs/dev/ENGINEERING-NOTES.md)** | 维护者三步发版流 / 跨平台底层架构红线 |
+| **[CHANGELOG.md](CHANGELOG.md)** / **[CONTRIBUTING.md](https://github.com/offzen/gitea-search-mcp/blob/main/CONTRIBUTING.md)** | 版本变更记录 / 本地测试与贡献指南 |
+| **[docs/dev/RELEASE.md](https://github.com/offzen/gitea-search-mcp/blob/main/docs/dev/RELEASE.md)** / **[docs/dev/ENGINEERING-NOTES.md](https://github.com/offzen/gitea-search-mcp/blob/main/docs/dev/ENGINEERING-NOTES.md)** | 维护者三步发版流 / 跨平台底层架构红线 |
 
 ## 许可证
 

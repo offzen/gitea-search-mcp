@@ -16,6 +16,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 if (-not $MirrorRoot) { $MirrorRoot = Join-Path $RootDir 'mirror' }
@@ -32,10 +33,14 @@ function Resolve-Python {
   foreach ($candidate in @(@('python', @()), @('py', @('-3')), @('python3', @()))) {
     $exe = $candidate[0]; $prefix = $candidate[1]
     if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
       $version = & $exe @prefix -c "import sys;print('%d.%d' % sys.version_info[:2])" 2>$null
       if ($LASTEXITCODE -eq 0 -and $version -and [version]($version.Trim()) -ge [version]'3.10') { return @($exe, $prefix) }
-    } catch { }
+    } catch { } finally {
+      $ErrorActionPreference = $prevEap
+    }
   }
   throw 'Python >= 3.10 was not found.'
 }
@@ -62,6 +67,8 @@ for candidate in candidates:
 '@
   $probe = "import sysconfig;" + $probe
   $dirs = @()
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
   try {
     $values = & $PythonExe @PythonArgs -c $probe 2>$null
     if ($LASTEXITCODE -eq 0 -and $values) {
@@ -69,14 +76,23 @@ for candidate in candidates:
         if ($value) { $dirs += (Split-Path -Parent $value.Trim()) }
       }
     }
-  } catch { }
+  } catch { } finally {
+    $ErrorActionPreference = $prevEap
+  }
   $commands = Get-Command gts -All -ErrorAction SilentlyContinue
   foreach ($command in $commands) { if ($command.Source) { $dirs += (Split-Path -Parent $command.Source) } }
   foreach ($dir in ($dirs | Select-Object -Unique)) {
     $candidate = Join-Path $dir 'gts.exe'
     if (-not (Test-Path $candidate)) { continue }
-    $help = & $candidate --help 2>&1 | Out-String
-    if ($LASTEXITCODE -eq 0 -and $help -match 'usage' -and $help -match 'gitea') {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+      $help = (& $candidate --help 2>&1 | ForEach-Object { "$_" }) -join "`n"
+      $rc = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    if ($rc -eq 0 -and $help -match 'usage' -and $help -match 'gitea') {
       return (Resolve-Path $candidate).Path
     }
   }

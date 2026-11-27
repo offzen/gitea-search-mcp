@@ -260,7 +260,7 @@ function detectZeroHitFromText(text) {
 function detectErrorFromText(text) {
   const body = stripToolEnvelope(text);
   if (!body) return false;
-  return /^(?:搜索错误：|读取失败：|内部错误：|错误：|CONFIG_ERROR:|GIT_SEARCH_FAILED:|CANCELLED:|OUTPUT_TOO_LARGE:|FILE_TOO_LARGE:|INVALID_REF:|SYNC_FAILED:|未知工具：)/.test(body);
+  return /^(?:搜索错误：|读取失败：|内部错误：|错误：|⚠️ PARTIAL_SYNC:|⚠️ 安全护栏：已拦截敏感路径读取|CONFIG_ERROR:|GIT_SEARCH_FAILED:|CANCELLED:|OUTPUT_TOO_LARGE:|FILE_TOO_LARGE:|INVALID_REF:|SYNC_FAILED:|PROCESS_TIMEOUT:|DEPENDENCY_MISSING:|INDEX_UNAVAILABLE:|INDEX_NOT_BUILT:|FTS_QUERY_ERROR:|INDEX_UPDATE_FAILED:|MIRROR_MISSING:|CLI_START_FAILED:|ARG_REJECTED:|UNKNOWN_FAILURE:|未知工具：)/.test(body);
 }
 
 function detectInternalMsFromText(text) {

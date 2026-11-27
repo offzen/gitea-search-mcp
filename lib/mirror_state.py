@@ -28,6 +28,17 @@ def _normalize_timestamp(raw):
     return normalized
 
 
+def parse_timestamp_epoch(raw):
+    """Parse a valid sync timestamp (space-separated local or ISO-8601 UTC/offset) into epoch seconds."""
+    normalized = _normalize_timestamp(raw)
+    if not normalized:
+        return None
+    try:
+        return datetime.fromisoformat(normalized).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
 def _timestamp(root, name):
     try:
         raw = (Path(root) / name).read_text(encoding="utf-8").strip()

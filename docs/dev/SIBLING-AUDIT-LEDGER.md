@@ -20,5 +20,9 @@
    - `bin/gts` 在 Windows 同步超时下使用 `taskkill /t /f` 终止整棵进程树，保持 Ubuntu 20.04 Python 3.8 基线路径零 `removeprefix` 调用；
    - `lib/server.mjs` 与 PowerShell 脚本按数值倒序探测 `Python3xx\Scripts\gts.exe`，所有 `.ps1` 文件保持 UTF-8 BOM，所有独立与内嵌 Python 入口统一调用 `reconfigure(encoding="utf-8")`；
    - `scripts/audit-usage.mjs` 在全部 4 个日志解析器中统一将 `read_file` 与 `sync_mirror` 排除出 `isZeroHit`。
-5. **自动化防回退门禁**：
-   - 由 `scripts/ci/check-static-invariants.py`（22 条 L1 静态不变量 `INV-01..INV-22`）、`scripts/ci/run-mutation-check.py`（33 个靶向变异体）与 `test/gs204-audit.test.mjs` 机械锁定。
+5. **多维发版前二审收口（F-01..F-20）**：
+   - **线性复杂度与双端 1:1 安全护栏**：`kv_secret` 负向后行排除 `[A-Za-z0-9_-]` 并支持带转义引号密钥值，`unwrapPemLine` 改为无回溯尾部剥离，消除蛇形标识符与分号串 $\Theta(N^2)$ ReDoS；`findPrivateKeyLineIndices` 按 `(line, start, end)` 追踪同行 `END`+`BEGIN` 多把私钥块；`isSensitivePath`/`is_sensitive_path` 同时覆盖反斜杠归一化视图、POSIX 字面反斜杠文件名（如 `.env.prod\notes.md`）与末尾/内嵌控制字符，并在 `search_fts` 增加读取期兜底过滤；
+   - **同步、只读 SQLite 与跨平台一致性**：`sync.sh` 强制校验 `^[A-Za-z0-9._-]+$` 仓名与 owner、禁用 SSH `ControlMaster`、剥离 URL userinfo 并向 `indexer.py` 显式透传 `--mirror-root` 与 `.venv` 解释器；`_connect_readonly_db` 与 `doctor-mcp.{sh,ps1}` 对 `locked`/`busy` 拒绝误降级 `?immutable=1`、在存在非空 `-wal` 时优先走 `?mode=ro` 读取已提交 WAL 帧、识别 `v2-inferred` 中断索引并保护只读权限位下零写盘；PowerShell 脚本统一设置 UTF-8 `OutputEncoding` 并隔离原生命令 stderr 告警；`dsh-session-health.mjs --fix` 仅对磁盘已验证 `v4` 文件改写 `revision`，在目录不可读、单会话迁移失败、WAL checkpoint `busy != 0` 或 SQLite 异常时保持原记录并以非零退出码上报。
+   - **GPT 二审增量收口（GPT-01..GPT-12）**：`bin/gts` + `lib/server.mjs` 对超 64 KiB 截断命中行与 `lib/indexer.py` 对超 500 KiB 截断 Blob 统一先读取完整对象完成脱敏再裁剪（超 `GITEA_MAX_BLOB_BYTES` 时 fail-closed 省略正文）；`import-local.sh` 脱敏纯用户名 Token URL（`https://token@host/...`）、强制校核 origin 凭据清理并在重导入时同步上游默认分支 `HEAD`；`_retain_other_owners` 与原子发布仅在真实库文件损坏时走替换恢复，其余读取/权限异常一律中止以保护跨 owner 数据；`redactSecrets` 闭合私钥块与双端 PEM 行尾剥离全面改为 $O(n)$ 单次切片；`sync_mirror(repo)` / `--only-repos` 对空过滤集 fail-closed；双端对齐 `.pem` 隐藏文件名拦截与字面量 `[SECRET_REDACTED:...]` 摘要计数；`run-mutation-check.py` 对齐基线与变异体超时预算并将超时归入 `TIMEOUT` 非击杀。
+6. **自动化防回退门禁**：
+   - 由 `scripts/ci/check-static-invariants.py`（22 条 L1 静态不变量 `INV-01..INV-22`，含未闭合 `BEGIN` 洪泛线性耗时探针、`extras/clients/*.sh` 与 Python 3.8 AST 注解门禁）、`scripts/ci/run-mutation-check.py`（统一超时预算验证未变异沙箱全绿基线 + 36 个靶向变异体，禁止超时冒充击杀）、`test/documentation-contract.test.py`（校验 `npm pack` 随包文档零跨排除目录相对链接）与 `test/gs204-audit.test.mjs` 机械锁定。

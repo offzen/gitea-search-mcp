@@ -168,6 +168,7 @@ try {
     'bin/gts',
     'src/index.js',
     'lib/audit.mjs',
+    'lib/security.mjs',
     'lib/server.mjs',
     'lib/zstd.mjs',
     'lib/config.mjs',
@@ -248,7 +249,8 @@ try {
   fs.mkdirSync(path.join(mirror, 'acme'), { recursive: true });
   fs.mkdirSync(home, { recursive: true });
 
-  run('git', ['init', '-q', '-b', 'main', work]);
+  run('git', ['init', '-q', work]);
+  run('git', ['-C', work, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
   run('git', ['-C', work, 'config', 'user.name', 'Pack Test']);
   run('git', ['-C', work, 'config', 'user.email', 'pack@example.invalid']);
   fs.writeFileSync(path.join(work, 'README.md'), 'NpmPackSmokeToken verification\n');
@@ -274,7 +276,10 @@ try {
     fs.writeFileSync(wrapper, `@echo off\r\n${py} "${path.join(pkgRoot, 'bin', 'gts')}" %*\r\n`);
     env.GITEA_SEARCH_CLI = wrapper;
   } else {
-    fs.chmodSync(path.join(pkgRoot, 'bin', 'gts'), 0o755);
+    for (const relBin of ['bin/gts', 'bin/mcp-server']) {
+      const mode = fs.statSync(path.join(pkgRoot, relBin)).mode;
+      assert.notEqual(mode & 0o111, 0, `Unpacked ${relBin} must preserve executable permission bits`);
+    }
     env.GITEA_SEARCH_CLI = path.join(pkgRoot, 'bin', 'gts');
   }
 

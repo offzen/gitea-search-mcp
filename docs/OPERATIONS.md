@@ -68,7 +68,7 @@ bash scripts/sync.sh -q
 
 ### 1.3 原生 Windows 环境部署
 
-Windows `CreateProcess` 只认 PE 二进制（`.exe` / `.com`），不支持 POSIX shebang 脚本，因此需要通过 `pip install` 或一键脚本生成原生 `Scripts\gts.exe` 启动器（底层原理见 [`dev/ENGINEERING-NOTES.md`](dev/ENGINEERING-NOTES.md)）。
+Windows `CreateProcess` 只认 PE 二进制（`.exe` / `.com`），不支持 POSIX shebang 脚本，因此需要通过 `pip install` 或一键脚本生成原生 `Scripts\gts.exe` 启动器（底层原理见 [`docs/dev/ENGINEERING-NOTES.md`](https://github.com/offzen/gitea-search-mcp/blob/main/docs/dev/ENGINEERING-NOTES.md)）。
 
 #### 方式 A：PowerShell 一键安装（推荐，免管理员权限）
 
@@ -166,6 +166,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
 | `GITEA_MAX_CHILD_OUTPUT_BYTES` | — | `67108864`（64 MiB） | 单个子进程（`gts` / `git`）输出上限，超出即终止并返回 `OUTPUT_TOO_LARGE`（v2.0.3） |
 | `GITEA_MAX_CONCURRENCY` | — | `4`（上限 `64`） | MCP 同时运行的 `gts` / `git` 子进程数，超出排队；取消的请求在排队期即退出（v2.0.3） |
 | `GITEA_SYNC_TIMEOUT` | — | `900`（秒） | `sync_mirror` / `gts --sync` / `gts --sync-only` 中同步脚本的超时；超时后整个进程组被终止（v2.0.3） |
+| `GITEA_INDEX_PUBLISH_TIMEOUT_MS` | — | `5000`（毫秒，下限 `200`） | `--reindex --full` 发布新索引时等待获取 SQLite 写锁的超时上限；超时返回 `INDEX_PUBLISH_LOCKED`（保留其它 owner 旧行阶段遇锁返回 `INDEX_LOCKED`）并完整保留原索引库 |
 | `GITEA_READ_DEFAULT_LINES` | `GITQ_READ_DEFAULT_LINES` | `400` | `read_file` 默认返回行数 |
 | `GITEA_REDACT_SECRETS` | — | 开启 | 设 `0`/`false`/`off` 关闭「输出前自动脱敏疑似密钥」（`search_code` / `search_docs` / `read_file` 均在截取摘要、关键词高亮或超长行字节裁剪之前对完整上下文执行脱敏；`lib/security.mjs` & `lib/indexer.py`） |
 | `GITEA_BLOCK_SENSITIVE_PATHS` | — | 开启 | 设 `0`/`false`/`off` 关闭敏感路径护栏：默认不索引、不返回 `.env*`、`id_rsa`、`*.pem`/`*.key`、`credentials.json`、`auth.json`、`.aws/credentials`、`.docker/config.json`、`.dockercfg`、`.kube/config`、`kubeconfig`、`.pgpass`、`.htpasswd`、`*.tfstate[.backup]`、归档（`*.tar*`/`*.zip`）等；`*.example`/`*.sample`/`*.template` 模板文件不受影响 |
@@ -242,7 +243,7 @@ npm run test:hygiene # 公开树敏感凭据/内网坐标与干净工作区扫�
 默认完全关闭（零磁盘 I/O）。需要审计宿主调用频率、阶段分布与省时收益时，可组合使用双层能力：
 
 1. **服务端 JSONL 审计埋点（可选开启，稳定契约 `schema: 1`）**：在宿主的 MCP `env` 中设置 `GITEA_AUDIT_LOG=1`（按月写入用户状态目录 `audit-YYYY-MM.jsonl`，或指定显式 `.jsonl` 文件路径）。默认仅记录工具名、耗时、命中数、输出字节、护栏截断标志与脱敏后的 `query_len` / `query_sha8`；仅在显式设 `GITEA_AUDIT_INCLUDE_QUERY=1` 时记录截断原始查询词。
-   - **公开 JSONL 契约（`schema: 1`）**：每行一条 JSON 记录，固定包含 `schema`、`ts`、`proc_session_id`、`pid`、`ppid`、`client`、`tool`、`raw_tool`、`deprecated_alias`、`args_meta`、`elapsed_ms`、`resp_bytes`、`truncated`、`is_error`，以及可选字段 `client_version`、`internal_ms`、`hits`、`hit_repos`（命中仓库名，至多 10 个）、`redacted_hits`（本次输出被自动脱敏的处数）、`blocked_sensitive`（被敏感路径护栏屏蔽的命中数）；后三者仅在非空时出现，均不含任何密钥或文件内容。任何外部看板、脚本或伴生 UI 均可直接消费该 JSONL 流，无需导入服务端内部模块。
+   - **公开 JSONL 契约（`schema: 1`）**：每行一条 JSON 记录，固定包含 `schema`、`ts`、`started_ts`、`proc_session_id`、`pid`、`ppid`、`client`、`tool`、`raw_tool`、`deprecated_alias`、`args_meta`、`elapsed_ms`、`resp_bytes`、`truncated`、`is_error`，以及可选字段 `client_version`、`internal_ms`、`hits`、`hit_repos`（命中仓库名，至多 10 个）、`redacted_hits`（本次输出被自动脱敏的处数）、`blocked_sensitive`（被敏感路径护栏屏蔽的命中数）；后三者仅在非空时出现，均不含任何密钥或文件内容。任何外部看板、脚本或伴生 UI 均可直接消费该 JSONL 流，无需导入服务端内部模块。
 2. **离线调试分析 CLI（`scripts/audit-usage.mjs` / `gts-audit`）**：同时聚合服务端审计日志与本机宿主会话转录（T3/Antigravity、DSH v4、Codex），自动剥离 lazy MCP schema 读取开销，按「检索意图簇（Search Episode）」聚类去重并输出三档（保守 / 基线 / 乐观）净省时估算：
 
 ```bash

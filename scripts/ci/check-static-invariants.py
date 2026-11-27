@@ -6,6 +6,7 @@ structural invariant distilled across multi-round audits (v0.1.1–v2.0.4).
 """
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 import shutil
@@ -26,7 +27,11 @@ def _force_utf8_stdio() -> None:
 _force_utf8_stdio()
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-SHELL_SCRIPTS = sorted((ROOT / "scripts").glob("*.sh")) + sorted((ROOT / "scripts" / "ci").glob("*.sh"))
+SHELL_SCRIPTS = (
+    sorted((ROOT / "scripts").glob("*.sh"))
+    + sorted((ROOT / "scripts" / "ci").glob("*.sh"))
+    + sorted((ROOT / "extras" / "clients").glob("*.sh"))
+)
 PS1_SCRIPTS = sorted((ROOT / "scripts").glob("*.ps1"))
 PROD_PY = [
     ROOT / "bin" / "gts",
@@ -68,12 +73,12 @@ def check_invariants() -> list[tuple[str, str]]:
             if len(lines) > 1:
                 fail("INV-01", f"{rel(sh)}: duplicate shell function {fn}() at lines {lines}")
 
-    # INV-02: Every BASH_SOURCE[0] reference in shell scripts must guard unset stdin execution (:-$0).
-    bare_bs_re = re.compile(r"\$\{BASH_SOURCE\[0\]\}")
+    # INV-02: Every BASH_SOURCE reference in shell scripts must guard unset stdin execution (:-$0).
+    bare_bs_re = re.compile(r"\$BASH_SOURCE\b|\$\{BASH_SOURCE(?:\[(?:0|@|\*)\])?\}")
     for sh in SHELL_SCRIPTS:
         text = sh.read_text(encoding="utf-8")
         if bare_bs_re.search(text):
-            fail("INV-02", f"{rel(sh)}: bare ${{BASH_SOURCE[0]}} without :-$0 guard")
+            fail("INV-02", f"{rel(sh)}: bare BASH_SOURCE without :-$0 guard")
 
     # INV-03: No direct Node zlib zstdDecompressSync / createZstdDecompress outside lib/zstd.mjs.
     raw_zstd_re = re.compile(r"\b(?:zstdDecompressSync|createZstdDecompress)\b")
@@ -97,14 +102,36 @@ def check_invariants() -> list[tuple[str, str]]:
     if re.search(r"symbolic-ref['\",\s]+--short['\",\s]+HEAD", server_src):
         fail("INV-05", "lib/server.mjs: symbolic-ref --short HEAD risks same-name tag shadowing in read_file")
 
-    # INV-06: No quadratic BEGIN/END PRIVATE KEY dot-star-question regex in production code.
-    quad_pem_re = re.compile(r"-----BEGIN[^\n]*PRIVATE KEY[^\n]*\.\*\?-----END")
+    # INV-06: No quadratic BEGIN/END PRIVATE KEY lazy regex in production code, and linear runtime on unclosed BEGIN floods.
+    quad_pem_re = re.compile(r"-----BEGIN[^\n]*PRIVATE KEY[^\n]*(?:\.\*\?|\[\\s\\S\]\*\?|\[\\S\\s\]\*\?)-----END")
     self_path = pathlib.Path(__file__).resolve()
     for fp in PROD_PY + PROD_JS:
         if fp.resolve() == self_path:
             continue
         if quad_pem_re.search(fp.read_text(encoding="utf-8")):
-            fail("INV-06", f"{rel(fp)}: quadratic PRIVATE KEY.*?END regex (use linear-time block masker)")
+            fail("INV-06", f"{rel(fp)}: quadratic PRIVATE KEY.*?/[\\s\\S]*?END regex (use linear-time block masker)")
+    node_bin = shutil.which("node")
+    if node_bin:
+        pem_probe = subprocess.run(
+            [
+                node_bin,
+                "--input-type=module",
+                "-e",
+                (
+                    "import { performance } from 'node:perf_hooks'; "
+                    "import { redactSecrets } from './lib/security.mjs'; "
+                    "const s = ('-----BEGIN ' + 'PRIVATE KEY-----\\n').repeat(1500); "
+                    "const t0 = performance.now(); redactSecrets(s); const dt = performance.now() - t0; "
+                    "if (dt > 120) { console.error('slow_pem_ms=' + dt.toFixed(1)); process.exit(1); }"
+                ),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if pem_probe.returncode != 0:
+            fail("INV-06", f"lib/security.mjs: redactSecrets quadratic on unclosed BEGIN flood ({pem_probe.stderr.strip()})")
 
     # INV-07: lib/indexer.py sqlite3.connect safety & busy_timeout before _require_current_index in search_fts.
     indexer_src = (ROOT / "lib" / "indexer.py").read_text(encoding="utf-8")
@@ -242,22 +269,49 @@ def check_invariants() -> list[tuple[str, str]]:
                 fail("INV-16", "scripts/doctor-mcp.ps1: embedded Python SQLite check must reconfigure UTF-8 stdio")
     if re.search(r"Python3\\d\+\$/i\.test\([\s\S]{0,120}?\.sort\(\)\s*\.reverse\(\)", server_src):
         fail("INV-16", "lib/server.mjs: Windows Python3xx discovery must sort numerically, not lexicographically")
+    doc_sh_txt = (ROOT / "scripts" / "doctor-mcp.sh").read_text(encoding="utf-8")
+    if "reconfigure(" not in doc_sh_txt:
+        fail("INV-16", "scripts/doctor-mcp.sh: embedded Python SQLite check must reconfigure UTF-8 stdio")
     for py in PROD_PY:
         py_txt = py.read_text(encoding="utf-8")
         if ("__main__" in py_txt or py.name == "gts") and ("_force_utf8_stdio" not in py_txt and "reconfigure(" not in py_txt):
             fail("INV-16", f"{rel(py)}: runnable Python entrypoint missing UTF-8 stdio reconfigure()")
 
-    # INV-17: Ubuntu 20.04 (Python 3.8 git-minimum CI) runtime paths must not use Python 3.9+ removeprefix/removesuffix.
+    # INV-17: Direct-checkout scripts exercised by the Ubuntu 20.04 Git-2.25 minimum-dependency CI job
+    # (note: packaged pip distribution intentionally requires Python >= 3.10 per pyproject.toml & docs)
+    # must not use Python 3.9+ removeprefix/removesuffix or unguarded PEP 604 `X | Y` annotations.
     py38_runtime = (
         ROOT / "bin" / "gts",
+        ROOT / "gts_cli.py",
         ROOT / "lib" / "indexer.py",
         ROOT / "lib" / "config.py",
         ROOT / "lib" / "mirror_state.py",
+        *sorted((ROOT / "scripts").glob("*.py")),
         ROOT / "scripts" / "doctor-mcp.sh",
     )
     for fp in py38_runtime:
-        if re.search(r"\.(?:removeprefix|removesuffix)\(", fp.read_text(encoding="utf-8")):
+        src_txt = fp.read_text(encoding="utf-8")
+        if re.search(r"\.(?:removeprefix|removesuffix)\(", src_txt):
             fail("INV-17", f"{rel(fp)}: Python 3.9+ removeprefix/removesuffix breaks Ubuntu 20.04 Python 3.8 baseline CI")
+        if fp.suffix == ".py" or fp.name == "gts":
+            tree = ast.parse(src_txt, filename=rel(fp))
+            has_future_ann = any(
+                isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+                for n in tree.body
+            )
+            if not has_future_ann:
+                for node in ast.walk(tree):
+                    anns = []
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        anns.extend([a.annotation for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs) if a.annotation])
+                        if node.returns:
+                            anns.append(node.returns)
+                    elif isinstance(node, ast.AnnAssign) and node.annotation:
+                        anns.append(node.annotation)
+                    for ann in anns:
+                        if any(isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr) for sub in ast.walk(ann)):
+                            fail("INV-17", f"{rel(fp)}: PEP 604 union annotation without __future__.annotations breaks Python 3.8")
+                            break
 
     # INV-18: Every shell script that traps EXIT for temp/lock cleanup must also trap INT and TERM.
     for sh in SHELL_SCRIPTS:
@@ -272,7 +326,7 @@ def check_invariants() -> list[tuple[str, str]]:
         fail("INV-19", "lib/indexer.py: unable to locate _build_index_locked()")
     elif "DELETE FROM file_blobs" in build_locked_m.group(0):
         fail("INV-19", "lib/indexer.py: _build_index_locked() must not wipe file_blobs before per-repo reconciliation")
-    if "policy_fp TEXT" not in indexer_src or "index_exts_fp" in build_locked_m.group(0) if build_locked_m else True:
+    if "policy_fp TEXT" not in indexer_src or (not build_locked_m or "index_exts_fp" in build_locked_m.group(0)):
         fail("INV-19", "lib/indexer.py: repo_heads must persist per-repo policy_fp instead of DB-global index_meta fingerprints")
 
     # INV-20 (GS204-#3): sync.sh and import-local.sh pass exact --only-repos to lib/indexer.py on targeted/imported runs.
@@ -297,12 +351,21 @@ def check_invariants() -> list[tuple[str, str]]:
         not ro_helper_m
         or "PRAGMA schema_version" not in ro_helper_m.group(0)
         or "?immutable=1" not in ro_helper_m.group(0)
+        or '"locked"' not in ro_helper_m.group(0)
     ):
-        fail("INV-22", "lib/indexer.py: _connect_readonly_db() must eagerly probe PRAGMA schema_version and fall back to ?immutable=1")
+        fail("INV-22", "lib/indexer.py: _connect_readonly_db() must eagerly probe PRAGMA schema_version, guard locked DBs, and fall back to ?immutable=1")
     for fn_name in ("get_repos_metadata", "search_fts", "get_stats", "run_doctor"):
         m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
         if not m or "get_db_path(mirror_root, create_dir=False)" not in m.group(0) or "_connect_readonly_db(" not in m.group(0):
             fail("INV-22", f"lib/indexer.py: {fn_name}() must use get_db_path(..., create_dir=False) and _connect_readonly_db()")
+    for fn_name in ("_existing_index_is_usable", "inspect_dsh_sessions_health"):
+        m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
+        if not m or "_connect_readonly_db(" not in m.group(0):
+            fail("INV-22", f"lib/indexer.py: {fn_name}() must open SQLite via _connect_readonly_db()")
+    for helper_rel in ("scripts/doctor-mcp.sh", "scripts/doctor-mcp.ps1"):
+        htxt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
+        if "locked" not in htxt or "?immutable=1" not in htxt:
+            fail("INV-22", f"{helper_rel}: _open_ro() must re-raise locked/busy errors before ?immutable=1 fallback")
 
     return failures
 

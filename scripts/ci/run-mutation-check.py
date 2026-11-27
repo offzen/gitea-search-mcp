@@ -317,6 +317,30 @@ MUTANTS: tuple[Mutant, ...] = (
         test_cmd=("node", "--test", "--test-name-pattern=GS204 #6", "test/gs204-audit.test.mjs"),
         description="Weaken FTS bounded OR fallback threshold from >=2 matched terms to >=1",
     ),
+    Mutant(
+        id="RC2-M01",
+        rel_path="lib/security.mjs",
+        target="      curLine = e.line;\n      curCol = e.end;",
+        replacement="      curLine = e.line + 1;\n      curCol = 0;",
+        test_cmd=("node", "--test", "--test-name-pattern=Multi-dim v2.0.4 RC2", "test/gs204-audit.test.mjs"),
+        description="Skip second PEM BEGIN marker sharing a line with previous END marker",
+    ),
+    Mutant(
+        id="RC2-M02",
+        rel_path="lib/security.mjs",
+        target="  if (trimmedCtrl.includes('\\\\')) {\n    const posixView = trimmedCtrl.replace(/^\\/+/, '').replace(/\\/+$/, '');\n    if (isSensitiveNormalizedView(posixView)) return true;\n  }",
+        replacement="  if (false && trimmedCtrl.includes('\\\\')) {\n    return true;\n  }",
+        test_cmd=("node", "--test", "--test-name-pattern=Multi-dim v2.0.4 RC2", "test/gs204-audit.test.mjs"),
+        description="Drop POSIX literal-backslash sensitive-path denylist view (.env.prod\\notes.md)",
+    ),
+    Mutant(
+        id="RC2-M03",
+        rel_path="lib/indexer.py",
+        target="        if tok == \"*\" and merged and not merged[-1].endswith(\"*\"):\n            merged[-1] = merged[-1] + \"*\"",
+        replacement="        if False:\n            pass",
+        test_cmd=("node", "--test", "--test-name-pattern=GS204 #6|Multi-dim v2.0.4 RC2", "test/gs204-audit.test.mjs"),
+        description="Break standalone '*' prefix reattachment after jieba tokenization",
+    ),
 )
 
 
@@ -351,7 +375,7 @@ def run_mutant(sandbox: Path, mutant: Mutant, timeout_s: int) -> tuple[str, floa
             )
             status = "KILLED" if proc.returncode != 0 else "SURVIVED"
         except subprocess.TimeoutExpired:
-            status = "KILLED(timeout)"
+            status = "TIMEOUT"
     finally:
         fp.write_text(original, encoding="utf-8")
     return status, time.monotonic() - t0
@@ -373,13 +397,38 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="gts-mutation-") as td:
         sandbox = Path(td) / "repo"
         copy_repo_sandbox(sandbox)
+        # Verify unmutated baseline passes every distinct test_cmd under the exact same timeout budget.
+        seen_cmds: list[tuple[str, ...]] = []
+        for m in selected:
+            if m.test_cmd not in seen_cmds:
+                seen_cmds.append(m.test_cmd)
+        for cmd in seen_cmds:
+            try:
+                base_proc = subprocess.run(
+                    list(cmd),
+                    cwd=sandbox,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=args.timeout,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"MUTATION_BASELINE_TIMEOUT ({args.timeout}s): {' '.join(cmd)}", file=sys.stderr)
+                return 2
+            if base_proc.returncode != 0:
+                print(
+                    f"MUTATION_BASELINE_FAILED (rc={base_proc.returncode}): {' '.join(cmd)}\n"
+                    f"{(base_proc.stdout or '')[-600:]}\n{(base_proc.stderr or '')[-600:]}",
+                    file=sys.stderr,
+                )
+                return 2
         killed = 0
         survived: list[Mutant] = []
         invalid: list[Mutant] = []
         for m in selected:
             status, elapsed = run_mutant(sandbox, m, args.timeout)
             print(f"[{m.id:6s}] {status:15s} ({elapsed:4.1f}s) {m.rel_path}: {m.description}")
-            if status.startswith("KILLED"):
+            if status == "KILLED":
                 killed += 1
             elif status == "SURVIVED":
                 survived.append(m)

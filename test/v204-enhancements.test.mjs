@@ -116,7 +116,8 @@ test('v2.0.4 A3/A4/B2/C1/C4/A1/C3: FTS fallback, .env.example, GITEA_INDEX_EXTS/
     ...(IS_WIN ? {} : { GITEA_SEARCH_CLI: path.join(ROOT, 'bin', 'gts') }),
   });
 
-  runGit(['init', '-q', '-b', 'main', work], env);
+  runGit(['init', '-q', work], env);
+  runGit(['-C', work, 'symbolic-ref', 'HEAD', 'refs/heads/main'], env);
   fs.mkdirSync(path.join(work, '复盘'), { recursive: true });
   fs.writeFileSync(path.join(work, '.env'), 'REAL_ENV_SECRET=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n');
   fs.writeFileSync(path.join(work, '.env.example'), 'PORT=8080\nTEMPLATE_CONFIG_KEY=demo_placeholder\n');
@@ -235,7 +236,8 @@ test('v2.0.4 A2/B3/E/Extras: multi-owner sync.sh, targeted sync_mirror(repo), im
   const env = cleanEnv(home, { GITEA_ALLOW_NO_JIEBA: '1' });
   for (const [src, marker] of [[srcA, 'AlphaMultiOwnerToken'], [srcB, 'BetaMultiOwnerToken']]) {
     fs.mkdirSync(src);
-    runGit(['init', '-q', '-b', 'main', src], env);
+    runGit(['init', '-q', src], env);
+    runGit(['-C', src, 'symbolic-ref', 'HEAD', 'refs/heads/main'], env);
     fs.writeFileSync(path.join(src, 'README.md'), `# Repo\n${marker}\n`);
     runGit(['-C', src, 'add', '.'], env);
     runGit(['-C', src, 'commit', '-q', '-m', 'init'], env);

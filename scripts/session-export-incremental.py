@@ -55,15 +55,16 @@ try:
 except ImportError:
     _indexer = None
 
-_SECRET_KEYS = (r'(?:[A-Za-z0-9]+[_-])*'
+_SECRET_KEYS = (r'(?:[A-Za-z0-9]+[_-]+)*'
                 r'(?:api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|'
                 r'auth[_-]?token|access[_-]?token|refresh[_-]?token|bearer[_-]?token|passphrase|passwd|password|pass|pwd|token|secret)')
 
 REDACT = [
-    # 2.0.3 / 2.0.4 SA-02：引号包裹的 JSON / YAML 与带前缀配置键（如 MYSQL_ROOT_PASSWORD、AWS_SECRET_ACCESS_KEY）。
-    (r'(?i)(?<![A-Za-z0-9])(["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)(["\'])(?:\\.|(?!\2).)*\2', r'\1\2[REDACTED]\2'),
-    (r'(?i)(?<![A-Za-z0-9])(' + _SECRET_KEYS + r')\s*[=:]\s*([^\s"\'`,;<>}{()[\]\\]{6,})', r'\1=[REDACTED]'),
-    (r'(?i)Authorization:\s*(Bearer|token|Basic)\s+\S+', r'Authorization: \1 [REDACTED]'),
+    # 2.0.3 / 2.0.4 SA-02 + F-01/F-05：引号包裹的 JSON / YAML 与带前缀配置键（如 MYSQL_ROOT_PASSWORD、AWS_SECRET_ACCESS_KEY）。
+    (r'(?i)(?<![A-Za-z0-9_-])([_-]*["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)(")(?:\\.|[^"\\\r\n])*"', r'\1\2[REDACTED]\2'),
+    (r'(?i)(?<![A-Za-z0-9_-])([_-]*["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)(\')(?:\\.|[^\'\\\r\n])*\'', r'\1\2[REDACTED]\2'),
+    (r'(?i)(?<![A-Za-z0-9_-])([_-]*["\']?' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)([^\s"\'`,;<>}{()[\]\\]{8,})', r'\1[REDACTED]'),
+    (r'(?i)(Authorization\s*:\s*(?:Bearer|token|Basic)\s+)\S+', r'\1[REDACTED]'),
     (r'(?i)([\w./-]*)\.admin-token', r'\1/[ADMIN_TOKEN]'),
     (r'token=[A-Za-z0-9_-]{20,}', 'token=[REDACTED]'),
     # 2.0.4 SA-02：多行/未闭合/PGP 私钥块统一先由 O(n) 状态机 _mask_private_key_blocks 遮蔽（消除 O(n²) 贪婪回溯与未闭合泄漏）；
@@ -86,15 +87,28 @@ REDACT = [
     (r'(?i)(://[^/\s:@]+:)[^@\s/]+@', r'\1[REDACTED]@'),
 ]
 
-# 系统注入消息的 source.kind（不导正文，只留一行占位）
-INJECTION_KINDS = {
-    'runtime-context',
-    'agent-instructions',
-    'skill-catalog',
-    'system',
-}
 
-STATE_NAME = '.export-state.json'
+def _unwrap_pem_fallback_line(line):
+    s = (line or '').strip()
+    if not s or re.match(r'^#{2,}\s', s):
+        return s
+    s = re.sub(r'^(?:(?://|/\*|#|\*|--|;|>|-\s+)\s*)+', '', s)
+    end_idx = len(s)
+    while end_idx > 0:
+        if end_idx >= 2 and s[end_idx - 2:end_idx] == '*/':
+            end_idx -= 2
+        elif s[end_idx - 1] in ',;+\\':
+            end_idx -= 1
+        else:
+            break
+    if end_idx != len(s):
+        s = s[:end_idx]
+    s = s.rstrip()
+    s = re.sub(r'^(?:(?:const|let|var)\s+)?[A-Za-z0-9_.]+\s*(?:\+?=|\()\s*', '', s)
+    s = re.sub(r"^['\"`]", '', s)
+    s = re.sub(r"(?:\\r)?\\n['\"`)]?$", '', s)
+    s = re.sub(r"['\"`)]$", '', s)
+    return s.strip()
 
 
 def _mask_pem_linear_fallback(raw):
@@ -105,7 +119,7 @@ def _mask_pem_linear_fallback(raw):
     begin_re = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----')
     end_re = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----')
     line_re = re.compile(r'[^\n]*\n?')
-    body_re = re.compile(r'^(?:[A-Za-z0-9+/]{4,}={0,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset)\s*:.*)$', re.I)
+    body_re = re.compile(r'^(?:[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{4,}={1,2}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Comment|Version|Hash|Charset)\s*:.*)$', re.I)
     end_spans = [(m.start(), m.end()) for m in end_re.finditer(raw)]
     end_starts = [a for a, _ in end_spans]
     out, pos = [], 0
@@ -125,7 +139,7 @@ def _mask_pem_linear_fallback(raw):
                 if not lm.group(0):
                     break
                 stripped = lm.group(0).strip()
-                if stripped and not body_re.match(stripped.strip('"\'` ,;+\\')):
+                if stripped and not body_re.match(_unwrap_pem_fallback_line(stripped)):
                     break
                 end = lm.end()
         out.append(raw[pos:start])
@@ -139,15 +153,22 @@ def _mask_pem_linear_fallback(raw):
 
 def redact(text):
     if _indexer and hasattr(_indexer, '_mask_private_key_blocks'):
-        # 始终启用脱敏（导出落盘提交到 Git，不受检索侧 GITEA_REDACT_SECRETS=0 影响）。
+        # 始终启用脱敏（导出落盘提交到 Git，不受检索侧 GITEA_REDACT_SECRETS=0 影响），
+        # 并复用 lib/indexer.py 的完整单行豁免（路径/占位符/函数调用）规则后再跑会话补充规则。
         prev = os.environ.get('GITEA_REDACT_SECRETS')
+        forced = prev is not None and prev.strip().lower() in ('0', 'false', 'off', 'no', 'none')
         try:
-            if prev is not None and prev.strip().lower() in ('0', 'false', 'off', 'no', 'none'):
-                text = _mask_pem_linear_fallback(text)
-            else:
+            if forced:
+                os.environ['GITEA_REDACT_SECRETS'] = '1'
+            try:
                 text = _indexer._mask_private_key_blocks(text)
-        except Exception:
-            text = _mask_pem_linear_fallback(text)
+                if hasattr(_indexer, '_redact_single_line_secrets'):
+                    text, _, _ = _indexer._redact_single_line_secrets(text)
+            except Exception:
+                text = _mask_pem_linear_fallback(text)
+        finally:
+            if forced:
+                os.environ['GITEA_REDACT_SECRETS'] = prev
     else:
         text = _mask_pem_linear_fallback(text)
     for pat, repl in REDACT:
@@ -163,7 +184,7 @@ def decomp(path):
     """
     try:
         out = subprocess.check_output(
-            ['zstd', '-dc', '--', path], stderr=subprocess.DEVNULL
+            ['zstd', '-dc', '--', path], stderr=subprocess.DEVNULL, timeout=60
         ).decode('utf-8', 'replace')
     except Exception:
         return None
@@ -195,12 +216,35 @@ def is_active(sdir):
 
     DSH 结束会话后可能保留 session.lock 文件，若仅判 `os.path.exists(session.lock)`
     会将已结束会话的陈旧锁文件误判为「活跃」导致跳过导出。
-    正确判据 = 锁文件是否真被进程持有（flock 拿不到才算活跃）：用 LOCK_EX|LOCK_NB
-    试获取，成功即陈旧（顺手 LOCK_UN 释放，不改变文件），EWOULDBLOCK 才是真活跃。
+    正确判据 = 锁文件是否真被进程持有（POSIX flock / Windows msvcrt.locking 非阻塞试获取）。
     """
     lock = os.path.join(sdir, 'session.lock')
     if not os.path.exists(lock):
         return False
+    if os.name == 'nt':
+        try:
+            import msvcrt
+        except ImportError:
+            return True
+        try:
+            fh = open(lock, 'r+b')
+        except OSError:
+            return False
+        try:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            else:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                return False
+        finally:
+            fh.close()
     try:
         import fcntl
     except ImportError:            # 非 POSIX：退回旧行为（保守）

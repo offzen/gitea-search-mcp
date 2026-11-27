@@ -17,10 +17,15 @@ while (($#)); do
     *) usage >&2; exit 2 ;;
   esac
 done
-GTS="${GITEA_SEARCH_CLI:-${GTS_BIN:-$(command -v gts || true)}}"
+EXPLICIT_CLI="${GITEA_SEARCH_CLI:-${GTS_BIN:-}}"
+GTS="${EXPLICIT_CLI:-$(command -v gts || true)}"
 if [[ -z "$GTS" ]]; then GTS="$ROOT_DIR/bin/gts"; fi
-export GITEA_SEARCH_CLI="$GTS"
-export GTS_BIN="$GTS"
+# shellcheck disable=SC2088
+if [[ "$GTS" == "~" ]]; then GTS="$HOME"; elif [[ "$GTS" == "~/"* ]]; then GTS="$HOME/${GTS:2}"; fi
+if [[ -n "$EXPLICIT_CLI" ]] || [[ -x "$GTS" ]]; then
+  export GITEA_SEARCH_CLI="$GTS"
+  export GTS_BIN="$GTS"
+fi
 printf 'MCP bare tool names:\n  search_code\n  search_docs\n  read_file\n  list_repositories\n  sync_mirror\n'
 printf 'Legacy tool aliases accepted on tools/call: search_gitea*, search_gitorca*\n'
 printf 'Host naming examples (not guaranteed): mcp__gitea-search__search_code\n'
@@ -28,24 +33,63 @@ printf 'Checking standalone server; this does not verify host registration.\n'
 
 # Read-only SQLite FTS5 index PRAGMA user_version precheck (never mutates files).
 MIRROR_ROOT_CHECK="${GITEA_MIRROR_ROOT:-${GITEA_MIRROR_PATH:-${GITQ_MIRROR_ROOT:-}}}"
+# shellcheck disable=SC2088
+if [[ "$MIRROR_ROOT_CHECK" == "~" ]]; then
+  MIRROR_ROOT_CHECK="$HOME"
+elif [[ "$MIRROR_ROOT_CHECK" == "~/"* ]]; then
+  MIRROR_ROOT_CHECK="$HOME/${MIRROR_ROOT_CHECK:2}"
+fi
 if [[ -z "$MIRROR_ROOT_CHECK" ]] && [[ -x "$GTS" ]]; then
   MIRROR_ROOT_CHECK="$("$GTS" --show-effective-config 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("mirror_root",""))' 2>/dev/null || true)"
 fi
 if [[ -n "$MIRROR_ROOT_CHECK" ]] && [[ -f "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" ]]; then
   python3 - "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" <<'PY'
-import contextlib, pathlib, sqlite3, sys
-db_path = pathlib.Path(sys.argv[1]).resolve()
+import contextlib, os, pathlib, sqlite3, sys
+for _s in (sys.stdout, sys.stderr):
+    if _s is not None and hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+db_path = pathlib.Path(os.path.expanduser(sys.argv[1])).resolve()
 def _open_ro(p):
     u = p.as_uri()
+    wal = pathlib.Path(str(p) + "-wal")
+    shm = pathlib.Path(str(p) + "-shm")
+    try:
+        parent_ro = (os.stat(p.parent).st_mode & 0o222) == 0
+        ro_bits = (os.stat(p).st_mode & 0o222) == 0 or parent_ro
+        wal_nonempty = wal.is_file() and wal.stat().st_size > 0
+        shm_exists = shm.is_file()
+    except OSError:
+        parent_ro = False
+        ro_bits = False
+        wal_nonempty = False
+        shm_exists = False
+    is_root = getattr(os, "geteuid", lambda: -1)() == 0
+    if (ro_bits or not os.access(p.parent, os.W_OK) or not os.access(p, os.W_OK)) and not (
+        wal_nonempty and (shm_exists or not is_root or not parent_ro)
+    ):
+        c = sqlite3.connect(u + "?immutable=1", uri=True, timeout=2.0)
+        c.execute("PRAGMA schema_version").fetchone()
+        return c
     c = None
     try:
         c = sqlite3.connect(u + "?mode=ro", uri=True, timeout=2.0)
+        c.execute("PRAGMA busy_timeout=2000;")
         c.execute("PRAGMA schema_version").fetchone()
         return c
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
         if c is not None:
             c.close()
-        return sqlite3.connect(u + "?immutable=1", uri=True, timeout=2.0)
+        low = str(exc).lower()
+        if "locked" in low or "busy" in low:
+            raise
+        if "readonly" in low or "read-only" in low or "unable to open database file" in low:
+            imm = sqlite3.connect(u + "?immutable=1", uri=True, timeout=2.0)
+            imm.execute("PRAGMA schema_version").fetchone()
+            return imm
+        raise
 try:
     with contextlib.closing(_open_ro(db_path)) as con:
         version = int(con.execute("PRAGMA user_version").fetchone()[0])
@@ -53,10 +97,20 @@ try:
             has_docs = con.execute("SELECT 1 FROM docs_fts LIMIT 1").fetchone() is not None
         except sqlite3.OperationalError:
             has_docs = False
-    if version != 2 and has_docs:
+        inferred_v2 = False
+        if version == 0 and has_docs:
+            try:
+                rows = con.execute(
+                    "SELECT repo FROM doc_rowid UNION SELECT repo FROM file_blobs UNION SELECT repo FROM repo_heads"
+                ).fetchall()
+                inferred_v2 = bool(rows) and all("/" in (r[0] or "") for r in rows)
+            except sqlite3.OperationalError:
+                inferred_v2 = False
+    if version != 2 and has_docs and not inferred_v2:
         print(f"WARN: SQLite FTS5 index {db_path} has PRAGMA user_version={version} (expected 2); 需执行一次全量重建：gts --reindex --full")
     else:
-        print(f"SQLite FTS5 index identity: user_version={version} ({'OK' if version == 2 else 'empty'}) [{db_path}]")
+        state = "OK" if version == 2 else ("v2-inferred" if inferred_v2 else "empty")
+        print(f"SQLite FTS5 index identity: user_version={version} ({state}) [{db_path}]")
 except Exception as exc:
     print(f"WARN: unable to inspect SQLite FTS5 index {db_path} read-only: {exc}")
 PY

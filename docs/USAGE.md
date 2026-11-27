@@ -91,7 +91,7 @@
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `filter` | string | 仓库名称子串或通配符（如 `"acme/dsh-*"`）；省略则列出镜像库中所有仓库 |
-| `detail` | boolean | 默认为 `false`（仅列仓名以节省上下文）；设为 `true` 时直接从本地 SQLite 元数据读取每仓 `default_branch`、`head_sha`、`doc_count`（已索引文档数）、`last_indexed_at` 及全局 `stale` 状态（零 `git` 子进程开销） |
+| `detail` | boolean | 默认为 `false`（仅列仓名以节省上下文）；设为 `true` 时直接从本地 SQLite 元数据读取每仓 `default_branch`、`head_sha`、`doc_count`（已索引文档数）、`last_indexed_at`，并附带镜像级全局 `stale` 新鲜度状态（基于 `state/last_ok`，零 `git` 子进程开销） |
 
 适用于资产梳理、确认新建仓库是否已被同步、检查索引覆盖度，或在模糊记忆下进行仓库名称定位。
 
@@ -249,14 +249,14 @@ bin/gts --reindex
 | `-p` / `-m` | 切到路径模式 / 提交信息模式（默认内容模式） |
 | `-s` / `-w` / `-E` | 区分大小写 / 全词匹配 / 正则解释 pattern |
 | `-l` / `-c` | 只列命中文件 / 每仓命中数排行 |
-| `-r <repo>` / `-b <branch>` / `-A` | 限定仓（可重复、逗号分隔、支持 `*`）/ 限定分支 / 连 tags 一起搜 |
-| `-D` / `--kind` | 文档与会话 FTS5 检索 / 分区过滤 `doc,session,config,script` |
+| `-r <repo>` / `-b <branch>` / `--include-tags` / `-A` | 限定仓（可重复、逗号分隔、支持 `*`）/ 限定分支 / 搜索本地分支与标签 / 搜索全部 refs |
+| `-D` / `--kind` | 文档与会话 FTS5 检索 / 分区过滤 `doc,session,config,script,code` |
 | `--reindex [--full]` / `--fts-stats` / `--perf-stats` | 增量（或全量安全重建）建索引 / 索引统计 / 性能与 I/O 统计 |
 | `--doctor` / `--dsh-home` | 索引与宿主会话健康诊断 / 指定宿主 `.dsh` 目录 |
 | `--config` / `--mirror-root` / `--owners` / `--show-effective-config` | 显式配置覆盖与最终配置来源展示 |
 | `--read <path>` | 直接读取 `-r` 指定仓内的文件 |
 | `--sync` / `--sync-only` | 搜索前先增量同步镜像并更新索引 / 仅同步并刷新索引（`--sync-only --json` 供 `sync_mirror` 消费，含 `degraded`/`enum_source`；写操作） |
-| `--repos` | 只列出镜像里的仓 |
+| `--repos [--detail]` | 只列出镜像里的仓（加 `--detail` 输出每仓默认分支、HEAD 短 SHA、FTS 文档数、索引时间与镜像 `stale` 状态） |
 | `-n <N>` / `-j <N>` / `--json` | 最多输出行数（默认 200）/ 并发仓数（默认 8）/ JSON 输出 |
 
 ---

@@ -149,9 +149,10 @@ def _get_jieba():
     venv_cand = _env_with_legacy("GITEA_VENV_PATH", "GITQ_VENV_PATH")
     if venv_cand and os.path.isdir(venv_cand):
         import glob as _glob
-        for sp in _glob.glob(os.path.join(venv_cand, 'lib/python*/site-packages')):
-            if sp not in sys.path:
-                sys.path.append(sp)
+        for _pat in ('lib/python*/site-packages', 'Lib/site-packages'):
+            for sp in _glob.glob(os.path.join(venv_cand, _pat)):
+                if sp not in sys.path:
+                    sys.path.append(sp)
     try:
         import warnings
         with warnings.catch_warnings():
@@ -362,6 +363,30 @@ def _connect_readonly_db(db_path, timeout=2.0):
     """
     uri_base = Path(db_path).resolve().as_uri()
     busy_ms = max(1, int(float(timeout) * 1000))
+    parent = os.path.dirname(os.path.abspath(db_path)) or "."
+    wal_path = str(db_path) + "-wal"
+    shm_path = str(db_path) + "-shm"
+    try:
+        parent_ro = (os.stat(parent).st_mode & 0o222) == 0
+        ro_mode_bits = (os.stat(db_path).st_mode & 0o222) == 0 or parent_ro
+        wal_nonempty = os.path.isfile(wal_path) and os.path.getsize(wal_path) > 0
+        shm_exists = os.path.isfile(shm_path)
+    except OSError:
+        parent_ro = False
+        ro_mode_bits = False
+        wal_nonempty = False
+        shm_exists = False
+    is_root = getattr(os, "geteuid", lambda: -1)() == 0
+    if (ro_mode_bits or not os.access(parent, os.W_OK) or not os.access(db_path, os.W_OK)) and not (
+        wal_nonempty and (shm_exists or not is_root or not parent_ro)
+    ):
+        imm = sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
+        try:
+            imm.execute("PRAGMA schema_version;").fetchone()
+            return imm
+        except Exception:
+            imm.close()
+            raise
     conn = None
     try:
         conn = sqlite3.connect(f"{uri_base}?mode=ro", uri=True, timeout=timeout)
@@ -375,13 +400,13 @@ def _connect_readonly_db(db_path, timeout=2.0):
             except Exception:
                 pass
             conn = None
-        parent = os.path.dirname(os.path.abspath(db_path)) or "."
         err_low = str(exc).lower()
+        if "locked" in err_low or "busy" in err_low:
+            raise
         if (
-            not os.access(parent, os.W_OK)
-            or not os.access(db_path, os.W_OK)
-            or "readonly" in err_low
+            "readonly" in err_low
             or "read-only" in err_low
+            or "unable to open database file" in err_low
         ):
             imm = sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
             try:
@@ -611,6 +636,11 @@ def record_perf_event(mirror_root, judgment, quiet=False):
         parent_dir = os.path.dirname(os.path.abspath(log_path)) or "."
         if not os.path.isdir(parent_dir) or not os.access(parent_dir, os.W_OK):
             return judgment
+        if (os.stat(parent_dir).st_mode & 0o222) == 0:
+            return judgment
+        db_cand = get_db_path(mirror_root, create_dir=False)
+        if os.path.exists(db_cand) and (os.stat(db_cand).st_mode & 0o222) == 0:
+            return judgment
         line = json.dumps(judgment, ensure_ascii=False) + "\n"
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(line)
@@ -677,7 +707,7 @@ class IndexLock:
 
 
 INDEX_IDENTITY_VERSION = 2
-SENSITIVE_FILTER_VERSION = 1
+SENSITIVE_FILTER_VERSION = 2
 
 
 def _index_identity_version(conn):
@@ -695,14 +725,12 @@ def _compute_policy_fp(exts):
     session_pats, session_replace = _session_path_patterns()
     sess_obj = {"pats": session_pats, "replace": bool(session_replace)}
     sess_fp = json.dumps(sess_obj, ensure_ascii=False, sort_keys=True)
-    policy_fp = json.dumps(
-        {
-            "exts": sorted(exts),
-            "sess": sess_obj,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
+    fp_obj = {
+        "exts": sorted(exts),
+        "sess": sess_obj,
+        "v": 2,
+    }
+    policy_fp = json.dumps(fp_obj, ensure_ascii=False, sort_keys=True)
     return policy_fp, sess_fp
 
 
@@ -746,16 +774,7 @@ def init_db(conn, identity_version=INDEX_IDENTITY_VERSION):
         repo_head_cols = {r[1] for r in conn.execute("PRAGMA table_info(repo_heads)")}
         if "policy_fp" not in repo_head_cols:
             conn.execute("ALTER TABLE repo_heads ADD COLUMN policy_fp TEXT")
-            legacy_custom_fp = conn.execute(
-                "SELECT 1 FROM index_meta WHERE key IN ('index_exts_fp', 'session_paths_fp') LIMIT 1"
-            ).fetchone()
-            if legacy_custom_fp:
-                conn.execute("DELETE FROM index_meta WHERE key IN ('index_exts_fp', 'session_paths_fp')")
-            else:
-                conn.execute(
-                    "UPDATE repo_heads SET policy_fp = ? WHERE policy_fp IS NULL",
-                    (_default_policy_fp(),),
-                )
+            conn.execute("DELETE FROM index_meta WHERE key IN ('index_exts_fp', 'session_paths_fp')")
         # 2026-10-22 真实数据压测修复：FTS5 虚表没有 repo/ref/path 索引，
         # `DELETE ... WHERE repo/ref/path` 会全表扫描（每篇新文档都扫一遍全部 body，
         # 2.6 万文件单仓实测 O(n^2)：10 分钟才 1 万篇、300GB+ pread）。
@@ -829,19 +848,19 @@ def extract_title(path_str, content):
     return os.path.basename(path_str)
 
 
+_VALID_REPO_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
 def list_repos(mirror_dir):
     if not os.path.isdir(mirror_dir):
         return []
     repos = []
     for e in sorted(os.listdir(mirror_dir)):
         if e.endswith(".git") and os.path.isdir(os.path.join(mirror_dir, e)):
-            repos.append(e[:-4])
+            name = e[:-4]
+            if name not in ("", ".", "..") and _VALID_REPO_SEG_RE.fullmatch(name):
+                repos.append(name)
     return repos
-
-
-def get_head_ref(gitdir):
-    ref, _ = get_head_ref_and_sha(gitdir)
-    return ref
 
 
 def get_head_ref_and_sha(gitdir):
@@ -909,13 +928,17 @@ SENSITIVE_EXTS = {
     ".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".ppk", ".ovpn", ".token",
     ".tar", ".tgz", ".zip",
 }
-SAFE_TEMPLATE_SUFFIX_RE = re.compile(r"\.(?:example|sample|template|tpl|dist|schema\.json)$", re.I)
+SENSITIVE_OR_ARCHIVE_EXT_RE = re.compile(
+    r"\.(?:pem|key|p12|pfx|jks|kdbx|ppk|ovpn|token|tar|tar\.gz|tgz|tar\.bz2|tar\.zst|zip)\Z",
+    re.I,
+)
+SAFE_TEMPLATE_SUFFIX_RE = re.compile(r"\.(?:example|sample|template|tpl|dist|schema\.json)\Z", re.I)
 SENSITIVE_BASENAME_RE = re.compile(
-    r"^(?:\.env(?:\..+)?|id_(?:rsa|ed25519|ecdsa|dsa)|\.(?:netrc|npmrc|pypirc|git-credentials|sync-token|admin-token|credentials\.ya?ml)|admin-credentials\.txt|infisical\.(?:json|token)|auth\.json|credentials\.json|service[-_]?account.*\.json|\.(?:pgpass|htpasswd|dockercfg)|kubeconfig|.*\.tfstate(?:\.backup)?)$",
+    r"^(?:\.env(?:\.[\s\S]+)?|id_(?:rsa|ed25519|ecdsa|dsa)|\.(?:netrc|npmrc|pypirc|git-credentials|sync-token|admin-token|credentials\.ya?ml)|admin-credentials\.txt|infisical\.(?:json|token)|auth\.json|credentials\.json|service[-_]?account[\s\S]*\.json|\.(?:pgpass|htpasswd|dockercfg)|kubeconfig|[\s\S]*\.tfstate(?:\.backup)?)\Z",
     re.I,
 )
 # 路径感知条目：basename 太泛（credentials / config / config.json），必须连同父目录一起判断。
-SENSITIVE_PATH_RE = re.compile(r"(?:^|/)(?:\.aws/credentials|\.docker/config\.json|\.kube/config)$", re.I)
+SENSITIVE_PATH_RE = re.compile(r"(?:^|/)(?:\.aws/credentials|\.docker/config\.json|\.kube/config)\Z", re.I)
 
 
 def _sensitive_paths_enabled():
@@ -923,51 +946,98 @@ def _sensitive_paths_enabled():
     return flag not in ("0", "false", "off", "no", "none")
 
 
-def is_sensitive_path(fpath):
-    """Return True if path matches credential/archive denylist (default on; opt-out via GITEA_BLOCK_SENSITIVE_PATHS=0)."""
-    if not _sensitive_paths_enabled():
-        return False
-    base = os.path.basename((fpath or "").replace("\\", "/"))
+def _is_sensitive_normalized_view(norm_path):
+    base = norm_path.rsplit("/", 1)[-1] if "/" in norm_path else norm_path
     if not base:
         return False
-    lower = base.lower()
-    ext = os.path.splitext(lower)[1]
-    if ext in SENSITIVE_EXTS or lower.endswith((".tar.gz", ".tar.bz2", ".tar.zst")):
+    if SENSITIVE_OR_ARCHIVE_EXT_RE.search(base):
         return True
     if SAFE_TEMPLATE_SUFFIX_RE.search(base):
         return False
-    if SENSITIVE_PATH_RE.search((fpath or "").replace("\\", "/").lstrip("/")):
+    if SENSITIVE_PATH_RE.search(norm_path):
         return True
     return bool(SENSITIVE_BASENAME_RE.match(base))
 
 
-def _purge_sensitive_index_paths(conn):
+def is_sensitive_path(fpath):
+    """Return True if path matches credential/archive denylist (default on; opt-out via GITEA_BLOCK_SENSITIVE_PATHS=0)."""
+    if not _sensitive_paths_enabled():
+        return False
+    if not fpath or not isinstance(fpath, str):
+        return False
+    trimmed = re.sub(r"[\r\n\0]+\Z", "", fpath)
+    if not trimmed:
+        return False
+    norm = trimmed.replace("\\", "/").lstrip("/").rstrip("/")
+    if _is_sensitive_normalized_view(norm):
+        return True
+    if "\\" in trimmed:
+        posix_view = trimmed.lstrip("/").rstrip("/")
+        if _is_sensitive_normalized_view(posix_view):
+            return True
+    return False
+
+
+def _purge_sensitive_index_paths(conn, owners=None, only_set=None):
     key = "sensitive_filter_version"
     version = str(SENSITIVE_FILTER_VERSION)
+    owner_scope = {str(o) for o in owners if str(o)} if owners else None
+    only_lower = {item.lower() for item in only_set} if only_set else None
     current = conn.execute("SELECT value FROM index_meta WHERE key=?", (key,)).fetchone()
     with conn:
         if not _sensitive_paths_enabled():
             # A later enabled build must purge rows an opted-out build can add.
             if current:
                 conn.execute("DELETE FROM index_meta WHERE key=?", (key,))
+            if owner_scope:
+                for o in owner_scope:
+                    conn.execute("DELETE FROM index_meta WHERE key=?", (f"{key}:{o}",))
             return 0
-        if current == (version,):
+        if only_lower is not None:
+            if current == (version,):
+                return 0
+        elif owner_scope:
+            owner_keys_ok = all(
+                conn.execute("SELECT value FROM index_meta WHERE key=?", (f"{key}:{o}",)).fetchone() == (version,)
+                for o in owner_scope
+            )
+            if current == (version,) and owner_keys_ok:
+                return 0
+        elif current == (version,):
             return 0
+
+        def _in_scope(repo_id):
+            if only_lower is not None and repo_id.lower() not in only_lower:
+                return False
+            return owner_scope is None or repo_id.partition("/")[0] in owner_scope
+
         docs = [
             (repo, ref, path, rowid)
             for repo, ref, path, rowid in conn.execute("SELECT repo, ref, path, rowid FROM doc_rowid")
-            if is_sensitive_path(path)
+            if _in_scope(repo) and is_sensitive_path(path)
         ]
         blobs = [
             (repo, ref, path)
             for repo, ref, path in conn.execute("SELECT repo, ref, path FROM file_blobs")
-            if is_sensitive_path(path)
+            if _in_scope(repo) and is_sensitive_path(path)
         ]
         conn.executemany("DELETE FROM docs_fts WHERE rowid=?", ((rowid,) for _, _, _, rowid in docs))
         conn.executemany("DELETE FROM doc_rowid WHERE repo=? AND ref=? AND path=?",
                          ((repo, ref, path) for repo, ref, path, _ in docs))
         conn.executemany("DELETE FROM file_blobs WHERE repo=? AND ref=? AND path=?", blobs)
-        conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)", (key, version))
+        if only_lower is None:
+            if owner_scope:
+                for o in owner_scope:
+                    conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)", (f"{key}:{o}", version))
+                all_db_owners = {
+                    r[0].partition("/")[0]
+                    for r in conn.execute("SELECT DISTINCT repo FROM doc_rowid UNION SELECT DISTINCT repo FROM file_blobs")
+                    if "/" in (r[0] or "")
+                }
+                if all_db_owners.issubset(owner_scope):
+                    conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)", (key, version))
+            else:
+                conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)", (key, version))
     return len(docs)
 
 
@@ -1011,20 +1081,6 @@ def get_tree_entries(gitdir, ref, valid_exts):
             if ext in valid_exts:
                 entries[fpath] = blob_sha
     return entries
-
-
-def get_head_commit_sha(gitdir, ref):
-    """该 ref 上最后一次提交的 commit sha；失败返回 None。"""
-    try:
-        p = subprocess.run(
-            GN + [f"--git-dir={gitdir}", "rev-parse", "--verify", ref],
-            capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
-        if p.returncode == 0 and p.stdout.strip():
-            return p.stdout.strip()
-    except Exception:
-        pass
-    return None
 
 
 def get_head_commit_time(gitdir, ref):
@@ -1076,7 +1132,8 @@ class BlobReader:
                     self.p.stdout.read(int(parts[2]) + 1)
                 return None
             size = int(parts[2])
-            keep = min(size, MAX_FILE_BYTES)
+            inline_safe = MAX_FILE_BYTES + 16
+            keep = size if size <= inline_safe else (MAX_FILE_BYTES + 24)
             raw = self.p.stdout.read(keep)
             if len(raw) < keep:
                 return None
@@ -1091,8 +1148,9 @@ class BlobReader:
         except Exception:
             return None
 
-        if size > MAX_FILE_BYTES:
-            # 回退末尾可能被截断的不完整 UTF-8 多字节序列，防止凭空制造尾随 U+FFFD
+        if size > inline_safe:
+            # 回退末尾可能被截断的不完整 UTF-8 多字节序列，防止凭空制造尾随 U+FFFD；
+            # 截断后字节长度严格位于 (MAX_FILE_BYTES + 16, MAX_FILE_BYTES + 24]，与完整存储无交集。
             while raw and (raw[-1] & 0xC0) == 0x80:
                 raw = raw[:-1]
             if raw and raw[-1] >= 0xC0:
@@ -1121,26 +1179,6 @@ class BlobReader:
                 except Exception:
                     pass
         self.p = None
-
-
-def read_blob(gitdir, blob_sha):
-    """单 blob 读取（兼容入口；批量场景请用 BlobReader）。"""
-    try:
-        p = subprocess.run(
-            GN + [f"--git-dir={gitdir}", "cat-file", "-p", blob_sha],
-            capture_output=True, check=True
-        )
-        raw = p.stdout
-        if len(raw) > MAX_FILE_BYTES:
-            raw = raw[:MAX_FILE_BYTES]
-            # 回退末尾可能被截断的不完整 UTF-8 多字节序列，防止凭空制造尾随 U+FFFD
-            while raw and (raw[-1] & 0xC0) == 0x80:
-                raw = raw[:-1]
-            if raw and raw[-1] >= 0xC0:
-                raw = raw[:-1]
-        return raw.decode("utf-8", "replace")
-    except Exception:
-        return None
 
 
 def _extract_sess_fp_from_policy(raw_policy_fp):
@@ -1173,8 +1211,11 @@ def index_repo(conn, gitdir, repo_id, exts, verbose=False, force=False, policy_f
                 f"INDEX_READ_FAILED: no resolvable branch repo={repo} (refs exist but HEAD/main/master "
                 f"and every local branch are unresolvable)"
             )
-        # 零 ref ⇒ 仓库确实为空：清掉可能残留的旧索引行，其余照常。
-        had_rows = conn.execute("SELECT 1 FROM doc_rowid WHERE repo=? LIMIT 1", (repo,)).fetchone()
+        # 零 ref ⇒ 仓库确实为空：清掉可能残留的旧索引行（含仅记录了 repo_heads 的纯代码仓），其余照常。
+        had_rows = conn.execute(
+            "SELECT 1 FROM doc_rowid WHERE repo=? UNION SELECT 1 FROM file_blobs WHERE repo=? UNION SELECT 1 FROM repo_heads WHERE repo=? LIMIT 1",
+            (repo, repo, repo),
+        ).fetchone()
         if had_rows:
             _delete_indexed_repo(conn, repo)
             conn.commit()
@@ -1372,54 +1413,54 @@ def _match_repo_any(repo_id, pats):
     return False
 
 
-def _repo_pattern_to_sql_like(pattern):
-    """把 repo glob 转成带反斜杠转义的 SQL LIKE；字面 %/_ 不得扩大范围。"""
-    parts = []
-    for ch in pattern:
-        if ch == "\\":
-            parts.append("\\\\")
-        elif ch == "%":
-            parts.append("\\%")
-        elif ch == "_":
-            parts.append("\\_")
-        elif ch == "*":
-            parts.append("%")
-        elif ch == "?":
-            parts.append("_")
+def _tokenize_fts_query_terms(raw_query, split_hyphens=False):
+    """Tokenize query while preserving exact word* prefix attachment across jieba splits."""
+    q = (raw_query or "").strip()
+    if not q:
+        return []
+    raw_tokens = pretokenize(q).split()
+    merged = []
+    for tok in raw_tokens:
+        if tok == "*" and merged and not merged[-1].endswith("*"):
+            merged[-1] = merged[-1] + "*"
         else:
-            parts.append(ch)
-    return "".join(parts)
+            merged.append(tok)
+    out = []
+    for tok in merged:
+        trailing_star = tok.endswith("*")
+        if trailing_star:
+            tok = tok.rstrip("*")
+        tok = tok.strip(",.;:!?()[]{}")
+        if not tok:
+            continue
+        if split_hyphens and "-" in tok and all(ord(ch) < 128 for ch in tok):
+            subs = [s for s in tok.split("-") if s and any(ch.isalnum() for ch in s)]
+            for idx, sub in enumerate(subs):
+                out.append((sub, trailing_star and idx == len(subs) - 1))
+            continue
+        if not any(ch.isalnum() for ch in tok):
+            continue
+        out.append((tok, trailing_star))
+    return out
 
 
 def build_fts_query(raw_query):
     """
     将用户输入转化为安全的 FTS5 MATCH 表达式与用于摘要高亮的词项列表：
     1. 过滤掉分词后纯标点/连字符 token（避免 `docker-compose` 变成 `docker AND - AND compose` 抛语法错）；
-    2. 保留末尾带 `*` 的前缀通配语义（如 `dock*` -> `"dock"*`）；
+    2. 保留末尾带 `*` 的前缀通配语义（如 `dock*` -> `"dock"*`），且绝不因后续词含子串而误把精确词升格为前缀；
     3. 对每个词项使用双引号包裹（避免 `AND/OR/NOT` 保留字或特殊字符导致语法异常）。
     """
     q = (raw_query or "").strip()
     if not q:
         return '""', []
 
-    # 识别形如 word* 的前缀查询词
-    prefix_words = set(re.findall(r'([A-Za-z0-9_\u4e00-\u9fff]+)\*', q))
-    raw_tokens = pretokenize(q).split()
     clean_tokens = []
     fts_parts = []
-    for tok in raw_tokens:
-        trailing_star = tok.endswith("*")
-        if trailing_star:
-            tok = tok.rstrip("*")
-        # 仅保留含字母/数字/中日韩文字的词项，剔除孤立的 `_` `-` `.` `/` `:` `*` 等纯符号（FTS5 unicode61 将 `_` 视为分隔符）
-        if not re.search(r'[A-Za-z0-9\u4e00-\u9fff]', tok):
-            continue
+    for tok, is_prefix in _tokenize_fts_query_terms(q, split_hyphens=False):
         clean_tokens.append(tok)
         esc = tok.replace('"', '""')
-        if trailing_star or (tok in prefix_words and q.endswith(tok + "*")) or (tok + "*") in q:
-            fts_parts.append(f'"{esc}"*')
-        else:
-            fts_parts.append(f'"{esc}"')
+        fts_parts.append(f'"{esc}"*' if is_prefix else f'"{esc}"')
 
     if not fts_parts:
         esc = q.replace('"', '""')
@@ -1429,29 +1470,26 @@ def build_fts_query(raw_query):
 
 
 def _extract_fts_or_parts(raw_query):
-    """为长多词查询构造有界 OR 回退表达式（剔除纯语气虚词，保留核心技术词项）。"""
+    """为长多词查询构造有界 OR 回退表达式（剔除纯语气虚词，保留核心技术词项，对齐有无 jieba 连字符语义）。"""
     q = (raw_query or "").strip()
     if not q:
         return None, [], []
-    prefix_words = set(re.findall(r'([A-Za-z0-9_\u4e00-\u9fff]+)\*', q))
-    raw_tokens = pretokenize(q).split()
     or_parts = []
     core_tokens = []
     seen = set()
-    for tok in raw_tokens:
-        trailing_star = tok.endswith("*")
-        if trailing_star:
-            tok = tok.rstrip("*")
-        if not re.search(r'[A-Za-z0-9\u4e00-\u9fff]', tok):
-            continue
+    seen_prefixes = []
+    for tok, is_prefix in _tokenize_fts_query_terms(q, split_hyphens=True):
         if tok in FTS_FALLBACK_STOPWORDS:
             continue
         low = tok.lower()
-        if low in seen:
+        if low in seen or any(low.startswith(p) for p in seen_prefixes):
+            continue
+        if is_prefix and any(existing.startswith(low) for existing in seen):
             continue
         seen.add(low)
+        if is_prefix:
+            seen_prefixes.append(low)
         esc = tok.replace('"', '""')
-        is_prefix = trailing_star or (tok in prefix_words and q.endswith(tok + "*")) or ((tok + "*") in q)
         or_parts.append(f'"{esc}"*' if is_prefix else f'"{esc}"')
         core_tokens.append(tok)
     if len(or_parts) < 3:
@@ -1512,15 +1550,27 @@ def _prune_vanished_repos(conn, mirror_root, owners, seen_repo_ids, verbose=Fals
 
 
 def _parse_exact_repo_set(only_repos):
-    """Parse exact canonical owner/repo identities (no substring or glob expansion)."""
-    if not only_repos:
+    """Parse exact canonical owner/repo identities (no substring or glob expansion).
+
+    When --only-repos is explicitly supplied (not None), fail closed if it resolves
+    to zero valid owner/repo identities instead of silently falling back to an unrestricted scan/prune.
+    """
+    if only_repos is None:
         return set()
     items = only_repos.split(",") if isinstance(only_repos, str) else list(only_repos)
     out = set()
     for raw_item in items:
         s = _normalize_repo_pattern(str(raw_item))
-        if s and "/" in s:
-            out.add(s)
+        if not s:
+            continue
+        parts = s.split("/")
+        if len(parts) != 2 or any(
+            not p or p in (".", "..") or not _VALID_REPO_SEG_RE.fullmatch(p) for p in parts
+        ):
+            raise ValueError(f"CONFIG_ERROR: --only-repos requires canonical owner/repo entries, got {raw_item!r}")
+        out.add(f"{parts[0]}/{parts[1]}")
+    if not out:
+        raise ValueError("CONFIG_ERROR: --only-repos must contain at least one valid owner/repo")
     return out
 
 
@@ -1535,9 +1585,10 @@ def _prune_excluded_repos(conn, owners, exclude_pats, verbose=False, only_set=No
             "SELECT repo FROM doc_rowid UNION SELECT repo FROM file_blobs UNION SELECT repo FROM repo_heads"
         )
     }
+    only_lower = {item.lower() for item in only_set} if only_set is not None else None
     pruned_repos = pruned_docs = 0
     for repo_id in sorted(indexed):
-        if only_set is not None and repo_id not in only_set:
+        if only_set is not None and repo_id not in only_set and repo_id.lower() not in only_lower:
             continue
         owner, sep, _name = repo_id.partition("/")
         if not sep or owner not in owner_scope or not _match_repo_any(repo_id, exclude_pats):
@@ -1582,11 +1633,19 @@ def _is_sqlite_locked_error(exc):
     return isinstance(exc, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
 
 
+def _is_sqlite_corrupt_error(exc):
+    msg = str(exc).lower()
+    return isinstance(exc, sqlite3.DatabaseError) and (
+        "malformed" in msg or "not a database" in msg or "corrupt" in msg
+    )
+
+
 def _retain_other_owners(conn, db_path, owners):
     """Seed a fresh schema with the rows outside the requested rebuild scope.
 
-    Returns True when the existing database is corrupt/unreadable so publish
-    can recover via clean file replacement instead of failing in backup().
+    Returns True only when the existing database is genuinely corrupt so publish
+    can recover via clean file replacement; non-corruption read/permission errors
+    abort the rebuild to prevent silently discarding other owners' rows.
     """
     if not os.path.isfile(db_path):
         return False
@@ -1620,6 +1679,10 @@ def _retain_other_owners(conn, db_path, owners):
         if _is_sqlite_locked_error(exc):
             raise IndexReadError(
                 f"INDEX_LOCKED: 现有索引正被占用，无法保留其他 owner 行，已放弃全量重建: {exc}"
+            ) from exc
+        if not _is_sqlite_corrupt_error(exc):
+            raise IndexReadError(
+                f"INDEX_RETENTION_FAILED: 无法安全读取现有索引以保留其他 owner 行，已放弃全量重建: {exc}"
             ) from exc
         with contextlib.suppress(sqlite3.Error):
             conn.rollback()
@@ -1725,7 +1788,7 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
     total_mod = 0
     only_set = _parse_exact_repo_set(only_repos)
     only_owners = {r.partition("/")[0] for r in only_set} if only_set else None
-    total_del = 0 if only_set else _purge_sensitive_index_paths(conn)
+    total_del = _purge_sensitive_index_paths(conn, owners=owners, only_set=only_set or None)
     policy_fp, sess_fp = _compute_policy_fp(exts)
     total_same = 0
     total_repos_scanned = 0
@@ -1764,7 +1827,14 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
             else:
                 repos = all_r
             if skip_set:
-                repos = [r for r in repos if f"{owner}/{r}" not in skip_set and r not in skip_set]
+                skip_lower = {item.lower() for item in skip_set}
+                repos = [
+                    r for r in repos
+                    if f"{owner}/{r}" not in skip_set
+                    and r not in skip_set
+                    and f"{owner}/{r}".lower() not in skip_lower
+                    and r.lower() not in skip_lower
+                ]
 
             total_repos_scanned += len(repos)
             for r in repos:
@@ -1860,6 +1930,10 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
                         raise IndexReadError(
                             f"INDEX_PUBLISH_LOCKED: 无法发布新索引（数据库正被占用，已保留旧库）: {exc}"
                         ) from exc
+                    if not _is_sqlite_corrupt_error(exc):
+                        raise IndexReadError(
+                            f"INDEX_PUBLISH_FAILED: 无法安全写入现有索引库（已保留旧库）: {exc}"
+                        ) from exc
                     _write_stderr_utf8(
                         f"[indexer] 警告: 目标索引文件损坏（{exc}），改为直接替换文件。\n"
                     )
@@ -1897,8 +1971,17 @@ def _unwrap_pem_line(line):
     if not s or re.match(r"^#{2,}\s", s, flags=re.ASCII):
         return s
     s = re.sub(r"^(?:(?://|/\*|#|\*|--|;|>|-\s+)\s*)+", "", s, flags=re.ASCII)
-    if s.endswith((",", ";", "+", "\\", "*/")):
-        s = re.sub(r"(?:\*/|[,;+\\])+$", "", s).rstrip(_PEM_WHITESPACE)
+    end_idx = len(s)
+    while end_idx > 0:
+        if end_idx >= 2 and s[end_idx - 2:end_idx] == "*/":
+            end_idx -= 2
+        elif s[end_idx - 1] in ",;+\\":
+            end_idx -= 1
+        else:
+            break
+    if end_idx != len(s):
+        s = s[:end_idx]
+    s = s.rstrip(_PEM_WHITESPACE)
     quoted = re.fullmatch(r"""(['"\x60])(.*)\1""", s) or _PEM_ASSIGNMENT_RE.fullmatch(s)
     if quoted:
         s = re.sub(r"(?:\\r)?\\n$", "", quoted[2])
@@ -2106,11 +2189,15 @@ def _replace_url_creds(m):
 
 
 def _replace_kv_secret(m):
-    prefix = m.group(1)
-    quote = m.group(3)
-    quoted_val = m.group(4)
-    bare_val = m.group(5)
-    secret = quoted_val if quote else bare_val
+    lead = m.group(1)
+    prefix = m.group(2)
+    dq = m.group(4)
+    dq_val = m.group(5)
+    sq = m.group(6)
+    sq_val = m.group(7)
+    bare_val = m.group(8)
+    quote = dq or sq or ""
+    secret = dq_val if dq else (sq_val if sq else bare_val)
     if _looks_like_placeholder_or_path(secret, True):
         return None
     if not quote:
@@ -2129,7 +2216,7 @@ def _replace_kv_secret(m):
             and not re.search(r"\d", secret)
         ):
             return None
-    return f"{prefix}{quote}[SECRET_REDACTED:kv_secret]{quote}" if quote else f"{prefix}[SECRET_REDACTED:kv_secret]"
+    return f"{lead}{prefix}{quote}[SECRET_REDACTED:kv_secret]{quote}" if quote else f"{lead}{prefix}[SECRET_REDACTED:kv_secret]"
 
 
 _SINGLE_LINE_REDACT_RULES = (
@@ -2147,7 +2234,7 @@ _SINGLE_LINE_REDACT_RULES = (
     (
         "kv_secret",
         re.compile(
-            r"""(?<![A-Za-z0-9])((?:[A-Za-z0-9]+[_-])*(api[_-]?key|secret[_-]?access[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|passphrase|passwd|password|pass|pwd|token|secret)["']?\s*[=:]\s*)(?:(["'])([^"'\r\n]{6,})\3|([^\s"'`,;<>}{()[\]\\]{8,}))""",
+            r"""(?<![A-Za-z0-9_-])([_-]*)((?:[A-Za-z0-9]+[_-]+)*(api[_-]?key|secret[_-]?access[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|passphrase|passwd|password|pass|pwd|token|secret)["']?\s*[=:]\s*)(?:(")((?:\\.|[^"\\\r\n]){6,})"|(')((?:\\.|[^'\\\r\n]){6,})'|([^\s"'`,;<>}{()[\]\\]{8,}))""",
             re.I | re.ASCII,
         ),
         _replace_kv_secret,
@@ -2155,17 +2242,9 @@ _SINGLE_LINE_REDACT_RULES = (
 )
 
 
-def redact_secrets_text(raw):
-    """在完整源文本上执行多行私钥块与单行凭据脱敏（先于截取摘要与高亮，对齐 lib/security.mjs）。"""
-    s = "" if raw is None else str(raw)
-    if not s or not _redact_secrets_enabled():
-        return s, 0, []
-    out = _mask_private_key_blocks(s)
+def _redact_single_line_secrets(out):
     count = 0
     rules = []
-    if out != s:
-        count += len(_REDACTED_MARKER_RE.findall(out)) or 1
-        rules.append("private_key_block")
     for rule_id, rx, repl_fn in _SINGLE_LINE_REDACT_RULES:
         hit_this = 0
 
@@ -2185,6 +2264,27 @@ def redact_secrets_text(raw):
     return out, count, rules
 
 
+def redact_secrets_text(raw):
+    """在完整源文本上执行多行私钥块与单行凭据脱敏（先于截取摘要与高亮，对齐 lib/security.mjs）。"""
+    s = "" if raw is None else str(raw)
+    if not s or not _redact_secrets_enabled():
+        return s, 0, []
+    pre_markers = len(_REDACTED_MARKER_RE.findall(s))
+    out = _mask_private_key_blocks(s)
+    count = 0
+    rules = []
+    if out != s:
+        added_pk = max(1, len(_REDACTED_MARKER_RE.findall(out)) - pre_markers)
+        count += added_pk
+        rules.append("private_key_block")
+    out, sl_count, sl_rules = _redact_single_line_secrets(out)
+    count += sl_count
+    for rid in sl_rules:
+        if rid not in rules:
+            rules.append(rid)
+    return out, count, rules
+
+
 def _count_redacted_markers(*texts):
     count = 0
     rules = []
@@ -2199,13 +2299,24 @@ def _count_redacted_markers(*texts):
     return count, rules
 
 
-def make_snippet(raw, tokens, width=120):
+_LITERAL_REDACT_SENTINEL_RE = re.compile(r"\x00LIT_REDACT:([A-Za-z0-9_]+)\x00")
+
+
+def make_snippet(raw, tokens, width=120, return_meta=False):
     """先在完整原文上完成密钥脱敏，再折行、截取命中词附近片段并在非脱敏区加【】高亮。"""
     if not raw:
-        return ""
+        return ("", 0, []) if return_meta else ""
+    had_lit_markers = False
+    if return_meta and _redact_secrets_enabled() and "[SECRET_REDACTED:" in raw:
+        raw = _REDACTED_MARKER_RE.sub(lambda m: f"\x00LIT_REDACT:{m.group(1)}\x00", raw)
+        had_lit_markers = True
     raw, _, _ = redact_secrets_text(raw)
     text = re.sub(r'[\r\n]+', ' ', raw)
-    marker_spans = [(m.start(), m.end()) for m in _REDACTED_MARKER_RE.finditer(text)]
+    marker_spans = [
+        (m.start(), m.end())
+        for r_pat in (_REDACTED_MARKER_RE, _LITERAL_REDACT_SENTINEL_RE)
+        for m in r_pat.finditer(text)
+    ]
 
     def _overlaps_marker(a, b):
         for ms, me in marker_spans:
@@ -2235,30 +2346,39 @@ def make_snippet(raw, tokens, width=120):
         for ms, me in marker_spans:
             if ms < end0 < me:
                 end0 = me
-        return text[:end0].strip()
-    start = max(0, pos - width // 3)
-    end = min(len(text), pos + len(hit_tok) + width)
-    for ms, me in marker_spans:
-        if ms < start < me:
-            start = ms
-        if ms < end < me:
-            end = me
-    seg = text[start:end]
-    # 仅在脱敏占位符之外的文本片段高亮命中 token，避免破坏 [SECRET_REDACTED:...] 标记
-    parts = _REDACTED_MARKER_RE.split(seg)
-    rebuilt = []
-    for idx, chunk in enumerate(parts):
-        if idx % 2 == 1:
-            rebuilt.append(f"[SECRET_REDACTED:{chunk}]")
-            continue
-        c = chunk
-        for t in tokens:
-            if not t:
+        out_snip = text[:end0].strip()
+    else:
+        start = max(0, pos - width // 3)
+        end = min(len(text), pos + len(hit_tok) + width)
+        for ms, me in marker_spans:
+            if ms < start < me:
+                start = ms
+            if ms < end < me:
+                end = me
+        seg = text[start:end]
+        # 仅在脱敏占位符之外的文本片段高亮命中 token，避免破坏 [SECRET_REDACTED:...] 标记
+        protect_re = re.compile(r"(\[SECRET_REDACTED:[A-Za-z0-9_]+\]|\x00LIT_REDACT:[A-Za-z0-9_]+\x00)")
+        parts = protect_re.split(seg)
+        rebuilt = []
+        for idx, chunk in enumerate(parts):
+            if idx % 2 == 1:
+                rebuilt.append(chunk)
                 continue
-            c = re.sub(re.escape(t), lambda m: "【" + m.group(0) + "】", c, count=1, flags=re.IGNORECASE)
-        rebuilt.append(c)
-    seg = "".join(rebuilt)
-    return ("..." if start > 0 else "") + seg.strip() + ("..." if end < len(text) else "")
+            c = chunk
+            for t in tokens:
+                if not t:
+                    continue
+                c = re.sub(re.escape(t), lambda m: "【" + m.group(0) + "】", c, count=1, flags=re.IGNORECASE)
+            rebuilt.append(c)
+        seg = "".join(rebuilt)
+        out_snip = ("..." if start > 0 else "") + seg.strip() + ("..." if end < len(text) else "")
+
+    if not return_meta:
+        return out_snip
+    snip_cnt, snip_rules = _count_redacted_markers(out_snip)
+    if had_lit_markers:
+        out_snip = _LITERAL_REDACT_SENTINEL_RE.sub(r"[SECRET_REDACTED:\1]", out_snip)
+    return out_snip, snip_cnt, snip_rules
 
 
 def _perf_search_context(raw_query, hits, repo, kind):
@@ -2405,11 +2525,18 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
 
             with IoTracker("fts_search") as tracker:
                 used_or_fallback = False
+                or_window_saturated = False
                 try:
                     cursor.execute(sql, params)
                     rows = cursor.fetchall()
                 except sqlite3.OperationalError as exc:
-                    if ("locked" in str(exc).lower()) or ("busy" in str(exc).lower()):
+                    err_low = str(exc).lower()
+                    if ("locked" in err_low) or ("busy" in err_low) or not (
+                        "fts5: syntax error" in err_low
+                        or "unterminated string" in err_low
+                        or "malformed match" in err_low
+                        or "unknown special query" in err_low
+                    ):
                         return {"total": 0, "results": [], "error": f"FTS_QUERY_ERROR: FTS 查询错误: {exc}"}
                     # 如果 MATCH 语法由于特殊符号解析失败，降级为对原始查询词加引号字面匹配
                     escaped = '"' + raw_query.replace('"', '""') + '"'
@@ -2428,7 +2555,8 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                     if or_expr and len(or_parts) >= 3:
                         or_params = list(params)
                         or_params[0] = or_expr
-                        or_params[-1] = min(max(fetch_n * 2, 60), 500)
+                        or_limit = min(max(fetch_n * 2, 60), 500)
+                        or_params[-1] = or_limit
                         try:
                             cursor.execute(sql, or_params)
                             cand_rows = cursor.fetchall()
@@ -2459,12 +2587,15 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                                 rows = [item[4] for item in scored_rows[:fetch_n]]
                                 qtok = core_tokens
                                 used_or_fallback = True
+                                or_window_saturated = len(cand_rows) >= or_limit
 
                 results = []
                 seen_blobs = set()
                 has_more_seen = False
                 q_tokens = [t for t in qtok if t]
                 for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup, _doc_id in rows:
+                    if _sensitive_paths_enabled() and p and is_sensitive_path(p):
+                        continue
                     # 内容级去重只在同一仓内折叠副本；相同 blob 出现在不同仓时仍须保留仓身份。
                     if blob_sha:
                         blob_key = (r, blob_sha)
@@ -2476,12 +2607,34 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         has_more_seen = True
                         break
                     raw_title_before = title or ""
-                    safe_title, _, _ = redact_secrets_text(raw_title_before)
+                    safe_title, title_red_cnt, title_red_rules = redact_secrets_text(raw_title_before)
+                    snip_red_cnt = 0
+                    snip_red_rules = []
                     if has_body_raw:
                         raw_row = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (snip,)).fetchone()
                         snip = raw_row[0] if raw_row else None
                     if has_body_raw and snip is not None:
-                        rendered_snippet = make_snippet(snip, q_tokens)
+                        snip_bytes = len(snip.encode("utf-8"))
+                        if _redact_secrets_enabled() and snip_bytes > MAX_FILE_BYTES + 16:
+                            # Blob exceeded MAX_FILE_BYTES at index time: load complete blob so quotes/PEM
+                            # crossing the 500 KiB boundary are redacted before snippet slicing, or fail closed.
+                            full_blob = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
+                            if full_blob is not None:
+                                rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
+                                    full_blob, q_tokens, return_meta=True
+                                )
+                            else:
+                                rendered_snippet = "[SNIPPET_OMITTED:unverified_truncated_blob]"
+                        elif _redact_secrets_enabled() and (MAX_FILE_BYTES - 3) <= snip_bytes <= MAX_FILE_BYTES:
+                            # Pre-v2.0.4 RC3 index rows truncated right at MAX_FILE_BYTES: prefer full blob if present.
+                            full_blob = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
+                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
+                                full_blob if full_blob is not None else snip, q_tokens, return_meta=True
+                            )
+                        else:
+                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
+                                snip, q_tokens, return_meta=True
+                            )
                     elif not has_body_raw and not _redact_secrets_enabled():
                         rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip()
                     else:
@@ -2489,10 +2642,24 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         # 尝试从本地裸镜像读取完整文件并按全文脱敏后生成摘要，若无法验证则 fail-closed 省略摘要。
                         legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
                         if legacy_raw is not None:
-                            rendered_snippet = make_snippet(legacy_raw, q_tokens)
+                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
+                                legacy_raw, q_tokens, return_meta=True
+                            )
                         else:
                             rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
-                    red_cnt, red_rules = _count_redacted_markers(safe_title, rendered_snippet) if _redact_secrets_enabled() else (0, [])
+                    red_cnt = 0
+                    red_rules = []
+                    if _redact_secrets_enabled():
+                        if title_red_cnt > 0:
+                            red_cnt += title_red_cnt
+                            for rid in title_red_rules:
+                                if rid not in red_rules:
+                                    red_rules.append(rid)
+                        if snip_red_cnt > 0:
+                            red_cnt += snip_red_cnt
+                            for rid in snip_red_rules:
+                                if rid not in red_rules:
+                                    red_rules.append(rid)
                     rec_item = {
                         "repo": r,
                         "ref": ref,
@@ -2517,7 +2684,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
         _perf_search_context(raw_query, len(results), repo, kind),
     )
     record_perf_event(mirror_root, judgment)
-    candidate_window_saturated = len(rows) >= fetch_n
+    candidate_window_saturated = len(rows) >= fetch_n or or_window_saturated
     if has_more_seen:
         total_relation, has_more = "gt", True
     elif candidate_window_saturated:
@@ -2704,6 +2871,7 @@ def inspect_dsh_sessions_health(dsh_home=None):
     long_revs = 0
     persisted_cnt = 0
     sq_wal_mb = 0.0
+    sq_err = None
     if os.path.exists(sq_db):
         if os.path.exists(sq_db + "-wal"):
             sq_wal_mb = round(os.path.getsize(sq_db + "-wal") / (1024 * 1024), 2)
@@ -2713,8 +2881,8 @@ def inspect_dsh_sessions_health(dsh_home=None):
                 long_revs = con.execute(
                     "SELECT COUNT(*) FROM persisted_sessions WHERE (length(revision) - length(replace(revision, ':', ''))) >= 5 OR length(revision) > 100"
                 ).fetchone()[0]
-        except Exception:
-            pass
+        except Exception as exc:
+            sq_err = str(exc)
 
     status = "OK"
     reasons = []
@@ -2723,10 +2891,13 @@ def inspect_dsh_sessions_health(dsh_home=None):
         status = "CRITICAL"
         reasons.append(f"DSH 会话目录含 {legacy_cnt} 个旧版 (<v4) 会话, session-query.sqlite 含 {long_revs} 条长 revision")
         hints.append(f"请运行: node scripts/dsh-session-health.mjs --fix --dsh-home {resolved_home}")
-    elif legacy_cnt > 0 or long_revs > 0:
+    elif legacy_cnt > 0 or long_revs > 0 or sq_err:
         status = "WARN"
-        reasons.append(f"DSH 会话目录含 {legacy_cnt} 个旧版 (<v4) 会话, session-query.sqlite 含 {long_revs} 条长 revision")
-        hints.append(f"建议运行: node scripts/dsh-session-health.mjs --fix --dsh-home {resolved_home}")
+        if legacy_cnt > 0 or long_revs > 0:
+            reasons.append(f"DSH 会话目录含 {legacy_cnt} 个旧版 (<v4) 会话, session-query.sqlite 含 {long_revs} 条长 revision")
+            hints.append(f"建议运行: node scripts/dsh-session-health.mjs --fix --dsh-home {resolved_home}")
+        if sq_err:
+            reasons.append(f"session-query.sqlite 只读检查失败: {sq_err}")
 
     return {
         "found": True,
@@ -2919,10 +3090,12 @@ def main():
                          owners=owners)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
+            if "error" in res:
+                sys.exit(1)
         else:
             if "error" in res:
-                print(f"错误: {res['error']}")
-                return
+                print(f"错误: {res['error']}", file=sys.stderr)
+                sys.exit(1)
             print(f"命中 {res['total']} 条文档:")
             for item in res["results"]:
                 print(f"[{item['repo']}@{item['ref']}] {item['path']} ({item['title']})")

@@ -59,7 +59,7 @@
 ## v2.0.3 工程约定（来自 2.0.2 独立审计）
 
 1. **子进程生命周期**：所有 `gts` / `git` 调用经 `runLimited()`（并发闸）→ `run()` → `carry()`。POSIX 上以 `detached: true` 启动独立进程组，超时 / 取消 / 输出超限 / 宿主断开 / 服务退出都对**整组** `kill(-pid)`；`carry()` 永不在事件回调里抛出（解码错误变结构化结果），输出超过 `GITEA_MAX_CHILD_OUTPUT_BYTES` 即终止。
-2. **内部辅助函数具名导出（`lib/server.mjs` `_internal`）**：`test/windows-quote.test.mjs` 与 `test/next-actions.test.mjs` 通过 `lib/server.mjs` 导出的 `_internal`（`winQuoteArg`、`cmdLine`、`createRunImpl`、`createCarryImpl` 及参数构造器）直接测试真实生产代码，已彻底淘汰早期 `new Function(...)` 朴素花括号配平切片写法。
+2. **内部辅助函数具名导出（`lib/server.mjs` `_internal`）**：`test/windows-quote.test.mjs` 与 `test/next-actions.test.mjs` 通过 `lib/server.mjs` 导出的 `_internal`（`winQuoteArg`、`cmdLine`、`createRunImpl`、`createCarryImpl` 及参数构造器）直接测试真实生产代码，不再对 `lib/server.mjs` 做 `new Function(...)` 朴素花括号配平切片。
 3. **索引事务边界**：`index_repo` 以 SAVEPOINT 为单位提交单仓；`build_index` 隔离单仓 `IndexReadError` 并在最后聚合上报；允许全局清理且无仓库过滤、跳过列表时，`--full` 在 `.new` 中重建。已有库用 SQLite `Connection.backup` 发布以保留活动读事务的快照；首次建库用 `os.replace`。`user_version` 在构建结束时盖章，`_require_current_index(persist=True)` 对「行均为 `owner/repo`」的未盖章库自愈。
 4. **仓库过滤单一语义**：`indexer._match_repo_any`（Python）与 `bin/gts fnmatch_any` 必须保持一致；`search_fts` 先在 `doc_rowid` 里解出匹配的 repo 集合再 `IN (...)`，不要在 SQL 里重新实现匹配。
 5. **`sync.sh` 约定**：全局锁 `state/sync.lock`（退出 75；无 `flock` 时降级 `perl`/`python3` `flock` 及带 `.reclaim`/`.takeover.<token>[.<gen>]` 代次回收的 `mkdir` 目录锁）；MCP 托管下 `GITEA_MANAGED_PGROUP=1` 使 `gts --sync` / `--sync-only` 留在服务端进程组内并带 `GITEA_SYNC_TIMEOUT`（并通过 `SYNC_STATUS_RECORD` 输出当轮结构化状态供 `sync_mirror` 判定 `SYNC_DEGRADED`）；远端空仓库（本地从未有对象）在 `converge_default_head` 里视为成功。`test/first-run.test.mjs` 通过替换 `subprocess.Popen` 捕获 `gts → sync.sh` 的 argv/env。

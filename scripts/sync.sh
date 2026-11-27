@@ -135,8 +135,8 @@ CACHE_FILE=$(_compute_owner_cache_file "$OWNER")
 CACHE_MAXAGE_H=${GITQ_CACHE_MAXAGE_H:-24}   # 缓存仓名列表最长可用小时数（超期只用于救急）
 HOST=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
 export GIT_TERMINAL_PROMPT=0
-# 固定 ssh 连接超时，避免远端半死不活时拖慢整轮同步。
-export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+# 固定 ssh 连接超时与禁用 ControlMaster 复用套接字，避免远端半死不活或并发 cron 卡死。
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
 
 QUIET=0; LIST_ONLY=0; ONLY=(); DEGRADED=0
 repos=()
@@ -160,7 +160,7 @@ while [ -n "$_rem_owners" ]; do
   _part_o="${_part_o%"${_part_o##*[![:space:]]}"}"
   [ -n "$_part_o" ] || continue
   case "$_part_o" in
-    .|..|*/*|*[[:cntrl:][:space:]]*)
+    .|..|*[!A-Za-z0-9._-]*)
       echo "CONFIG_ERROR: 非法 owner 名称: ${_part_o}" >&2
       exit 2
       ;;
@@ -187,7 +187,23 @@ for _raw_r in "${_raw_only[@]+"${_raw_only[@]}"}"; do
     _part_r="${_part_r%"${_part_r##*[![:space:]]}"}"
     [ -n "$_part_r" ] || continue
     case "$_part_r" in
-      .|..|*/|/*|*//*|*/*/*|*[[:cntrl:][:space:]]*)
+      */*)
+        _ro="${_part_r%%/*}"
+        _rn="${_part_r#*/}"
+        case "$_ro" in
+          ""|.|..|*[!A-Za-z0-9._-]*)
+            echo "CONFIG_ERROR: 非法仓库过滤参数: ${_part_r}" >&2
+            exit 2
+            ;;
+        esac
+        case "$_rn" in
+          ""|.|..|*/*|*[!A-Za-z0-9._-]*)
+            echo "CONFIG_ERROR: 非法仓库过滤参数: ${_part_r}" >&2
+            exit 2
+            ;;
+        esac
+        ;;
+      .|..|*[!A-Za-z0-9._-]*)
         echo "CONFIG_ERROR: 非法仓库过滤参数: ${_part_r}" >&2
         exit 2
         ;;
@@ -330,7 +346,8 @@ _fetch_gitea_endpoint_repos() {
     if ! rows=$(printf '%s' "$out" | jq -rs '
       if length != 1 or (.[0] | type) != "array" then error("invalid page")
       else .[0][] | if (.name | type) == "string" and (.name | length) > 0
-        and (.name | test("[[:cntrl:]]") | not)
+        and (.name != ".") and (.name != "..")
+        and (.name | test("^[A-Za-z0-9._-]+$"))
         then .name, (if .has_wiki == true then .name + ".wiki" else empty end)
         else error("invalid repository") end end'); then
       rm -f "$tmp"
@@ -364,14 +381,20 @@ list_from_gitea_api() {
 }
 list_from_gitea_ssh() {
   [ -n "$SSH_ADMIN_HOST" ] || return 1
+  case "$SSH_REPO_ROOT" in
+    ""|*[!A-Za-z0-9._/-]*) return 1 ;;
+  esac
   local remote_cmd
   if [ -n "$SSH_GITEA_CONTAINER" ]; then
-    remote_cmd="docker exec $SSH_GITEA_CONTAINER sh -c 'ls -d $SSH_REPO_ROOT/$OWNER/*.git'"
+    case "$SSH_GITEA_CONTAINER" in
+      *[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    remote_cmd="docker exec -- $SSH_GITEA_CONTAINER sh -c 'ls -d -- $SSH_REPO_ROOT/$OWNER/*.git'"
   else
-    remote_cmd="ls -d $SSH_REPO_ROOT/$OWNER/*.git"
+    remote_cmd="ls -d -- $SSH_REPO_ROOT/$OWNER/*.git"
   fi
-  _run_timeout 30 ssh -o ConnectTimeout=8 -o BatchMode=yes "$SSH_ADMIN_HOST" "$remote_cmd" 2>/dev/null \
-    | sed -e 's#.*/##' -e 's#\.git$##' | grep -v '^[[:space:]]*$'
+  _run_timeout 30 ssh -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=8 -o BatchMode=yes -- "$SSH_ADMIN_HOST" "$remote_cmd" 2>/dev/null \
+    | sed -e 's#.*/##' -e 's#\.git$##' | grep -E '^[A-Za-z0-9._-]+$' | grep -vxE '\.|\.\.'
 }
 list_from_cache() {
   [ -f "$CACHE_FILE" ] || return 1
@@ -383,10 +406,10 @@ list_from_cache() {
     "# gitea repos cache; owner=${OWNER}; api=${CACHE_SCOPE_API};"*) ;;
     *) return 1 ;;
   esac
-  grep -v '^#' "$CACHE_FILE" 2>/dev/null | grep -v '^[[:space:]]*$'
+  grep -v '^#' "$CACHE_FILE" 2>/dev/null | grep -E '^[A-Za-z0-9._-]+$' | grep -vxE '\.|\.\.'
 }
 list_from_disk() {
-  ls -d "$ROOT/$OWNER"/*.git 2>/dev/null | sed -e 's#.*/##' -e 's#\.git$##'
+  ls -d "$ROOT/$OWNER"/*.git 2>/dev/null | sed -e 's#.*/##' -e 's#\.git$##' | grep -E '^[A-Za-z0-9._-]+$' | grep -vxE '\.|\.\.'
 }
 # API 完整翻页后允许得到空仓单；其他来源的空输出继续回退。
 # 只有成功的 API/SSH 枚举能替换缓存，切勿用中途失败的分页前缀覆盖上次完整清单。
@@ -485,7 +508,6 @@ if [ "$MULTI_OWNER" -eq 1 ] && [ "$LIST_ONLY" = 1 ]; then
       done <<< "$_mo_out"
     fi
   done
-  [ "$_list_any" -ge 0 ]
   exit 0
 fi
 
@@ -553,6 +575,10 @@ if [ "$MULTI_OWNER" -eq 0 ]; then
   fi
   if [ ${#repos[@]} -eq 0 ] && [ "$ENUM_SOURCE" != api ]; then
     echo "没有可同步的仓" >&2
+    if [ "${GITQ_DEFER_INDEX_AND_STATE:-0}" = "1" ]; then
+      printf 'SYNC_CHILD_RESULT ok=0 fail=1 total=1 degraded=%d enum_source=%s cache_stale=%d enum_issue=%s sync_status=empty_failed failed_repos=\n' \
+        "$DEGRADED" "${ENUM_SOURCE:-none}" "$CACHE_STALE" "${ENUM_ISSUE:-}"
+    fi
     exit 1
   fi
 else
@@ -1081,7 +1107,12 @@ sync_one() {
   local d="$ROOT/$OWNER/$r.git"
   local out rc=0 low lc cand action head_error
   local remote_name="" remote_count=0 rname remotes_out="" local_refs_snap="" local_objects=0 pre_refs="" pre_rc=0 post_refs=""
-  [ -z "$r" ] && { echo "FAIL 空仓名"; return 1; }
+  case "$r" in
+    ""|.|..|*[!A-Za-z0-9._-]*)
+      echo "FAIL invalid $r :: INVALID_REPO_NAME"
+      return 1
+      ;;
+  esac
   if [ ! -d "$d" ]; then
     # 2026-10-14：历史镜像目录可能是大小写变体（API 给规范名，磁盘是早期按别的方式建的，
     # 如 ha-s3-env vs HA-s3-ENV）。大小写不敏感找现有目录并**原地更新**，避免每轮克隆出重复目录。
@@ -1139,13 +1170,24 @@ sync_one() {
     else
       out=$(_run_timeout 300 git --git-dir="$d" remote update --prune 2>&1) || rc=1
     fi
-    [ $rc = 1 ] && echo "FAIL fetch $r :: $(echo "${out//"$API_TOKEN"/[REDACTED]}" | tail -2 | tr '\n' ' ')"
+    if [ "$rc" = 1 ]; then
+      local _safe_fetch_out="$out"
+      [ -n "$API_TOKEN" ] && _safe_fetch_out="${_safe_fetch_out//"$API_TOKEN"/[REDACTED]}"
+      _safe_fetch_out=$(printf '%s' "$_safe_fetch_out" | sed -E 's#(://[^/@[:space:]]+:)[^/@[:space:]]+@#\1[REDACTED]@#g; s#(://)[^/:@[:space:]]+@#\1[REDACTED]@#g' | tail -2 | tr '\n' ' ')
+      echo "FAIL fetch $r :: $_safe_fetch_out"
+    fi
   else
     action=clone
     # 通道（token OR ssh 通用性）：ssh 优先；ssh 失败且有 token 时，该仓改走 http(s)。
     local scheme="${API_BASE%%://*}"
     [ "$scheme" = "$API_BASE" ] && scheme="https"
     local hostpart="${API_BASE#*://}"
+    local host_auth="${hostpart%%/*}"
+    local host_rest=""
+    case "$hostpart" in
+      */*) host_rest="/${hostpart#*/}" ;;
+    esac
+    hostpart="${host_auth##*@}${host_rest}"
     src_ssh="$REMOTE:$OWNER/$r.git"
     if [ -n "$API_TOKEN" ]; then
       src_https="$scheme://$GIT_USER@$hostpart/$OWNER/$r.git"
@@ -1168,7 +1210,12 @@ sync_one() {
     else
       out=$(_run_timeout 300 git clone --mirror -q "$src_ssh" "$d" 2>&1) || rc=1
     fi
-    [ $rc = 1 ] && echo "FAIL clone $r :: $(echo "${out//"$API_TOKEN"/[REDACTED]}" | tail -2 | tr '\n' ' ')"
+    if [ "$rc" = 1 ]; then
+      local _safe_clone_out="$out"
+      [ -n "$API_TOKEN" ] && _safe_clone_out="${_safe_clone_out//"$API_TOKEN"/[REDACTED]}"
+      _safe_clone_out=$(printf '%s' "$_safe_clone_out" | sed -E 's#(://[^/@[:space:]]+:)[^/@[:space:]]+@#\1[REDACTED]@#g; s#(://)[^/:@[:space:]]+@#\1[REDACTED]@#g' | tail -2 | tr '\n' ' ')
+      echo "FAIL clone $r :: $_safe_clone_out"
+    fi
   fi
   if [ "$rc" -eq 0 ] && [ "$action" = clone ] && [ -d "$d" ]; then
     git --git-dir="$d" config gc.autoDetach false >/dev/null 2>&1 || true
@@ -1326,7 +1373,9 @@ if [ "$MULTI_OWNER" -eq 1 ]; then
     done <<< "$_child_out"
     if [ -n "$_child_rec" ]; then
       _c_ok=0; _c_fail=0; _c_tot=0; _c_deg=0; _c_src=""; _c_stale=0; _c_issue=""; _c_st="ok"; _c_frepos=""
-      for _kv in $_child_rec; do
+      _kv_arr=()
+      IFS=' ' read -r -a _kv_arr <<< "$_child_rec"
+      for _kv in "${_kv_arr[@]+"${_kv_arr[@]}"}"; do
         case "$_kv" in
           ok=*) _c_ok="${_kv#ok=}" ;;
           fail=*) _c_fail="${_kv#fail=}" ;;
@@ -1458,7 +1507,8 @@ if [ -f "$INDEXER" ]; then
   # 2.0.3：索引输出落盘到 state/index-last.log（原先整体丢进 /dev/null，失败时无从诊断）。
   mkdir -p "$ROOT/state" 2>/dev/null || true
   INDEX_LOG="$ROOT/state/index-last.log"
-  GITEA_OWNERS="$RAW_OWNER" GITQ_OWNER="$RAW_OWNER" python3 "$INDEXER" "${INDEX_ARGS[@]}" >"$INDEX_LOG" 2>&1 9>&-
+  GITEA_MIRROR_ROOT="$ROOT" GITQ_MIRROR_ROOT="$ROOT" GITEA_OWNERS="$RAW_OWNER" GITQ_OWNER="$RAW_OWNER" \
+    "${GITQ_PYTHON:-python3}" "$INDEXER" "${INDEX_ARGS[@]}" >"$INDEX_LOG" 2>&1 9>&-
   index_rc=$?
   if [ "$index_rc" -ne 0 ]; then
     index_status=failed

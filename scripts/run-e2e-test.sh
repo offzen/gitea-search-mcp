@@ -5,7 +5,7 @@
 # 用途：
 #   在新环境或新版本 DSH 环境下，自动构建一套自包含的多仓库 bare git 镜像测试集，
 #   执行 SQLite FTS5 + Jieba 索引构建、增量 head_commit 跳过核验、CLI 检索（git grep + FTS5）
-#   以及 MCP Server stdio 协议全工具（4 个 tool）端到端测试。
+#   以及 MCP Server stdio 协议全工具（5 个标准 tool）端到端测试。
 #
 # 用法：
 #   bash scripts/run-e2e-test.sh [MIRROR_ROOT]
@@ -280,11 +280,11 @@ assert_ok "FTS5 kind=script 过滤" "[ \$(\"$GTS_BIN\" -D --json --kind script '
 assert_ok "FTS5 BM25 备份仓自动降权（活跃仓排在 backup 仓之前）" "\"$GTS_BIN\" -D --json '沙盒机制与权限隔离' | python3 -c 'import sys,json; r=json.load(sys.stdin)[\"results\"]; assert len(r)>=2 and not r[0][\"is_backup\"]'"
 
 # ------------------------------------------------------------------------------
-# Phase 4: MCP Server stdio 协议与全部 4 个工具端到端测试
+# Phase 4: MCP Server stdio 协议与全部 5 个标准工具端到端测试
 # ------------------------------------------------------------------------------
 echo ""
-echo "[Phase 4] 测试 MCP Server stdio 协议 (probe-stdio.mjs + 4 工具全覆盖) ..."
-assert_ok "probe-stdio.mjs 冒烟探针 (6 项协议与 UTF-8/护栏断言)" "node \"$PROBE_STDIO\" \"$MCP_BIN\" gitea"
+echo "[Phase 4] 测试 MCP Server stdio 协议 (probe-stdio.mjs + 5 工具全覆盖) ..."
+assert_ok "probe-stdio.mjs 冒烟探针 (7 项协议与 UTF-8/护栏断言)" "node \"$PROBE_STDIO\" \"$MCP_BIN\" gitea"
 
 # 进一步直接测试 search_docs / read_file / list_repositories
 # shellcheck disable=SC2034 # referenced inside assert_ok eval

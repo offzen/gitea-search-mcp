@@ -5,6 +5,7 @@ param(
   [switch]$Help
 )
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ($Help) {
   @'
@@ -14,9 +15,16 @@ it never modifies config or rebuilds indexes, and cannot inspect the host's regi
 '@ | Write-Output
   exit 0
 }
+function Expand-HomePath([string]$Raw) {
+  if (-not $Raw) { return '' }
+  $h = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+  if ($Raw -eq '~') { return $h }
+  if ($Raw.StartsWith('~\') -or $Raw.StartsWith('~/')) { return Join-Path $h $Raw.Substring(2) }
+  return $Raw
+}
 function Resolve-GtsCli([string]$Root) {
-  if ($env:GITEA_SEARCH_CLI) { return $env:GITEA_SEARCH_CLI }
-  if ($env:GTS_BIN) { return $env:GTS_BIN }
+  if ($env:GITEA_SEARCH_CLI) { return (Expand-HomePath $env:GITEA_SEARCH_CLI) }
+  if ($env:GTS_BIN) { return (Expand-HomePath $env:GTS_BIN) }
   $cmd = Get-Command gts -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source -and ($cmd.Source -match '\.(exe|com|cmd|bat)$')) { return $cmd.Source }
   $cands = @(
@@ -53,37 +61,69 @@ Write-Output 'Host naming example (not guaranteed): mcp__gitea-search__search_co
 Write-Output "Checking standalone server; this does not verify host registration. Query=$Query"
 
 # Read-only SQLite FTS5 index PRAGMA user_version precheck (never mutates files).
-$mirrorRoot = if ($env:GITEA_MIRROR_ROOT) { $env:GITEA_MIRROR_ROOT } elseif ($env:GITEA_MIRROR_PATH) { $env:GITEA_MIRROR_PATH } elseif ($env:GITQ_MIRROR_ROOT) { $env:GITQ_MIRROR_ROOT } else { '' }
+$rawMirror = if ($env:GITEA_MIRROR_ROOT) { $env:GITEA_MIRROR_ROOT } elseif ($env:GITEA_MIRROR_PATH) { $env:GITEA_MIRROR_PATH } elseif ($env:GITQ_MIRROR_ROOT) { $env:GITQ_MIRROR_ROOT } else { '' }
+$mirrorRoot = Expand-HomePath $rawMirror
 if (-not $mirrorRoot -and $gts -and (Test-Path -LiteralPath $gts -PathType Leaf)) {
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
   try {
     $cfgJson = & $gts --show-effective-config 2>$null
     if ($LASTEXITCODE -eq 0 -and $cfgJson) { $mirrorRoot = ($cfgJson | ConvertFrom-Json).mirror_root }
-  } catch { }
+  } catch { } finally {
+    $ErrorActionPreference = $prevEap
+  }
 }
 $ftsDb = if ($mirrorRoot) { Join-Path (Join-Path $mirrorRoot 'state') 'gitea-fts.sqlite' } else { '' }
 if ($ftsDb -and (Test-Path -LiteralPath $ftsDb -PathType Leaf)) {
   $pyCmd = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } else { '' }
   if ($pyCmd) {
     $checkCode = @'
-import contextlib, pathlib, sqlite3, sys
+import contextlib, os, pathlib, sqlite3, sys
 for _s in (sys.stdout, sys.stderr):
     if _s is not None and hasattr(_s, 'reconfigure'):
         try:
             _s.reconfigure(encoding='utf-8', errors='replace')
         except Exception:
             pass
-db_path = pathlib.Path(sys.argv[1]).resolve()
+db_path = pathlib.Path(os.path.expanduser(sys.argv[1])).resolve()
 def _open_ro(p):
     u = p.as_uri()
+    wal = pathlib.Path(str(p) + '-wal')
+    shm = pathlib.Path(str(p) + '-shm')
+    try:
+        parent_ro = (os.stat(p.parent).st_mode & 0o222) == 0
+        ro_bits = (os.stat(p).st_mode & 0o222) == 0 or parent_ro
+        wal_nonempty = wal.is_file() and wal.stat().st_size > 0
+        shm_exists = shm.is_file()
+    except OSError:
+        parent_ro = False
+        ro_bits = False
+        wal_nonempty = False
+        shm_exists = False
+    is_root = getattr(os, 'geteuid', lambda: -1)() == 0
+    if (ro_bits or not os.access(p.parent, os.W_OK) or not os.access(p, os.W_OK)) and not (
+        wal_nonempty and (shm_exists or not is_root or not parent_ro)
+    ):
+        c = sqlite3.connect(u + '?immutable=1', uri=True, timeout=2.0)
+        c.execute('PRAGMA schema_version').fetchone()
+        return c
     c = None
     try:
         c = sqlite3.connect(u + '?mode=ro', uri=True, timeout=2.0)
+        c.execute('PRAGMA busy_timeout=2000;')
         c.execute('PRAGMA schema_version').fetchone()
         return c
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
         if c is not None:
             c.close()
-        return sqlite3.connect(u + '?immutable=1', uri=True, timeout=2.0)
+        low = str(exc).lower()
+        if 'locked' in low or 'busy' in low:
+            raise
+        if 'readonly' in low or 'read-only' in low or 'unable to open database file' in low:
+            imm = sqlite3.connect(u + '?immutable=1', uri=True, timeout=2.0)
+            imm.execute('PRAGMA schema_version').fetchone()
+            return imm
+        raise
 try:
     with contextlib.closing(_open_ro(db_path)) as con:
         version = int(con.execute('PRAGMA user_version').fetchone()[0])
@@ -91,10 +131,19 @@ try:
             has_docs = con.execute('SELECT 1 FROM docs_fts LIMIT 1').fetchone() is not None
         except sqlite3.OperationalError:
             has_docs = False
-    if version != 2 and has_docs:
+        inferred_v2 = False
+        if version == 0 and has_docs:
+            try:
+                rows = con.execute(
+                    'SELECT repo FROM doc_rowid UNION SELECT repo FROM file_blobs UNION SELECT repo FROM repo_heads'
+                ).fetchall()
+                inferred_v2 = bool(rows) and all('/' in (r[0] or '') for r in rows)
+            except sqlite3.OperationalError:
+                inferred_v2 = False
+    if version != 2 and has_docs and not inferred_v2:
         print(f'WARN: SQLite FTS5 index {db_path} has PRAGMA user_version={version} (expected 2); 需执行一次全量重建：gts --reindex --full')
     else:
-        state = 'OK' if version == 2 else 'empty'
+        state = 'OK' if version == 2 else ('v2-inferred' if inferred_v2 else 'empty')
         print(f'SQLite FTS5 index identity: user_version={version} ({state}) [{db_path}]')
 except Exception as exc:
     print(f'WARN: unable to inspect SQLite FTS5 index {db_path} read-only: {exc}')

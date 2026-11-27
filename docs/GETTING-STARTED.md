@@ -58,9 +58,10 @@ python3 -m pip install '.[fts]'
 > 这是系统 Python 的 PEP 668 保护机制，使用项目内虚拟环境即可一键解决：
 > ```bash
 > python3 -m venv .venv
-> .venv/bin/pip install '.[fts]'
+> source .venv/bin/activate
+> python -m pip install '.[fts]'
 > ```
-> 采用虚拟环境时，后续在客户端配置里加一行 `"GITEA_SEARCH_CLI": "/绝对路径/gitea-search-mcp/.venv/bin/gts"`（或 `"GITEA_VENV_PATH": "/绝对路径/gitea-search-mcp/.venv"`）即可。macOS 用户也可直接运行 `GITEA_OWNERS=你的组织名 bash scripts/setup-macos.sh` 自动完成虚拟环境配置。
+> 采用虚拟环境时：`quickstart-local.sh` 与 `import-local.sh` 会自动优先使用项目内的 `.venv/bin/python3`；后续在 MCP 客户端 `env` 中同时配置 `"GITEA_SEARCH_CLI": "/绝对路径/gitea-search-mcp/.venv/bin/gts"` 与 `"GITEA_VENV_PATH": "/绝对路径/gitea-search-mcp/.venv"`（`v2.0.4` 起 `.venv/bin/gts` 调用 `sync_mirror` 时也会自动向 `sync.sh` 透传当前虚拟环境）。macOS 用户也可直接运行 `GITEA_OWNERS=你的组织名 bash scripts/setup-macos.sh` 自动完成虚拟环境配置。
 
 #### Windows（原生 PowerShell）
 

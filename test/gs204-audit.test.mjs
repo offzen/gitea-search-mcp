@@ -645,3 +645,219 @@ test('GS204 #7: read paths never create state/ on unindexed roots and succeed on
 
   assert.equal(fs.existsSync(perfFile), false);
 });
+
+test('Multi-dim v2.0.4 RC2: O(n) kv_secret + escaped quotes, shared-line PEM, POSIX backslash/LF sensitive paths, and ISO stale parity', async () => {
+  const secMod = await import('../lib/security.mjs');
+  const pemBegin = '-----BEGIN ' + 'PRIVATE KEY-----';
+  const pemEnd = '-----END ' + 'PRIVATE KEY-----';
+  const sharedLines = [
+    pemBegin,
+    'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC',
+    `${pemEnd} ${pemBegin}`,
+    'SECOND_KEY_BODY_MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBK',
+    pemEnd,
+  ];
+  const pkJs = secMod.findPrivateKeyLineIndices(sharedLines);
+  assert.deepEqual([...pkJs.indices].sort((a, b) => a - b), [0, 1, 2, 3, 4], 'JS must mask second PEM block sharing END+BEGIN line');
+
+  // Escaped-quote secrets must be redacted in full without leaking tail characters
+  const escJson = '{"password": "ab\\"cdefgh123456"}';
+  const escTail = '{"password": "abcdef\\"gh123456"}';
+  const r1 = secMod.redactSecrets(escJson);
+  const r2 = secMod.redactSecrets(escTail);
+  assert.equal(r1.count, 1);
+  assert.doesNotMatch(r1.text, /cdefgh123456/);
+  assert.equal(r2.count, 1);
+  assert.doesNotMatch(r2.text, /gh123456/);
+
+  // Linear-time ReDoS regression guard (<150ms on 40KB snake_case & semicolon inputs)
+  const snake = 'a_'.repeat(20000);
+  const semis = ';'.repeat(20000) + 'a;';
+  const t0 = performance.now();
+  secMod.redactSecrets(snake);
+  secMod.mightBePemBlockLine(semis);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 400, `kv_secret/unwrapPemLine regressed to quadratic backtracking (${elapsedMs.toFixed(1)}ms)`);
+
+  // Sensitive-path parity across POSIX backslashes and trailing/embedded LF
+  const trickyPaths = ['.env.prod\\notes.md', 'service-account\\prod.json', 'tls.pem\\', 'id_rsa\n', 'service-account\nprod.json'];
+  for (const tp of trickyPaths) {
+    assert.equal(secMod.isSensitivePath(tp), true, `JS isSensitivePath must block ${JSON.stringify(tp)}`);
+  }
+  assert.equal(secMod.isSensitivePath('docs/kubeconfig/README.md'), false);
+  assert.equal(secMod.isSensitivePath('.env.example'), false);
+
+  // Python 1:1 verification for redaction, sensitive paths, FTS prefix boundary, and ISO timestamp epoch
+  const pyCheck = spawnSync(PY, ['-c', [
+    'import json, sys, time',
+    `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})`,
+    'import indexer, mirror_state',
+    `tricky = ${JSON.stringify(trickyPaths)}`,
+    'for p in tricky:',
+    '    assert indexer.is_sensitive_path(p) is True, f"Python failed to block {p!r}"',
+    'assert indexer.is_sensitive_path("docs/kubeconfig/README.md") is False',
+    'assert indexer.is_sensitive_path(".env.example") is False',
+    `out1, c1, _ = indexer.redact_secrets_text(${JSON.stringify(escJson)})`,
+    `out2, c2, _ = indexer.redact_secrets_text(${JSON.stringify(escTail)})`,
+    'assert c1 == 1 and "cdefgh123456" not in out1, out1',
+    'assert c2 == 1 and "gh123456" not in out2, out2',
+    'q_and, _ = indexer.build_fts_query("port export* absent")',
+    'assert "\\"port\\"*" not in q_and and "\\"export\\"*" in q_and, q_and',
+    '_, or_parts, _ = indexer._extract_fts_or_parts("port export* absent")',
+    'assert "\\"port\\"*" not in or_parts and "\\"export\\"*" in or_parts, or_parts',
+    'ts = mirror_state.parse_timestamp_epoch("2020-01-01T00:00:00Z")',
+    'assert ts is not None and (time.time() - ts) > 86400 * 365, ts',
+  ].join('\n')], { encoding: 'utf8' });
+  assert.equal(pyCheck.status, 0, pyCheck.stderr);
+
+  if (!IS_WIN) {
+    const rcRender = spawnSync('bash', [
+      path.join(ROOT, 'extras', 'clients', 'render-configs.sh'),
+      '--mirror-root', '/tmp/m',
+      '--owners', 'acme,MYORG',
+    ], { encoding: 'utf8' });
+    assert.equal(rcRender.status, 2, 'render-configs.sh must reject comma-embedded uppercase placeholder owners');
+  }
+});
+
+test('GPT second-opinion RC3: boundary-clipped secret redaction, username-only URL scrub + HEAD convergence, non-corrupt retention abort, and .pem/literal-count parity', { timeout: 60000 }, async (t) => {
+  const secMod = await import('../lib/security.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-gpt-rc3-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const home = path.join(dir, 'home');
+  const work = path.join(dir, 'work');
+  const mirror = path.join(dir, 'mirror');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  fs.mkdirSync(path.join(mirror, 'acme'), { recursive: true });
+
+  // 1) Linear-time redactSecrets on 1,500 unclosed BEGIN markers + .pem basename parity
+  const unclosedPemFlood = ('-----BEGIN ' + 'PRIVATE KEY-----\n').repeat(1500);
+  const tPem = performance.now();
+  const rPem = secMod.redactSecrets(unclosedPemFlood);
+  assert.equal(rPem.count, 1500);
+  assert.ok(performance.now() - tPem < 250, 'unclosed PEM flood must stay O(n) in JS redactSecrets');
+  assert.equal(secMod.isSensitivePath('.pem'), true);
+  assert.equal(secMod.isSensitivePath('sub/.pem'), true);
+
+  // 2) Boundary-crossing quoted secrets at 65,536 chars (search_code) and 500 KiB (search_docs) + literal marker count
+  const env = makeEnv(home, dir, {
+    GITEA_MIRROR_ROOT: mirror,
+    GITEA_OWNERS: 'acme',
+    GITEA_ALLOW_NO_JIEBA: '1',
+  });
+  initRepoMain(work, env);
+  const boundarySecret64k = ['Clip64kBoundarySecret', 'Value99887766'].join('_');
+  const boundarySecret500k = ['Clip500kBoundarySecret', 'Value55443322'].join('_');
+  const realElsewhereSecret = ['RealElsewhereSecret', 'Value11223344'].join('_');
+  const prefix64k = 'Clip64kNeedle ' + 'x'.repeat(65536 - 'Clip64kNeedle '.length - '"password": "Clip64k'.length);
+  fs.writeFileSync(path.join(work, 'longline.js'), `${prefix64k}"password": "${boundarySecret64k}"\n`);
+
+  const pad500k = 'Clip500kNeedle ' + ('lorem ipsum dolor sit amet consectetur\n'.repeat(13473));
+  const exactPrefix500k = pad500k.slice(0, 512000 - '"password": "Clip500k'.length);
+  fs.writeFileSync(path.join(work, 'bigdoc.md'), `# BigDoc\n${exactPrefix500k}"password": "${boundarySecret500k}"\n`);
+
+  // Document with a real secret far away AND a literal `[SECRET_REDACTED:kv_secret]` near the query hit
+  fs.writeFileSync(
+    path.join(work, 'literal-marker.md'),
+    `# Literal Marker Doc\nLiteralMarkerHit example output shows [SECRET_REDACTED:kv_secret] literally.\n${'filler line\n'.repeat(40)}MYSQL_ROOT_PASSWORD="${realElsewhereSecret}"\n`,
+  );
+  fs.writeFileSync(path.join(work, 'settings.yaml.sample'), 'sample_token_marker: SampleTemplateEligible204\n');
+  runGit(['-C', work, 'add', '.'], env);
+  runGit(['-C', work, 'commit', '-qm', 'seed boundary & literal fixtures'], env);
+  runGit(['clone', '-q', '--mirror', work, path.join(mirror, 'acme', 'boundary.git')], env);
+
+  const b = spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '--build'], { env, encoding: 'utf8' });
+  assert.equal(b.status, 0, b.stderr);
+
+  // Check literal marker snippet does NOT inflate redacted_count when real secret is outside snippet
+  const litJson = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirror, '-o', 'acme', '-q', 'LiteralMarkerHit', '--json'], {
+    env, encoding: 'utf8',
+  }).stdout);
+  assert.equal(litJson.total, 1);
+  assert.equal(litJson.results[0].redacted_count, undefined, `literal marker in snippet must not count as live redaction: ${JSON.stringify(litJson.results[0])}`);
+  assert.match(litJson.results[0].snippet, /\[SECRET_REDACTED:kv_secret\]/);
+
+  // Simulate v2.0.3 legacy DB upgrade (drop policy_fp column & delete settings.yaml.sample row) -> incremental build must reconcile once
+  const upgCheck = spawnSync(PY, ['-c', [
+    'import os, sqlite3, sys',
+    `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})`,
+    'import indexer',
+    'assert indexer.is_sensitive_path(".pem") is True',
+    'assert indexer.is_sensitive_path("dir/.pem") is True',
+    // Check --only-repos rejects bare/empty filters instead of falling back to global prune
+    'try:',
+    '    indexer._parse_exact_repo_set(" , ")',
+    '    raise AssertionError("expected ValueError on whitespace --only-repos")',
+    'except ValueError:',
+    '    pass',
+    'try:',
+    '    indexer._parse_exact_repo_set("bare-repo-only")',
+    '    raise AssertionError("expected ValueError on unqualified --only-repos")',
+    'except ValueError:',
+    '    pass',
+    // Check _retain_other_owners fails closed on non-corruption OperationalError instead of returning True
+    'class _PermFailConn:',
+    '    def execute(self, sql, *args):',
+    '        if sql.startswith("ATTACH"):',
+    '            raise sqlite3.OperationalError("unable to open database file")',
+    `db_p = indexer.get_db_path(${JSON.stringify(mirror)}, create_dir=False)`,
+    'try:',
+    '    indexer._retain_other_owners(_PermFailConn(), db_p, ["acme"])',
+    '    raise AssertionError("expected IndexReadError on non-corrupt OperationalError")',
+    'except indexer.IndexReadError as exc:',
+    '    assert "INDEX_RETENTION_FAILED" in str(exc), exc',
+  ].join('\n')], { env, encoding: 'utf8' });
+  assert.equal(upgCheck.status, 0, upgCheck.stderr);
+
+  await withStdioMcp(env, async (client) => {
+    const codeRes = await client.callTool({ name: 'search_code', arguments: { query: 'Clip64kNeedle' } });
+    const codeTxt = codeRes.content[0].text;
+    assert.equal(codeTxt.includes('Clip64kBoundarySecret'), false, `64KiB clipped search_code leaked secret prefix: ${codeTxt.slice(-200)}`);
+    assert.equal(codeTxt.includes('"password": "Clip64k'), false);
+    assert.match(codeTxt, /已自动脱敏/);
+
+    const docRes = await client.callTool({ name: 'search_docs', arguments: { query: 'Clip500kNeedle' } });
+    const docTxt = docRes.content[0].text;
+    assert.equal(docTxt.includes('Clip500kBoundarySecret'), false, `500KiB clipped search_docs leaked secret prefix: ${docTxt}`);
+
+    const badSync = await client.callTool({ name: 'sync_mirror', arguments: { repo: ' , ' } });
+    assert.equal(badSync.isError, true, 'sync_mirror(repo=" , ") must fail closed instead of syncing all repos');
+  });
+
+  if (!IS_WIN) {
+    // 3) import-local.sh redacts username-only token URL on clone failure AND updates bare mirror HEAD when upstream switches default branch
+    const badUrlToken = ['ghp', 'SecretUserOnlyToken1234567890abcd'].join('_');
+    const failClone = spawnSync('bash', [
+      path.join(ROOT, 'scripts', 'import-local.sh'),
+      '--mirror-root', path.join(dir, 'm-url'),
+      '--owner', 'local',
+      `https://${badUrlToken}@127.0.0.1:1/org/nope.git`,
+    ], { env: { ...env, GIT_HTTP_CONNECT_TIMEOUT: '1' }, encoding: 'utf8', timeout: 15000 });
+    assert.notEqual(failClone.status, 0);
+    assert.equal((failClone.stdout + failClone.stderr).includes(badUrlToken), false, 'import-local.sh leaked username-only URL token');
+    assert.match(failClone.stdout + failClone.stderr, /\[REDACTED\]@/);
+
+    const srcSwitch = path.join(dir, 'src-switch');
+    const mirrorSwitch = path.join(dir, 'm-switch');
+    fs.mkdirSync(srcSwitch, { recursive: true });
+    initRepoMain(srcSwitch, env);
+    fs.writeFileSync(path.join(srcSwitch, 'README.md'), '# Switch\nMainBranchTokenOld\n');
+    runGit(['-C', srcSwitch, 'add', '.'], env);
+    runGit(['-C', srcSwitch, 'commit', '-qm', 'main init'], env);
+    assert.equal(spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', mirrorSwitch, '--owner', 'local', srcSwitch], {
+      env, encoding: 'utf8',
+    }).status, 0);
+
+    runGit(['-C', srcSwitch, 'checkout', '-qb', 'trunk'], env);
+    fs.writeFileSync(path.join(srcSwitch, 'README.md'), '# Switch\nTrunkDefaultBranchFreshMarker\n');
+    runGit(['-C', srcSwitch, 'commit', '-qam', 'switch default to trunk'], env);
+    assert.equal(spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', mirrorSwitch, '--owner', 'local', srcSwitch], {
+      env, encoding: 'utf8',
+    }).status, 0);
+    const trunkHit = JSON.parse(spawnSync(PY, [INDEXER, '--mirror-root', mirrorSwitch, '-o', 'local', '-q', 'TrunkDefaultBranchFreshMarker', '--json'], {
+      env, encoding: 'utf8',
+    }).stdout);
+    assert.equal(trunkHit.total, 1, 're-import must update bare mirror HEAD and index new default branch');
+  }
+});

@@ -24,8 +24,9 @@
 #        EOF
 #        chmod 600 ~/.config/gitea-search-mcp/proxy.env
 #   3) 复制本文件到 ~/.config/systemd/user/，将下方 ExecStart 与 ReadWritePaths 中的
-#      /home/you/... 替换为真实路径（注意：若 GITEA_MIRROR_ROOT 在 /srv/gitea-mirror 等目录，
-#      必须同步加入 ReadWritePaths=，否则 SQLite WAL 只读检索也无法创建 -shm 共享内存文件！）：
+#      /home/you/... 替换为真实路径（说明：v2.0.4+ 静态只读检索可经 ?immutable=1 直接读取只读挂载上的
+#      SQLite WAL 索引；若同时启用了 sync_mirror 或后台 gitea-search-sync.timer 写入同一镜像根，
+#      请将真实镜像目录保留在 ReadWritePaths= 中以支持锁协调与 WAL 可见性）：
 #        systemctl --user daemon-reload
 #        systemctl --user enable --now gitea-search-mcp-proxy.service
 # ─────────────────────────────────────────────────────────────────────────────
@@ -42,7 +43,7 @@ StartLimitBurst=5
 Type=simple
 EnvironmentFile=%h/.config/gitea-search-mcp/proxy.env
 
-ExecStart=/bin/sh -c 'exec /usr/local/bin/mcp-proxy \
+ExecStart=/bin/sh -c 'if [ -z "${GITEA_PROXY_API_KEY:-}" ] || [ "$GITEA_PROXY_API_KEY" = "REPLACE_WITH_openssl_rand_hex_32" ]; then echo "CONFIG_ERROR: set a real non-empty GITEA_PROXY_API_KEY in proxy.env" >&2; exit 2; fi; exec /usr/local/bin/mcp-proxy \
     --host 127.0.0.1 \
     --port 8123 \
     --apiKey "$GITEA_PROXY_API_KEY" \
@@ -62,7 +63,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-# 镜像目录（含 state/ 下的 SQLite WAL -shm/-wal）与配置目录必须可写；若镜像不在 %h/git-mirror 请同步修改：
+# 若需调用 sync_mirror 或与后台 gitea-search-sync.timer 并发共享 WAL 索引，请保留真实镜像路径可写；纯静态只读镜像可省略该行：
 ReadWritePaths=%h/git-mirror
 ReadWritePaths=%h/.config/gitea-search-mcp
 ReadWritePaths=%h/.cache

@@ -47,9 +47,9 @@ for p in _SEARCH_PATHS:
 # 仍然失败时不再静默：记录原因，由 --repos 分支向 stderr 明确报告。
 _MIRROR_STATE_IMPORT_ERROR = None
 try:
-    from mirror_state import parse_sync_status, read_sync_state, sync_summary
+    from mirror_state import parse_sync_status, parse_timestamp_epoch, read_sync_state, sync_summary
 except ImportError as _exc:
-    parse_sync_status = read_sync_state = sync_summary = None
+    parse_sync_status = parse_timestamp_epoch = read_sync_state = sync_summary = None
     _MIRROR_STATE_IMPORT_ERROR = str(_exc)
 
 try:
@@ -222,7 +222,9 @@ def all_repos():
         found_dir = True
         for entry in os.listdir(mdir):
             if entry.endswith(".git") and os.path.isdir(os.path.join(mdir, entry)):
-                out.append(f"{owner}/{entry[:-4]}")
+                rname = entry[:-4]
+                if rname and rname not in (".", "..") and _REPO_PART_RE.fullmatch(rname):
+                    out.append(f"{owner}/{rname}")
     if not found_dir:
         die(f"镜像目录不存在：{MIRROR}（先跑 {SYNC}）")
     return sorted(out)
@@ -246,10 +248,6 @@ def resolve_repo(repo):
     repo_id = candidates[0]
     owner, name = repo_id.split("/", 1)
     return repo_id, os.path.join(ROOT, owner, name + ".git")
-
-
-def mirror_dir(repo):
-    return resolve_repo(repo)[1]
 
 
 def pick_repos(patterns):
@@ -329,11 +327,21 @@ _CTRL_PATH_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def fmt_display_path(p):
-    """单行文本输出中的路径表示：无控制字符时保持原样；含换行/Tab/控制字符时转为可逆 JSON 字符串。"""
+    """单行文本输出中的路径表示：无控制字符且不以双引号开头时保持原样；否则转为可逆 JSON 字符串。"""
     s = str(p or "")
-    if _CTRL_PATH_RE.search(s):
+    if _CTRL_PATH_RE.search(s) or s.startswith('"'):
         return json.dumps(s, ensure_ascii=False)
     return s
+
+
+def _decode_utf8_prefix(raw_bytes):
+    """Strip any trailing incomplete multi-byte UTF-8 sequence before decoding truncated byte slices."""
+    b = raw_bytes
+    while b and (b[-1] & 0xC0) == 0x80:
+        b = b[:-1]
+    if b and b[-1] >= 0xC0:
+        b = b[:-1]
+    return b.decode("utf-8", "replace")
 
 
 def _stream(cmd, cap, stage, ok_rcs=(0,)):
@@ -351,13 +359,14 @@ def _stream(cmd, cap, stage, ok_rcs=(0,)):
                 # 逐行读取时行终止符可能是 "\n"(LF) 或 "\r\n"(CRLF)，两种都要剥除。
                 # 注意不能用 rstrip("\r\n")：那会把行内容尾部的其它 CR 一并吃掉。
                 s = raw.decode("utf-8", "replace")
-                if len(s) > STREAM_LINE_CAP:
-                    # 2.0.3：单行硬上限，防止压缩/打包产物的超长行让 JSON 输出与 Node 侧缓冲无界增长。
-                    s = s[:STREAM_LINE_CAP] + "\n"
                 if s.endswith("\n"):
                     s = s[:-1]
                 if s.endswith("\r"):
                     s = s[:-1]
+                if len(s) > STREAM_LINE_CAP:
+                    # 2.0.3 + 2.0.4 GPT-01：保留 STREAM_LINE_CAP + 1 作为「发生过截断」的精确标记，
+                    # 供 fmt_json 输出 clipped=true 由 MCP 在裁剪前执行完整原文脱敏。
+                    s = s[: STREAM_LINE_CAP + 1]
                 lines.append(s)
                 if len(lines) >= cap:
                     capped = True
@@ -476,12 +485,21 @@ def _stream_grep_nz(cmd, oid, cap, stage, ok_rcs=(0, 1), count_only=False):
         read_error = None
         frame_error = None
         buf = bytearray()
+        overflow_text = False
+        max_text_bytes = STREAM_LINE_CAP * 4 + 16
         try:
             while True:
                 chunk = p.stdout.read(65536)
                 if not chunk:
                     break
-                buf.extend(chunk)
+                if overflow_text:
+                    nl_in_chunk = chunk.find(10)
+                    if nl_in_chunk < 0:
+                        continue
+                    buf.extend(chunk[nl_in_chunk:])
+                    overflow_text = False
+                else:
+                    buf.extend(chunk)
                 while True:
                     nul1 = buf.find(0)
                     if nul1 < 0:
@@ -501,12 +519,14 @@ def _stream_grep_nz(cmd, oid, cap, stage, ok_rcs=(0, 1), count_only=False):
                         break
                     nl = buf.find(10, nul2 + 1)
                     if nl < 0:
-                        if len(buf) - (nul2 + 1) > STREAM_LINE_CAP * 2:
-                            del buf[nul2 + 1 + STREAM_LINE_CAP :]
+                        if len(buf) - (nul2 + 1) > max_text_bytes:
+                            del buf[nul2 + 1 + max_text_bytes :]
+                            overflow_text = True
                         break
                     raw_head = bytes(buf[:nul1])
                     raw_lno = bytes(buf[nul1 + 1 : nul2])
-                    raw_txt = bytes(buf[nul2 + 1 : nl])
+                    raw_txt_full = bytes(buf[nul2 + 1 : nl])
+                    was_overflow = len(raw_txt_full) >= max_text_bytes
                     del buf[: nl + 1]
                     if not raw_head.startswith(prefix) or not raw_lno.isdigit():
                         frame_error = "malformed git grep -z record header"
@@ -523,13 +543,12 @@ def _stream_grep_nz(cmd, oid, cap, stage, ok_rcs=(0, 1), count_only=False):
                                 killed = True
                             break
                     else:
-                        if raw_txt.endswith(b"\r"):
-                            raw_txt = raw_txt[:-1]
+                        raw_txt = raw_txt_full[:-1] if (not was_overflow and raw_txt_full.endswith(b"\r")) else raw_txt_full
                         path_s = raw_head[len(prefix) :].decode("utf-8", "replace")
                         lno_s = raw_lno.decode("ascii")
-                        txt_s = raw_txt.decode("utf-8", "replace")
-                        if len(txt_s) > STREAM_LINE_CAP:
-                            txt_s = txt_s[:STREAM_LINE_CAP]
+                        txt_s = _decode_utf8_prefix(raw_txt) if was_overflow else raw_txt.decode("utf-8", "replace")
+                        if was_overflow or len(txt_s) > STREAM_LINE_CAP:
+                            txt_s = txt_s[:STREAM_LINE_CAP] + ("_" if len(txt_s) <= STREAM_LINE_CAP else txt_s[STREAM_LINE_CAP])
                         items.append((path_s, lno_s, txt_s))
                         if len(items) >= cap:
                             capped = True
@@ -559,7 +578,7 @@ def _stream_grep_nz(cmd, oid, cap, stage, ok_rcs=(0, 1), count_only=False):
                         lno_s = raw_lno.decode("ascii")
                         txt_s = raw_txt.decode("utf-8", "replace")
                         if len(txt_s) > STREAM_LINE_CAP:
-                            txt_s = txt_s[:STREAM_LINE_CAP]
+                            txt_s = txt_s[: STREAM_LINE_CAP + 1]
                         items.append((path_s, lno_s, txt_s))
         except (OSError, ValueError) as exc:
             read_error = exc
@@ -814,15 +833,17 @@ def fmt_text(recs, a, stats):
     else:
         seen = set()
         for repo, ref, path, lineno, text, _oid in recs:
+            disp_text = text[:STREAM_LINE_CAP] if len(text) > STREAM_LINE_CAP else text
+            dedup_key = (repo, ref, path, lineno, disp_text)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
             if a.mode == "content":
-                s = f"{repo}@{ref}:{fmt_display_path(path)}:{lineno}:{text}"
+                s = f"{repo}@{ref}:{fmt_display_path(path)}:{lineno}:{disp_text}"
             elif a.mode == "path":
                 s = f"{repo}@{ref}:{fmt_display_path(path)}"
             else:
-                s = f"{repo} {path} {lineno} {text}"
-            if s in seen:
-                continue
-            seen.add(s)
+                s = f"{repo} {path} {lineno} {disp_text}"
             lines.append(s)
         total = len(lines)
 
@@ -851,17 +872,25 @@ def fmt_json(recs, a, stats):
     results = []
     seen = set()
     for repo, ref, path, lineno, text, oid in recs:
-        key = (repo, ref, path, lineno, text, oid)
+        is_clipped = len(text) > STREAM_LINE_CAP
+        disp_text = text[:STREAM_LINE_CAP] if is_clipped else text
+        key = (repo, ref, path, lineno, disp_text, oid)
         if key in seen:
             continue
         seen.add(key)
         if a.mode == "content":
-            results.append({"repo": repo, "ref": ref, "path": path,
-                            "line": int(lineno) if lineno.isdigit() else None, "text": text, "commit": oid})
+            rec = {"repo": repo, "ref": ref, "path": path,
+                   "line": int(lineno) if lineno.isdigit() else None, "text": disp_text, "commit": oid}
+            if is_clipped:
+                rec["clipped"] = True
+            results.append(rec)
         elif a.mode == "path":
             results.append({"repo": repo, "ref": ref, "path": path})
         else:
-            results.append({"repo": repo, "commit": path, "date": lineno, "subject": text})
+            rec = {"repo": repo, "commit": path, "date": lineno, "subject": disp_text}
+            if is_clipped:
+                rec["clipped"] = True
+            results.append(rec)
     if a.mode == "message":
         results.sort(key=lambda r: r.get("repo", ""))  # 稳定排序：保留 git log 的时间倒序
     else:
@@ -1023,11 +1052,17 @@ def main():
                     if len(parts) == 2 and parts[0] not in OWNERS:
                         die(f"CONFIG_ERROR: -r {item} 不在配置的 GITEA_OWNERS ({OWNER}) 中")
                     sync_cmd.extend(["-r", "/".join(parts)])
+            if not sync_cmd:
+                die("CONFIG_ERROR: --sync-only 的 -r/--repo 不能为空白字符串")
         bash_bin = "/bin/bash" if os.path.exists("/bin/bash") else (shutil.which("bash") or "bash")
         try:
             # sync.sh does not read JSON or CLI options. Pass the resolved values,
             # rather than letting it fall back to another directory/owner.
             sync_env = dict(os.environ, GITEA_MIRROR_ROOT=ROOT, GITEA_OWNERS=OWNER)
+            if sys.executable:
+                sync_env.setdefault("GITQ_PYTHON", sys.executable)
+            if sys.prefix and sys.prefix != getattr(sys, "base_prefix", sys.prefix):
+                sync_env.setdefault("GITEA_VENV_PATH", sys.prefix)
             capture_status = a.sync_only and a.json
             sync_env["GITQ_SYNC_STATUS_STDOUT"] = "1" if capture_status else "0"
             sync_rc, sync_stderr, sync_stdout = run_sync(
@@ -1206,12 +1241,9 @@ def main():
             if st.get("status") in ("failed", "invalid"):
                 is_stale = True
             elif st.get("last_success"):
-                try:
-                    ts = time.mktime(time.strptime(st["last_success"][:19], "%Y-%m-%d %H:%M:%S"))
-                    if (time.time() - ts) > 24 * 3600:
-                        is_stale = True
-                except Exception:
-                    pass
+                ts = parse_timestamp_epoch(st["last_success"]) if parse_timestamp_epoch else None
+                if ts is not None and (time.time() - ts) > 24 * 3600:
+                    is_stale = True
         meta_map = {}
         index_exists = False
         if a.detail and indexer and hasattr(indexer, "get_repos_metadata"):
@@ -1242,10 +1274,16 @@ def main():
             for r in rl:
                 if a.detail:
                     d = meta_map.get(r, {})
-                    print(f"{r}\tbranch={d.get('default_branch') or '-'}\thead={d.get('head_sha') or '-'}\tdocs={d.get('doc_count', 0)}")
+                    idx_epoch = d.get("last_indexed_at")
+                    idx_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(idx_epoch)) if idx_epoch else "unindexed"
+                    print(
+                        f"{r}\tbranch={d.get('default_branch') or '-'}\thead={d.get('head_sha') or '-'}"
+                        f"\tdocs={d.get('doc_count', 0)}\tindexed={idx_str}"
+                    )
                 else:
                     print(r)
-            print(f"\n共 {len(rl)} 个仓；镜像 last_sync: {read_last_sync() or '未知'}")
+            stale_note = "；stale=true（距上次完整同步已超 24h 或最近同步失败）" if (a.detail and is_stale) else ""
+            print(f"\n共 {len(rl)} 个仓；镜像 last_sync: {read_last_sync() or '未知'}{stale_note}")
         return
 
     if not a.pattern:
