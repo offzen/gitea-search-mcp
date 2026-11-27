@@ -128,8 +128,11 @@ def check_invariants() -> list[tuple[str, str]]:
             fail("INV-07", f"lib/indexer.py: {fn_name}() must wrap DB connection in contextlib.closing()")
     for helper_rel in ("scripts/doctor-mcp.sh", "scripts/doctor-mcp.ps1"):
         helper_txt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
-        if "sqlite3.connect(" in helper_txt and "contextlib.closing(sqlite3.connect(" not in helper_txt:
-            fail("INV-07", f"{helper_rel}: embedded Python sqlite3.connect() must use contextlib.closing()")
+        if (
+            "contextlib.closing(sqlite3.connect(" not in helper_txt
+            and "contextlib.closing(_connect_readonly_db(" not in helper_txt
+        ):
+            fail("INV-07", f"{helper_rel}: embedded Python SQLite probe must use contextlib.closing(_connect_readonly_db(...))")
 
     # INV-08: sync.sh traps EXIT/INT/TERM on unified cleanup & embedded GITQ_ASKPASS passes POSIX sh -n.
     sync_src = (ROOT / "scripts" / "sync.sh").read_text(encoding="utf-8")
@@ -287,7 +290,15 @@ def check_invariants() -> list[tuple[str, str]]:
     if content_branch_m and "_stream(" in content_branch_m.group(1):
         fail("INV-21", "bin/gts: content search mode must not split git grep -z output with LF _stream()")
 
-    # INV-22 (GS204-#7): Read-only FTS/metadata entrypoints must not create state/ directories and must use _connect_readonly_db.
+    # INV-22 (GS204-#7): Read-only FTS/metadata entrypoints must not create state/ directories and must use _connect_readonly_db
+    # with eager page-1 PRAGMA schema_version probing (catches deferred WAL -shm OperationalError on read-only mounts).
+    ro_helper_m = re.search(r"def _connect_readonly_db\([\s\S]*?(?=\ndef |\Z)", indexer_src)
+    if (
+        not ro_helper_m
+        or "PRAGMA schema_version" not in ro_helper_m.group(0)
+        or "?immutable=1" not in ro_helper_m.group(0)
+    ):
+        fail("INV-22", "lib/indexer.py: _connect_readonly_db() must eagerly probe PRAGMA schema_version and fall back to ?immutable=1")
     for fn_name in ("get_repos_metadata", "search_fts", "get_stats", "run_doctor"):
         m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
         if not m or "get_db_path(mirror_root, create_dir=False)" not in m.group(0) or "_connect_readonly_db(" not in m.group(0):

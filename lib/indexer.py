@@ -354,14 +354,49 @@ def _perf_log_enabled():
 
 
 def _connect_readonly_db(db_path, timeout=2.0):
-    """Open an existing SQLite index strictly read-only without creating directories or WAL/SHM files on ro mounts."""
+    """Open an existing SQLite index strictly read-only without creating directories or WAL/SHM files on ro mounts.
+
+    sqlite3.connect('...?mode=ro') defers reading page 1 (and opening/creating -shm on WAL databases)
+    until the first statement runs. Probing PRAGMA schema_version eagerly forces any read-only mount /
+    0555 directory OperationalError to surface here so we can fall back cleanly to ?immutable=1.
+    """
     uri_base = Path(db_path).resolve().as_uri()
+    busy_ms = max(1, int(float(timeout) * 1000))
+    conn = None
     try:
-        return sqlite3.connect(f"{uri_base}?mode=ro", uri=True, timeout=timeout)
-    except sqlite3.OperationalError:
+        conn = sqlite3.connect(f"{uri_base}?mode=ro", uri=True, timeout=timeout)
+        conn.execute(f"PRAGMA busy_timeout={busy_ms};")
+        conn.execute("PRAGMA schema_version;").fetchone()
+        return conn
+    except sqlite3.OperationalError as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
         parent = os.path.dirname(os.path.abspath(db_path)) or "."
-        if not os.access(parent, os.W_OK) or not os.access(db_path, os.W_OK):
-            return sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
+        err_low = str(exc).lower()
+        if (
+            not os.access(parent, os.W_OK)
+            or not os.access(db_path, os.W_OK)
+            or "readonly" in err_low
+            or "read-only" in err_low
+        ):
+            imm = sqlite3.connect(f"{uri_base}?immutable=1", uri=True, timeout=timeout)
+            try:
+                imm.execute("PRAGMA schema_version;").fetchone()
+                return imm
+            except Exception:
+                imm.close()
+                raise
+        raise
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         raise
 
 
@@ -2667,8 +2702,7 @@ def inspect_dsh_sessions_health(dsh_home=None):
         if os.path.exists(sq_db + "-wal"):
             sq_wal_mb = round(os.path.getsize(sq_db + "-wal") / (1024 * 1024), 2)
         try:
-            sq_uri = Path(sq_db).resolve().as_uri() + "?mode=ro"
-            with contextlib.closing(sqlite3.connect(sq_uri, uri=True, timeout=2.0)) as con:
+            with contextlib.closing(_connect_readonly_db(sq_db, timeout=2.0)) as con:
                 persisted_cnt = con.execute("SELECT COUNT(*) FROM persisted_sessions").fetchone()[0]
                 long_revs = con.execute(
                     "SELECT COUNT(*) FROM persisted_sessions WHERE (length(revision) - length(replace(revision, ':', ''))) >= 5 OR length(revision) > 100"

@@ -32,11 +32,13 @@ if [[ -z "$MIRROR_ROOT_CHECK" ]] && [[ -x "$GTS" ]]; then
   MIRROR_ROOT_CHECK="$("$GTS" --show-effective-config 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("mirror_root",""))' 2>/dev/null || true)"
 fi
 if [[ -n "$MIRROR_ROOT_CHECK" ]] && [[ -f "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" ]]; then
-  python3 - "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" <<'PY'
+  python3 - "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" "$ROOT_DIR/lib" <<'PY'
 import contextlib, pathlib, sqlite3, sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[2]).resolve()))
+from indexer import _connect_readonly_db
 db_path = pathlib.Path(sys.argv[1]).resolve()
 try:
-    with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as con:
+    with contextlib.closing(_connect_readonly_db(str(db_path), timeout=2.0)) as con:
         version = int(con.execute("PRAGMA user_version").fetchone()[0])
         try:
             has_docs = con.execute("SELECT 1 FROM docs_fts LIMIT 1").fetchone() is not None

@@ -69,6 +69,11 @@ function runGit(args, env, cwd) {
   return r.stdout.trim();
 }
 
+function initRepoMain(repoDir, env) {
+  runGit(['init', '-q', repoDir], env);
+  runGit(['-C', repoDir, 'symbolic-ref', 'HEAD', 'refs/heads/main'], env);
+}
+
 async function withStdioMcp(env, fn) {
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -104,7 +109,7 @@ test('GS204 #1/#2: session-rule deletion reconciliation, failure rollback, and m
   });
 
   // Seed org-a/alpha and org-b/beta
-  runGit(['init', '-q', '-b', 'main', srcA], baseEnv);
+  initRepoMain(srcA, baseEnv);
   fs.mkdirSync(path.join(srcA, '复盘'), { recursive: true });
   fs.writeFileSync(path.join(srcA, 'obsolete.md'), '# Obsolete\nDeletedDuringRuleChangeMarkerAlpha\n');
   fs.writeFileSync(path.join(srcA, '复盘', 'retro.md'), '# Retro A\nSessionRuleAlphaMarker\n');
@@ -114,7 +119,7 @@ test('GS204 #1/#2: session-rule deletion reconciliation, failure rollback, and m
   const bareA = path.join(mirror, 'org-a', 'alpha.git');
   runGit(['clone', '-q', '--mirror', srcA, bareA], baseEnv);
 
-  runGit(['init', '-q', '-b', 'main', srcB], baseEnv);
+  initRepoMain(srcB, baseEnv);
   fs.mkdirSync(path.join(srcB, '复盘'), { recursive: true });
   fs.writeFileSync(path.join(srcB, '复盘', 'retro-b.md'), '# Retro B\nSessionRuleBetaMarker\n');
   fs.writeFileSync(path.join(srcB, 'beta_mod.py'), 'def beta():\n    """BetaPythonPolicyMarker"""\n    return 2\n');
@@ -230,7 +235,7 @@ test('GS204 #3: targeted sync_mirror({ repo }) scopes indexing strictly to exact
   const makeRepo = (name, docText) => {
     const src = path.join(dir, name);
     fs.mkdirSync(src, { recursive: true });
-    runGit(['init', '-q', '-b', 'main', src], env);
+    initRepoMain(src, env);
     fs.writeFileSync(path.join(src, 'README.md'), `# ${name}\n${docText}\n`);
     runGit(['-C', src, 'add', '.'], env);
     runGit(['-C', src, 'commit', '-qm', 'init'], env);
@@ -299,7 +304,7 @@ test('GS204 #4: full-source secret redaction precedes snippet windowing/highligh
     GITEA_MAX_READ_BYTES: '140',
   });
 
-  runGit(['init', '-q', '-b', 'main', work], env);
+  initRepoMain(work, env);
   const pad70 = 'x'.repeat(70);
   fs.writeFileSync(
     path.join(work, 'handbook.md'),
@@ -446,7 +451,7 @@ test('GS204 #6: FTS bounded OR fallback enforces true token/prefix matching (rej
     GITEA_ALLOW_NO_JIEBA: '1',
   });
 
-  runGit(['init', '-q', '-b', 'main', work], env);
+  initRepoMain(work, env);
   // "api" appears ONLY inside "rapidly" -> only 1 true FTS term ("caddy"), must NOT pass >=2 term threshold!
   fs.writeFileSync(path.join(work, 'substr-noise.md'), '# Caddy Notes\nSystem deployed rapidly without downtime.\n');
   // True 2-term match across separate lines ("caddy" + "api")
@@ -532,7 +537,7 @@ test('GS204 #7: read paths never create state/ on unindexed roots and succeed on
     GITEA_ALLOW_NO_JIEBA: '1',
   });
 
-  runGit(['init', '-q', '-b', 'main', work], envUnindexed);
+  initRepoMain(work, envUnindexed);
   fs.writeFileSync(path.join(work, 'README.md'), '# ReadOnlyMountDoc\nReadOnlySentinelToken204\n');
   runGit(['-C', work, 'add', '.'], envUnindexed);
   runGit(['-C', work, 'commit', '-qm', 'init ro fixture'], envUnindexed);
@@ -571,6 +576,7 @@ test('GS204 #7: read paths never create state/ on unindexed roots and succeed on
   assert.equal(fs.existsSync(perfFile), false, 'GITEA_PERF_LOG=0 must suppress perf-metrics.jsonl creation');
 
   if (!IS_WIN) {
+    fs.chmodSync(dir, 0o755);
     const stateDir = path.join(indexedMirror, 'state');
     for (const f of fs.readdirSync(stateDir)) {
       const fp = path.join(stateDir, f);
@@ -592,5 +598,50 @@ test('GS204 #7: read paths never create state/ on unindexed roots and succeed on
     assert.equal(rDetail.isError, undefined, rDetail.content[0].text);
     assert.match(rDetail.content[0].text, /acme\/ro\tbranch=main.*docs=1/);
   });
+
+  const docRo = spawnSync(PY, [INDEXER, '--mirror-root', indexedMirror, '-o', 'acme', '--doctor', '--json'], {
+    env: envIndexed, encoding: 'utf8',
+  });
+  assert.equal(docRo.status, 0, docRo.stderr);
+  assert.equal(JSON.parse(docRo.stdout).fts_index.aligned_1to1, true);
+
+  // When running as root on POSIX (e.g. container CI where CAP_DAC_OVERRIDE bypasses 0555),
+  // also verify under unprivileged UID 65534 so deferred WAL -shm EACCES is always exercised!
+  if (!IS_WIN && typeof process.getuid === 'function' && process.getuid() === 0) {
+    const dropProbe = spawnSync(PY, ['-c', [
+      'import json, os, shutil, sys, tempfile',
+      'td = tempfile.mkdtemp(dir="/tmp", prefix="gts-ro-uid-")',
+      'try:',
+      '    os.chmod(td, 0o755)',
+      '    lib_copy = os.path.join(td, "lib")',
+      `    shutil.copytree(${JSON.stringify(path.join(ROOT, 'lib'))}, lib_copy)`,
+      '    for root_d, dirs, files in os.walk(lib_copy):',
+      '        os.chmod(root_d, 0o755)',
+      '        for fn in files: os.chmod(os.path.join(root_d, fn), 0o644)',
+      '    ro_mirror = os.path.join(td, "ro-mirror")',
+      '    os.makedirs(os.path.join(ro_mirror, "state"), exist_ok=True)',
+      `    shutil.copy2(${JSON.stringify(path.join(indexedMirror, 'state', 'gitea-fts.sqlite'))}, os.path.join(ro_mirror, "state", "gitea-fts.sqlite"))`,
+      '    os.chmod(os.path.join(ro_mirror, "state", "gitea-fts.sqlite"), 0o444)',
+      '    os.chmod(os.path.join(ro_mirror, "state"), 0o555)',
+      '    os.chmod(ro_mirror, 0o555)',
+      '    pid = os.fork()',
+      '    if pid == 0:',
+      '        os.setgid(65534); os.setuid(65534)',
+      '        sys.path.insert(0, lib_copy)',
+      '        import indexer',
+      '        res = indexer.search_fts(ro_mirror, "ReadOnlySentinelToken204", owners=["acme"])',
+      '        meta = indexer.get_repos_metadata(ro_mirror, ["acme/ro"])',
+      '        assert not res.get("error") and res["total"] == 1, res',
+      '        assert meta["repos"]["acme/ro"]["doc_count"] == 1, meta',
+      '        os._exit(0)',
+      '    _, st = os.waitpid(pid, 0)',
+      '    os.chmod(ro_mirror, 0o755); os.chmod(os.path.join(ro_mirror, "state"), 0o755)',
+      '    assert st == 0, f"child failed status={st}"',
+      'finally:',
+      '    shutil.rmtree(td, ignore_errors=True)',
+    ].join('\n')], { env: envIndexed, encoding: 'utf8' });
+    assert.equal(dropProbe.status, 0, `unprivileged WAL ro probe failed: ${dropProbe.stderr}`);
+  }
+
   assert.equal(fs.existsSync(perfFile), false);
 });

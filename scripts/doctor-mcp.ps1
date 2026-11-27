@@ -73,9 +73,10 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 db_path = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(pathlib.Path(sys.argv[2]).resolve()))
+from indexer import _connect_readonly_db
 try:
-    uri = db_path.as_uri() + '?mode=ro'
-    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as con:
+    with contextlib.closing(_connect_readonly_db(str(db_path), timeout=2.0)) as con:
         version = int(con.execute('PRAGMA user_version').fetchone()[0])
         try:
             has_docs = con.execute('SELECT 1 FROM docs_fts LIMIT 1').fetchone() is not None
@@ -89,7 +90,7 @@ try:
 except Exception as exc:
     print(f'WARN: unable to inspect SQLite FTS5 index {db_path} read-only: {exc}')
 '@
-    & $pyCmd -c $checkCode $ftsDb
+    & $pyCmd -c $checkCode $ftsDb (Join-Path $RootDir 'lib')
   } else {
     Write-Output "SQLite FTS5 index check: python unavailable to inspect $ftsDb read-only."
   }
