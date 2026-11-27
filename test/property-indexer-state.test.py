@@ -13,6 +13,7 @@ from pathlib import Path
 import random
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,18 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import indexer
+
+
+def _rmtree(path: Path) -> None:
+    """Windows-safe rmtree that clears read-only bits on .git/objects/* files."""
+    def _on_err(func, p, _exc):
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        func(p)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_err)
+    else:
+        shutil.rmtree(path, onerror=_on_err)
 
 
 def run_git(*args: str, cwd: Path | None = None) -> str:
@@ -201,7 +214,7 @@ class StatefulIndexerPropertyTest(unittest.TestCase):
         # Finally remove one repo from alpha, run scoped full rebuild on alpha,
         # and verify alpha's vanished repo is pruned while beta stays intact.
         removed_key = ("alpha", "r2")
-        shutil.rmtree(self.repos[removed_key][1])
+        _rmtree(self.repos[removed_key][1])
         del self.repos[removed_key]
         del self.model[removed_key]
         self._build(owners=["alpha"], full=True)
