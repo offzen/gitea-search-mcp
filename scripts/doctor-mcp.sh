@@ -32,13 +32,22 @@ if [[ -z "$MIRROR_ROOT_CHECK" ]] && [[ -x "$GTS" ]]; then
   MIRROR_ROOT_CHECK="$("$GTS" --show-effective-config 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("mirror_root",""))' 2>/dev/null || true)"
 fi
 if [[ -n "$MIRROR_ROOT_CHECK" ]] && [[ -f "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" ]]; then
-  python3 - "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" "$ROOT_DIR/lib" <<'PY'
+  python3 - "$MIRROR_ROOT_CHECK/state/gitea-fts.sqlite" <<'PY'
 import contextlib, pathlib, sqlite3, sys
-sys.path.insert(0, str(pathlib.Path(sys.argv[2]).resolve()))
-from indexer import _connect_readonly_db
 db_path = pathlib.Path(sys.argv[1]).resolve()
+def _open_ro(p):
+    u = p.as_uri()
+    c = None
+    try:
+        c = sqlite3.connect(u + "?mode=ro", uri=True, timeout=2.0)
+        c.execute("PRAGMA schema_version").fetchone()
+        return c
+    except sqlite3.OperationalError:
+        if c is not None:
+            c.close()
+        return sqlite3.connect(u + "?immutable=1", uri=True, timeout=2.0)
 try:
-    with contextlib.closing(_connect_readonly_db(str(db_path), timeout=2.0)) as con:
+    with contextlib.closing(_open_ro(db_path)) as con:
         version = int(con.execute("PRAGMA user_version").fetchone()[0])
         try:
             has_docs = con.execute("SELECT 1 FROM docs_fts LIMIT 1").fetchone() is not None

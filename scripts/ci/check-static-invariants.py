@@ -130,9 +130,9 @@ def check_invariants() -> list[tuple[str, str]]:
         helper_txt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
         if (
             "contextlib.closing(sqlite3.connect(" not in helper_txt
-            and "contextlib.closing(_connect_readonly_db(" not in helper_txt
+            and "contextlib.closing(_open_ro(" not in helper_txt
         ):
-            fail("INV-07", f"{helper_rel}: embedded Python SQLite probe must use contextlib.closing(_connect_readonly_db(...))")
+            fail("INV-07", f"{helper_rel}: embedded Python SQLite probe must use contextlib.closing(_open_ro(...))")
 
     # INV-08: sync.sh traps EXIT/INT/TERM on unified cleanup & embedded GITQ_ASKPASS passes POSIX sh -n.
     sync_src = (ROOT / "scripts" / "sync.sh").read_text(encoding="utf-8")

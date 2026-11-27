@@ -1408,12 +1408,15 @@ def build_fts_query(raw_query):
     clean_tokens = []
     fts_parts = []
     for tok in raw_tokens:
+        trailing_star = tok.endswith("*")
+        if trailing_star:
+            tok = tok.rstrip("*")
         # 仅保留含字母/数字/中日韩文字的词项，剔除孤立的 `_` `-` `.` `/` `:` `*` 等纯符号（FTS5 unicode61 将 `_` 视为分隔符）
         if not re.search(r'[A-Za-z0-9\u4e00-\u9fff]', tok):
             continue
         clean_tokens.append(tok)
         esc = tok.replace('"', '""')
-        if tok in prefix_words and q.endswith(tok + "*") or (tok + "*") in q:
+        if trailing_star or (tok in prefix_words and q.endswith(tok + "*")) or (tok + "*") in q:
             fts_parts.append(f'"{esc}"*')
         else:
             fts_parts.append(f'"{esc}"')
@@ -1436,6 +1439,9 @@ def _extract_fts_or_parts(raw_query):
     core_tokens = []
     seen = set()
     for tok in raw_tokens:
+        trailing_star = tok.endswith("*")
+        if trailing_star:
+            tok = tok.rstrip("*")
         if not re.search(r'[A-Za-z0-9\u4e00-\u9fff]', tok):
             continue
         if tok in FTS_FALLBACK_STOPWORDS:
@@ -1445,7 +1451,7 @@ def _extract_fts_or_parts(raw_query):
             continue
         seen.add(low)
         esc = tok.replace('"', '""')
-        is_prefix = (tok in prefix_words and q.endswith(tok + "*")) or ((tok + "*") in q)
+        is_prefix = trailing_star or (tok in prefix_words and q.endswith(tok + "*")) or ((tok + "*") in q)
         or_parts.append(f'"{esc}"*' if is_prefix else f'"{esc}"')
         core_tokens.append(tok)
     if len(or_parts) < 3:
