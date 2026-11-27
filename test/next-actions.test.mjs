@@ -7,6 +7,7 @@ import { EventEmitter } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { failureResult } from '../lib/next-actions.mjs';
+import { _internal } from '../lib/server.mjs';
 
 for (const [raw, context, expected] of [
   [{ code: 2, err: 'CONFIG_ERROR: owners missing' }, 'search', 'CONFIG_ERROR'],
@@ -34,36 +35,18 @@ for (const [raw, context, expected] of [
 }
 
 // ── rc7 B8：run()/carry() 必须真的报告超时，并归因到 PROCESS_TIMEOUT ───────────────────────────
-// lib/server.mjs 顶层会连 MCP server，无法 import：从真实源码切出 carry()（run() 的两条 spawn
-// 路径都经它收尾），用桩子进程驱动「超时」「普通失败」等路径。
 const SERVER_SRC = fs.readFileSync(new URL('../lib/server.mjs', import.meta.url), 'utf8');
-function sliceFn(name) {
-  const start = SERVER_SRC.indexOf(`function ${name}(`);
-  let depth = 0;
-  let seen = false;
-  for (let i = start; i < SERVER_SRC.length; i += 1) {
-    if (SERVER_SRC[i] === '{') { depth += 1; seen = true; }
-    else if (SERVER_SRC[i] === '}') {
-      depth -= 1;
-      if (seen && depth === 0) return SERVER_SRC.slice(start, i + 1);
-    }
-  }
-  throw new Error(`找不到函数 ${name}`);
-}
 
 // ── v1.2.3 C1：MCP 传给 argparse 的查询必须与控制选项机械分隔 ─────────────────────
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PY = process.platform === 'win32' ? 'python' : 'python3';
 
 function loadArgBuilders() {
-  const body = [
-    sliceFn('buildSearchArgs'),
-    sliceFn('buildListReposArgs'),
-    sliceFn('buildDocsArgs'),
-    'return { buildSearchArgs, buildListReposArgs, buildDocsArgs };',
-  ].join('\n');
-  // eslint-disable-next-line no-new-func
-  return new Function(body)();
+  return {
+    buildSearchArgs: _internal.buildSearchArgs,
+    buildListReposArgs: _internal.buildListReposArgs,
+    buildDocsArgs: _internal.buildDocsArgs,
+  };
 }
 
 test('C1 MCP argv builders bind option values and terminate options before queries', () => {
@@ -157,12 +140,11 @@ test('C1 search_code never syncs; --sync-only (sync_mirror) remains the explicit
   assert.equal(fs.readFileSync(fx.marker, 'utf8'), 'sync\n');
 });
 
-// eslint-disable-next-line no-new-func
-// carry() 依赖 2.0.3 新增的 killTree / ACTIVE_CHILDREN / MAX_CHILD_OUTPUT_BYTES / IS_WIN，一并从真实源码切出。
-const carry = new Function(
-  'IS_WIN', 'MAX_CHILD_OUTPUT_BYTES',
-  `const ACTIVE_CHILDREN = new Set(); ${sliceFn('killTree')}; ${sliceFn('carry')}; return carry;`,
-)(false, 64 * 1024 * 1024);
+const { carry } = _internal.createCarryImpl({
+  isWin: false,
+  maxChildOutputBytes: 64 * 1024 * 1024,
+  activeChildren: new Set(),
+});
 const runCarry = (p, timeoutMs) => new Promise((resolve) => carry(p, timeoutMs, resolve));
 
 /** 桩子进程：kill() 之后异步 emit close(null, signal)，与真实被信号杀死的进程一致。 */

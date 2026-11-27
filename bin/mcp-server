@@ -18,7 +18,8 @@ const args = process.argv.slice(2);
 if (args.includes('--dump-schema')) {
   const { dumpSchema } = await import(new URL('../lib/server.mjs', import.meta.url).href);
   const compact = args.includes('--compact');
-  process.stdout.write(JSON.stringify(dumpSchema({ compact }), null, 2) + '\n');
+  const compactDescriptions = args.includes('--compact-desc');
+  process.stdout.write(JSON.stringify(dumpSchema({ compact, compactDescriptions }), null, 2) + '\n');
   process.exit(0);
 }
 

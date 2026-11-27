@@ -1,0 +1,39 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// gitea-search-mcp · Cline / Roo Code / Kilo Code 配置模板
+//
+// 打开方式（推荐通过面板打开，避免手改错路径）：
+//   Cline 面板 → MCP Servers 图标 → Installed → Configure MCP Servers
+//   （底层文件：globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json）
+//
+// ⭐ 安全重点：autoApprove / alwaysAllow 白名单仅放行 4 个只读检索工具，
+//    **故意排除 sync_mirror**（唯一带 destructiveHint: true 的写镜像工具，会执行
+//    git remote update --prune 修剪上游已删分支，应保留人工确认或交由定时任务执行）。
+// ─────────────────────────────────────────────────────────────────────────────
+{
+  "mcpServers": {
+    "gitea-search": {
+      "command": "/usr/local/bin/node",
+      "args": [
+        "/opt/gitea-search-mcp/bin/mcp-server"
+      ],
+      "env": {
+        "GITEA_MIRROR_ROOT": "/srv/gitea-mirror",
+        "GITEA_OWNERS": "acme-team"
+      },
+      "disabled": false,
+      "timeout": 60,
+      "autoApprove": [
+        "search_code",
+        "search_docs",
+        "read_file",
+        "list_repositories"
+      ],
+      "alwaysAllow": [
+        "search_code",
+        "search_docs",
+        "read_file",
+        "list_repositories"
+      ]
+    }
+  }
+}

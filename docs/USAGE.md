@@ -52,14 +52,16 @@
 |---|---|---|
 | `query` | string | **必填**。自然语言关键词或短语（如 `"反向代理 502 证书配置"`） |
 | `repo` | string | 限定仓库，规则与 `search_code` 完全一致（`owner/repo` 完整身份 / 裸名按仓名子串 / `*` `?` 整名通配 / 逗号分隔多个，如 `"session*"`） |
-| `kind` | string | 资产类型软分区，支持逗号分隔：`doc` / `session` / `config` / `script`。**省略则全库检索** |
+| `kind` | string | 资产类型软分区，支持逗号分隔：`doc` / `session` / `config` / `script`（通过 `GITEA_INDEX_EXTS` 纳入源码后缀时还可用 `code`）。**省略则全库检索** |
 | `max_results` | integer | 返回匹配文档数上限，**默认 5** |
 
-**四类内容分区（`kind`）典型用途**：
-- `session`：检索导出的历次长会话记录，定位历史排障经验、技术决策背景与踩坑教训；
+> **多词长查询智能回退（v2.0.4）**：`search_docs` 首轮执行严格全词 `AND` 检索（保证精准文档零开销优先）；当有效词项 `≥ 3` 且全词 `AND` 返回 0 命中时，自动回退为有界 `OR` 相关度检索（至少匹配 `≥ 2` 个不同核心技术词并按匹配词数 + BM25 排序），同时在首行显式标注回退状态。
+
+**内容分区（`kind`）典型用途**：
+- `session`：检索导出的历次长会话记录（默认匹配 `sessions/` 与 `session-summaries.md`，可通过 `GITEA_SESSION_PATHS` 扩展中文目录如 `会话记录,复盘`），定位历史排障经验、技术决策背景与踩坑教训；
 - `doc`：检索技术手册、设计文档、README 与 Runbook；
-- `config`：检索 `*.yml`、`*.toml`、`*.conf`、`*.json` 等配置文件（被默认敏感路径护栏屏蔽的 `.env*`、凭据文件不会进入索引）；
-- `script`：检索 `*.sh`、`*.bash`、`*.service`、`*.timer`、`*.socket`；当前默认分类器把 `*.py` 归入 `code`，不会被 `kind: script` 命中。
+- `config`：检索 `*.yml`、`*.toml`、`*.conf`、`*.json` 及安全模板文件（如 `*.env.example`、`*.yaml.sample`；被默认敏感路径护栏屏蔽的真实 `.env`、凭据文件不会进入索引）；
+- `script`：检索 `*.sh`、`*.bash`、`*.service`、`*.timer`、`*.socket`；当前默认分类器把 `*.py` 归入 `code`，不会被 `kind: script` 命中（如需将 `.py`/`.ts` 等源码注释纳入 FTS 检索，可设置 `GITEA_INDEX_EXTS=+.py,+.ts` 并配合 `kind: "code"`）。
 
 ---
 
@@ -74,6 +76,7 @@
 | `ref` | string | 分支名、Tag 或 Commit SHA；省略时取该仓默认分支。必须是普通修订名：不得以 `-` 开头，不含 `:`、空白或控制字符，否则返回 `INVALID_REF`。若仓库中分支与标签同名（例如同时存在 `refs/heads/main` 与 `refs/tags/main`），Git 默认优先解析标签，建议显式传 `heads/<分支名>` 或 `refs/heads/<分支名>`（搜索结果中已自动给出消歧后的短名） |
 | `offset` | integer | 起始行号（基于 0 开始，默认为 `0`） |
 | `limit` | integer | 返回行数。**默认 400 行**；若需获取全文可显式传 `0`（受单次字节上限约束） |
+| `line_numbers` | boolean | 是否在每行前附带 `42→ ` 行号前缀（**默认 `false`**，保持纯正文便于直接复制；Agent 准备精确引用行号或修改代码时推荐传 `true`）。标题行始终显示 `(lines X-Y of Z)` |
 
 > **文件大小与行号**：单个文件超过 `GITEA_MAX_BLOB_BYTES`（默认 32 MiB）返回 `FILE_TOO_LARGE`，不会读入内存；「共 N 行」不含结尾换行产生的空行；`offset` 超出末尾或文件为空时返回明确提示而不是空正文。
 >
@@ -88,20 +91,21 @@
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `filter` | string | 仓库名称子串或通配符（如 `"acme/dsh-*"`）；省略则列出镜像库中所有仓库 |
+| `detail` | boolean | 默认为 `false`（仅列仓名以节省上下文）；设为 `true` 时直接从本地 SQLite 元数据读取每仓 `default_branch`、`head_sha`、`doc_count`（已索引文档数）、`last_indexed_at` 及全局 `stale` 状态（零 `git` 子进程开销） |
 
-适用于资产梳理、确认新建仓库是否已被同步，或在模糊记忆下进行仓库名称定位。
+适用于资产梳理、确认新建仓库是否已被同步、检查索引覆盖度，或在模糊记忆下进行仓库名称定位。
 
 ---
 
-### 2.5 `sync_mirror` —— 显式增量同步镜像与索引（`v2.0.3` 新增）
+### 2.5 `sync_mirror` —— 显式增量同步镜像与索引（`v2.0.3+`）
 
 调用底层 `gts --sync-only --json` 执行 `scripts/sync.sh` 增量镜像同步（`git remote update --prune`）并自动刷新 FTS5 索引。它是五个标准工具中**唯一会写镜像的工具**（MCP 注解 `readOnlyHint: false, destructiveHint: true, openWorldHint: true`），无兼容旧别名。
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| *(无参数)* | object (`{}`) | 不接受任何入参；同步目标与超时由服务端生效的 `GITEA_MIRROR_ROOT`、`GITEA_OWNERS`、`GITEA_SYNC_TIMEOUT` 及宿主 MCP `env` 中的 `GITEA_URL` / `GITEA_TOKEN` / `GITEA_REMOTE` 决定 |
+| `repo` | string | **可选**（`v2.0.4` 新增）。仅定向同步指定仓库（推荐 `"owner/repo"`，单 owner 或本地唯一镜像时可传裸仓名；多个逗号分隔），省去全库遍历；省略则同步全部配置的 `GITEA_OWNERS` |
 
-> **使用约定与防降级提示**：仅在刚 `git push` 后必须立刻检索到新提交时显式调用一次，切勿放入循环。`config.json` 有意不读取 `gitea.url` / `gitea.token`；若希望 `sync_mirror` 完成全量 API 仓单枚举（避免触发 `⚠️ SYNC_DEGRADED` 回退到 `disk`/`cache`），请在宿主 MCP `env` 中传入 `GITEA_URL`（以及 `GITEA_TOKEN` 或配置 `<mirror_root>/.sync-token` / `GITEA_REMOTE`）。单次仅支持单个 owner；另一轮同步进行中会安全返回 `⚠️ SYNC_BUSY`。
+> **使用约定与防降级提示**：仅在刚 `git push` 后必须立刻检索到新提交时显式调用一次，切勿放入循环。`config.json` 有意不读取 `gitea.url` / `gitea.token`；若希望 `sync_mirror` 完成全量 API 仓单枚举（避免触发 `⚠️ SYNC_DEGRADED` 回退到 `disk`/`cache`），请在宿主 MCP `env` 中传入 `GITEA_URL`（以及 `GITEA_TOKEN` 或配置 `<mirror_root>/.sync-token` / `GITEA_REMOTE`）。`v2.0.4` 起原生支持多 owner 顺序同步；部分仓失败时返回 `⚠️ PARTIAL_SYNC`，另一轮同步进行中会安全返回 `⚠️ SYNC_BUSY`。
 
 ---
 
@@ -113,6 +117,8 @@
 | `PARTIAL_RESULT(GIT_SEARCH_FAILED)` | 部分仓搜索失败，但其余仓有命中；结果**不完整** | 不要据此断言其余仓零命中；按失败详情修复该仓后重试。零命中且有失败仍按 `GIT_SEARCH_FAILED` 报错 |
 | `SYNC_BUSY` | 调用 `sync_mirror` 时另一轮同步正在进行，本次未同步 | 结果基于当前镜像（可能略旧）；稍后重试或查看 `state/last_status` |
 | `SYNC_DEGRADED` | `sync_mirror` 更新了已知仓，但枚举降级为缓存/本地目录，未取得完整仓单 | 新创建的仓库可能暂未被发现；检查远端 API/SSH 连通性后再调用 `sync_mirror` |
+| `PARTIAL_SYNC` | `sync_mirror` 部分仓库同步成功、部分仓库或 owner 失败 | 已成功仓库可正常检索；按返回尾部错误排查失败仓或远端权限 |
+| `INDEX_NOT_BUILT` / `FTS_QUERY_ERROR` | FTS5 索引库尚未创建或查询执行异常 | 执行 `gts --reindex` 建库，或用 `gts --doctor` 排查 SQLite 状态 |
 | `SYNC_MOVED` | 旧调用方向只读 `search_code` 传入了已移除的 `sync: true` 参数 | 本次未同步，仅基于当前镜像检索；需要刷新镜像请改调 `sync_mirror` |
 | `FILE_TOO_LARGE` | `read_file` 目标超过 `GITEA_MAX_BLOB_BYTES` | 用 `search_code` 定位片段；确需读取可调大该变量 |
 | `OUTPUT_TOO_LARGE` | 子进程输出超过 `GITEA_MAX_CHILD_OUTPUT_BYTES`，已终止 | 缩小 query、限定 `repo`、降低 `max_results` |

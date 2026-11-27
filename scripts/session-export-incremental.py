@@ -9,8 +9,9 @@ session-export-incremental.py —— DSH 会话增量导出为 Markdown（供 Gi
      指纹未变的会话/工作区跳过，避免每轮全量重写。
   3. **活跃会话跳过**：检测 session.lock 是否被进程持有（flock 非阻塞探测），
      正在写入的活跃会话跳过且不写指纹，下一轮自动补导。
-  4. **只导真用户消息**：type=="user/message" 且 data.source.kind=="user" 才导出正文；
-     系统注入消息（runtime-context / agent-instructions / skill-catalog）不导正文。
+  4. **只导真对话消息**：user/message 仅在 data.source.kind=="user" 时导出正文，同时导出
+     assistant/message 最终文本回复（跳过系统注入 runtime-context / agent-instructions /
+     skill-catalog 与 reasoning 思维链块）。
   5. **自动敏感信息脱敏（REDACT）**。
 
 用法：

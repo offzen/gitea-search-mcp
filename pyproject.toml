@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gitea-search-mcp"
-version = "2.0.3"
+version = "2.0.4"
 description = "Windows-capable gts launcher for gitea-search-mcp (Gitea/Forgejo/Git mirror hybrid search CLI)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -50,3 +50,10 @@ py-modules = ["gts_cli"]
 "share/gitea-search-mcp/bin" = ["bin/gts"]
 "share/gitea-search-mcp/lib" = ["lib/indexer.py", "lib/config.py", "lib/mirror_state.py"]
 "share/gitea-search-mcp/scripts" = ["scripts/sync.sh"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]

@@ -1,0 +1,87 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# gitea-search-mcp · 本机 HTTP 代理（systemd 用户级单元，供纯 HTTP/SSE 客户端接入）
+#
+# 用途：将纯 stdio 的 gitea-search-mcp 包装为仅监听本机回环（127.0.0.1）的 HTTP MCP 端点，
+#       供不支持本地 stdio 的客户端（如 Open WebUI、LibreChat、n8n、Dify 或远程隧道）接入。
+#
+# ⚠️ 两条关键安全边界（启用前必读）：
+#   1. 必须保留 `--host 127.0.0.1`：mcp-proxy 默认绑定 "::"（全部网卡），去掉该参数会将
+#      本地镜像仓库的读取能力直接暴露到局域网/公网。
+#   2. 单机单用户边界：mcp-proxy 通过命令行参数 `--apiKey` 接收密钥，shell 展开后该参数在
+#      本机 `/proc/<pid>/cmdline`（`ps aux`）中对同机其它本地用户可见（除非内核挂载了
+#      proc `hidepid=invisible`）。请仅在单人独享的开发机/服务器上使用，切勿直接用于多用户共享主机。
+#
+# ── 快速部署步骤（用户级服务，无需 root 运行）────────────────────────────────
+#   1) 安装 mcp-proxy 并查看绝对路径：
+#        npm i -g mcp-proxy
+#        command -v node mcp-proxy
+#   2) 创建权限 0600 的环境文件 ~/.config/gitea-search-mcp/proxy.env：
+#        mkdir -p ~/.config/gitea-search-mcp
+#        cat > ~/.config/gitea-search-mcp/proxy.env <<'EOF'
+#        GITEA_MIRROR_ROOT=/home/you/git-mirror
+#        GITEA_OWNERS=acme-team
+#        GITEA_PROXY_API_KEY=REPLACE_WITH_openssl_rand_hex_32
+#        EOF
+#        chmod 600 ~/.config/gitea-search-mcp/proxy.env
+#   3) 复制本文件到 ~/.config/systemd/user/，将下方 ExecStart 与 ReadWritePaths 中的
+#      /home/you/... 替换为真实路径（注意：若 GITEA_MIRROR_ROOT 在 /srv/gitea-mirror 等目录，
+#      必须同步加入 ReadWritePaths=，否则 SQLite WAL 只读检索也无法创建 -shm 共享内存文件！）：
+#        systemctl --user daemon-reload
+#        systemctl --user enable --now gitea-search-mcp-proxy.service
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=gitea-search-mcp HTTP proxy (stdio to Streamable HTTP/SSE, 127.0.0.1 only)
+Documentation=https://github.com/offzen/gitea-search-mcp
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/gitea-search-mcp/proxy.env
+
+ExecStart=/bin/sh -c 'exec /usr/local/bin/mcp-proxy \
+    --host 127.0.0.1 \
+    --port 8123 \
+    --apiKey "$GITEA_PROXY_API_KEY" \
+    -- /usr/local/bin/node \
+       %h/code/gitea-search-mcp/bin/mcp-server'
+
+WorkingDirectory=%h/code/gitea-search-mcp
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+KillMode=mixed
+KillSignal=SIGTERM
+
+# ── 沙箱加固 ──────────────────────────────────────────────────────────────────
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# 镜像目录（含 state/ 下的 SQLite WAL -shm/-wal）与配置目录必须可写；若镜像不在 %h/git-mirror 请同步修改：
+ReadWritePaths=%h/git-mirror
+ReadWritePaths=%h/.config/gitea-search-mcp
+ReadWritePaths=%h/.cache
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# 注意：切勿开启 MemoryDenyWriteExecute=yes，否则 Node.js V8 JIT 会直接崩溃
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=gitea-search-proxy
+
+[Install]
+WantedBy=default.target

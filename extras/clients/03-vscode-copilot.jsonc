@@ -1,0 +1,65 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// gitea-search-mcp · VS Code + GitHub Copilot (Agent Mode) 配置模板
+//
+// 放置位置（二选一）：
+//   A. 用户级（推荐，避免将本机绝对路径提交进业务 Git 仓库）：
+//      macOS   ~/Library/Application Support/Code/User/mcp.json
+//      Linux   ~/.config/Code/User/mcp.json
+//      Windows %APPDATA%\Code\User\mcp.json
+//   B. 项目级：<项目根>/.vscode/mcp.json
+//   命令面板入口："MCP: Open User Configuration" / "MCP: Open Workspace Folder Configuration"
+//
+// ⚠️ VS Code 专属差异（最容易写错的两点）：
+//   1. 顶层键是 "servers"，**不是** "mcpServers"（写错不会报错，列表直接为空）。
+//   2. "type": "stdio" 为必填项。
+//
+// 验证方式：命令面板 → "MCP: List Servers" → 选中 gitea-search → "Show Output"，
+// 看到 `[gitea-search-mcp] started; mirror=...; config_sources=...` 即表示挂载成功。
+// ─────────────────────────────────────────────────────────────────────────────
+{
+  "inputs": [],
+  "servers": {
+    "gitea-search": {
+      "type": "stdio",
+      "command": "/usr/local/bin/node",
+      "args": [
+        "/opt/gitea-search-mcp/bin/mcp-server"
+      ],
+      "env": {
+        "GITEA_MIRROR_ROOT": "/srv/gitea-mirror",
+        "GITEA_OWNERS": "acme-team"
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 可选：团队共享 .vscode/mcp.json 时使用 inputs 交互变量避免硬编码本机路径
+// {
+//   "inputs": [
+//     {
+//       "id": "mirror-root",
+//       "type": "promptString",
+//       "description": "Git 裸镜像根目录（<root>/<owner>/<repo>.git）",
+//       "default": "${userHome}/git-mirror"
+//     },
+//     {
+//       "id": "gitea-owners",
+//       "type": "promptString",
+//       "description": "要检索的 owner，多个用逗号分隔",
+//       "default": "acme-team"
+//     }
+//   ],
+//   "servers": {
+//     "gitea-search": {
+//       "type": "stdio",
+//       "command": "node",
+//       "args": ["/opt/gitea-search-mcp/bin/mcp-server"],
+//       "env": {
+//         "GITEA_MIRROR_ROOT": "${input:mirror-root}",
+//         "GITEA_OWNERS": "${input:gitea-owners}"
+//       }
+//     }
+//   }
+// }
+// ─────────────────────────────────────────────────────────────────────────────

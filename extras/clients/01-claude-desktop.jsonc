@@ -1,0 +1,43 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// gitea-search-mcp · Claude Desktop 配置模板（JSONC 说明版）
+//
+// 配置文件位置：
+//   macOS   ~/Library/Application Support/Claude/claude_desktop_config.json
+//   Windows %APPDATA%\Claude\claude_desktop_config.json
+//   Linux   ~/.config/Claude/claude_desktop_config.json
+//   快捷入口：Claude Desktop → Settings → Developer → Edit Config
+//
+// ⚠️ Claude Desktop 三条硬性约束：
+//   1. 最终落盘文件必须是纯 UTF-8 无 BOM 的严格 JSON（不能含 // 注释或尾随逗号）。
+//      可直接运行同目录 `bash render-configs.sh` 自动生成无注释的纯净 JSON。
+//   2. "command" 必须写 node 的绝对路径（如 /usr/local/bin/node 或 /opt/homebrew/bin/node）。
+//      GUI 应用启动时通常不继承交互式 shell 的 nvm/fnm PATH，只写 "node" 会报 spawn ENOENT。
+//   3. 修改后须完全退出 Claude Desktop（Quit / ⌘Q）再重开。
+//
+// ⚠️ 不要无故填写 GITEA_SEARCH_CONFIG：
+//   服务端会自动按需探测默认 ~/.config/gitea-search-mcp/config.json；
+//   若显式填写了 GITEA_SEARCH_CONFIG 但该文件尚未创建，按 fail-closed 契约会直接报 CONFIG_ERROR。
+// ─────────────────────────────────────────────────────────────────────────────
+{
+  "mcpServers": {
+    "gitea-search": {
+      "command": "/usr/local/bin/node",
+      "args": [
+        "/opt/gitea-search-mcp/bin/mcp-server"
+      ],
+      "env": {
+        "GITEA_MIRROR_ROOT": "/srv/gitea-mirror",
+        "GITEA_OWNERS": "acme-team"
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 进阶可选说明：
+//   · 多组织/多用户：GITEA_OWNERS 支持逗号分隔（如 "acme-team,infra-team"），
+//     v2.0.4 起检索与 sync_mirror 均原生支持多 owner。
+//   · 启用 sync_mirror 全量 API 枚举：在 env 中追加 "GITEA_URL": "https://git.example.com"，
+//     并将只读 Token（仅勾选 repo:read）写入 <GITEA_MIRROR_ROOT>/.sync-token（chmod 600），
+//     即可避免在客户端 JSON 中明文保存 Token。
+// ─────────────────────────────────────────────────────────────────────────────

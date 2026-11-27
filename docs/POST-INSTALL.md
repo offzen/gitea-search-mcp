@@ -41,7 +41,7 @@ bash scripts/sync.sh -q
 
 同步会访问 Gitea、写入本地 bare 镜像，并在成功后自动更新 FTS 索引；无需紧接着重复运行 `--build`。它不由验收脚本自动触发。Windows 原生 PowerShell 不能直接运行该 Bash 脚本，请使用 Git Bash 或既有镜像获取流程。
 
-若镜像路径与 owner 来自 JSON 配置或 CLI 参数，请使用 `gts --sync --repos --json`：CLI 会把最终生效的镜像路径和 owner 传给同步器。直接执行 `sync.sh` 仍需设置对应环境变量。当前同步器一次仅支持一个 owner；多 owner 的 `--sync` 会在写入前明确拒绝，请分别用 `gts --owners owner-a --sync --repos` 和 `gts --owners owner-b --sync --repos` 同步。
+若镜像路径与 owner 来自 JSON 配置或 CLI 参数，请使用 `gts --sync --repos --json`：CLI 会把最终生效的镜像路径和 owner（含逗号分隔的多 owner）传给同步器。直接执行 `sync.sh` 仍需设置对应环境变量。
 
 Windows 安装器默认安装 FTS 所需 jieba 和 MCP Node SDK，再建索引及按需注册 profile；`-SkipIndex` 只跳过索引及 FTS extra，仍安装 MCP SDK。安装器不会自动从远端下载仓库，首次同步仍需显式执行。
 
@@ -90,9 +90,9 @@ MCP 裸工具名为 `search_code`、`search_docs`、`read_file`、`list_reposito
 
 若独立探针通过但宿主里没有工具，优先检查 profile 是否选对、是否重载以及实际 `serverName`，不要重复同步或重建索引。若仓库存在但新提交搜不到，先确认内容已 push，再看同步状态；`MIRROR_STALE` 只是提示，不会自动同步。
 
-## 6. 可选：让 Agent 知道如何选工具
+## 6. 可选：让 Agent 知道如何选工具与客户端快捷模板
 
-仓库提供 [`extras/dsh-skill/gitea-search/SKILL.md`](../extras/dsh-skill/gitea-search/SKILL.md) 作为可选模板。安装器有意不自动复制它，以免覆盖用户已有 skill 或产生隐藏副作用。需要时请先查看当前宿主的 skill 目录和同名文件，再由用户显式复制或合并；**不要盲目覆盖同名 skill**。无论是否安装该模板，都应先以宿主实际工具表为准。
+`v2.0.4` 起服务端已在 MCP `initialize` 握手中内置精炼 `instructions`（自动向支持该字段的宿主传递检索分工与状态横幅规则）。此外仓库提供 [`extras/dsh-skill/gitea-search/SKILL.md`](../extras/dsh-skill/gitea-search/SKILL.md) 作为可选 skill 模板，以及 [`extras/clients/`](../extras/clients/README.md)（五大客户端配置与一键渲染脚本）和 [`extras/systemd/`](../extras/systemd/README.md)。安装器有意不自动复制 skill，以免覆盖用户已有 skill 或产生隐藏副作用。需要时请先查看当前宿主的 skill 目录和同名文件，再由用户显式复制或合并；**不要盲目覆盖同名 skill**。无论是否安装该模板，都应先以宿主实际工具表为准。
 
 ## 7. 回滚
 

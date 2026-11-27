@@ -1,0 +1,29 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// gitea-search-mcp · Google Antigravity 配置模板（JSONC 说明版）
+//
+// 配置文件位置：~/.gemini/config/mcp_config.json
+//   （也可在 Antigravity Agent 面板 ⋯ → MCP Servers → Manage MCP Servers → View raw config 打开）
+//
+// ⚠️ Antigravity 注意事项：
+//   1. 顶层键为 "mcpServers"，显式声明 "type": "stdio" 兼容性最佳。
+//   2. 保存配置后，在 Settings → Customizations → Installed MCP Servers 点击一次 Refresh 即可生效。
+//   3. 支持 ${VAR_NAME} 环境变量替换（v1.20+），但注意该替换由宿主完成而非服务端展开；
+//      若宿主未拿到对应环境变量，字面量 "${VAR}" 会被原样传入服务端。存放同步 Token 更推荐用
+//      <GITEA_MIRROR_ROOT>/.sync-token（chmod 600）文件方式。
+//   4. 除非使用非默认位置的配置文件，否则不要显式设置 GITEA_SEARCH_CONFIG（文件不存在会报 CONFIG_ERROR）。
+// ─────────────────────────────────────────────────────────────────────────────
+{
+  "mcpServers": {
+    "gitea-search": {
+      "type": "stdio",
+      "command": "/usr/local/bin/node",
+      "args": [
+        "/opt/gitea-search-mcp/bin/mcp-server"
+      ],
+      "env": {
+        "GITEA_MIRROR_ROOT": "/srv/gitea-mirror",
+        "GITEA_OWNERS": "acme-team"
+      }
+    }
+  }
+}

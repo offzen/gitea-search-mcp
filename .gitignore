@@ -28,3 +28,4 @@ secrets/
 .venv
 mirror/
 github_key.txt
+extras/clients/rendered/

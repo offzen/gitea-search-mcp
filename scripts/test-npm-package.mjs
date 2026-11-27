@@ -177,6 +177,7 @@ try {
     'lib/mirror_state.py',
     'lib/next-actions.mjs',
     'scripts/audit-usage.mjs',
+    'scripts/import-local.sh',
     'scripts/sync.sh',
     'scripts/probe-stdio.mjs',
     'scripts/doctor-mcp.sh',
@@ -189,6 +190,17 @@ try {
     'docs/OPERATIONS.md',
     'docs/BOUNDARIES.md',
     'docs/TOOL-NAMING.md',
+    'extras/clients/README.md',
+    'extras/clients/render-configs.sh',
+    'extras/clients/01-claude-desktop.jsonc',
+    'extras/clients/02-antigravity.jsonc',
+    'extras/clients/03-vscode-copilot.jsonc',
+    'extras/clients/04-cline.jsonc',
+    'extras/clients/05-zed.jsonc',
+    'extras/systemd/README.md',
+    'extras/systemd/gitea-search-mcp-proxy.service',
+    'extras/systemd/gitea-search-sync.service',
+    'extras/systemd/gitea-search-sync.timer',
   ];
   for (const rel of requiredPaths) {
     assert.equal(fs.existsSync(path.join(pkgRoot, rel)), true, `Missing required path in npm tarball: ${rel}`);

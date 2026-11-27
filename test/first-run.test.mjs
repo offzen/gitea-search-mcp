@@ -90,15 +90,19 @@ test('--sync attributes an indexer failure before generic sync failure', (t) => 
   assert.equal(result.stdout, '');
 });
 
-test('--sync rejects multiple owners before a partial or wrong-target sync', (t) => {
+test('--sync supports multiple owners and passes full owner list to sync.sh', (t) => {
   const { dir, env } = fixture(t);
-  const { result, captured } = syncCli(dir, env, ['--owners', 'one,two', '--sync', '--repos']);
-  assert.equal(result.status, 2);
-  assert.equal(captured, null);
-  assert.match(result.stderr, /exactly one owner/);
+  const mirror = path.join(dir, 'mirror');
+  fs.mkdirSync(path.join(mirror, 'one', 'alpha.git'), { recursive: true });
+  fs.mkdirSync(path.join(mirror, 'two', 'beta.git'), { recursive: true });
+  const { result, captured } = syncCli(dir, env, ['--mirror-root', mirror, '--owners', 'one,two', '--sync', '--repos', '--json']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(captured);
+  assert.equal(captured.env.GITEA_OWNERS, 'one,two');
+  assert.deepEqual(JSON.parse(result.stdout).repos, ['one/alpha', 'two/beta']);
 });
 
-test('direct sync.sh rejects multiple owners instead of silently truncating', { skip: !POSIX }, (t) => {
+test('direct sync.sh --list enumerates all configured owners instead of silently truncating', { skip: !POSIX }, (t) => {
   const { dir, env } = fixture(t);
   const mirror = path.join(dir, 'mirror');
   fs.mkdirSync(path.join(mirror, 'one', 'alpha.git'), { recursive: true });
@@ -108,10 +112,8 @@ test('direct sync.sh rejects multiple owners instead of silently truncating', { 
   const result = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '--list'], {
     encoding: 'utf8', env, timeout: 15000,
   });
-  assert.equal(result.status, 2, `${result.stdout}\n${result.stderr}`);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /exactly one owner/);
-  assert.doesNotMatch(result.stdout, /alpha|beta/);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.deepEqual(result.stdout.trim().split('\n').sort(), ['one/alpha', 'two/beta']);
 });
 
 test('--sync rejects invalid explicit configuration before starting a child', (t) => {

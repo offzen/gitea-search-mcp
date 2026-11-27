@@ -552,6 +552,8 @@ def search_repo(repo, a, and_words=None):
         elif target_type not in ("commit", "tree"):
             continue
         oid = target_oid
+        # 内容和路径命中携带 ref，同一提交的第二个分支仍需出现在结果中；
+        # message 记录的身份是提交，共享同一 tip 时可直接复用已完成的扫描。
         if oid in scanned:
             begin, end = scanned[oid]
             if a.mode != "message":
@@ -807,7 +809,7 @@ def main():
     ap.add_argument("-D", "--doc", "--session", dest="doc_mode", action="store_true",
                     help="使用 SQLite FTS5 毫秒级全文检索文档与会话")
     ap.add_argument("--kind", default=None,
-                    help="按内容类型过滤（逗号分隔）：doc/session/config/script")
+                    help="按内容类型过滤（逗号分隔）：doc/session/config/script/code")
     ap.add_argument("--reindex", action="store_true", help="增量更新文档与会话 FTS5 索引")
     ap.add_argument("--full", action="store_true", help="配合 --reindex 安全全量重建 owner-aware 索引")
     ap.add_argument("--fts-stats", action="store_true", help="查看 FTS5 索引库统计信息")
@@ -826,6 +828,7 @@ def main():
     ap.add_argument("--sync-only", dest="sync_only", action="store_true",
                     help="只同步镜像与索引，不搜索（供 MCP sync_mirror 使用）")
     ap.add_argument("--repos", action="store_true", help="只列出镜像里的仓")
+    ap.add_argument("--detail", action="store_true", help="配合 --repos 输出每仓默认分支、HEAD、FTS 文档数与索引时间")
     a = ap.parse_args()
     a.mode = a.mode or "content"
     if a.sync_only:
@@ -861,12 +864,21 @@ def main():
 
     sync_busy = False
     sync_stdout = ""
+    sync_failed_rc = 0
     if a.sync:
-        if len(OWNERS) != 1:
-            die("CONFIG_ERROR: --sync currently supports exactly one owner; "
-                "sync each owner separately with --owners before searching multiple owners")
         if not os.path.exists(SYNC):
             die(f"同步脚本不存在：{SYNC}")
+        sync_cmd = []
+        if a.sync_only and a.repo:
+            for chunk in a.repo:
+                for raw_item in chunk.split(","):
+                    item = raw_item.strip()
+                    if not item:
+                        continue
+                    parts = _repo_arg(item)
+                    if len(parts) == 2 and parts[0] not in OWNERS:
+                        die(f"CONFIG_ERROR: -r {item} 不在配置的 GITEA_OWNERS ({OWNER}) 中")
+                    sync_cmd.extend(["-r", "/".join(parts)])
         bash_bin = "/bin/bash" if os.path.exists("/bin/bash") else (shutil.which("bash") or "bash")
         try:
             # sync.sh does not read JSON or CLI options. Pass the resolved values,
@@ -875,7 +887,7 @@ def main():
             capture_status = a.sync_only and a.json
             sync_env["GITQ_SYNC_STATUS_STDOUT"] = "1" if capture_status else "0"
             sync_rc, sync_stderr, sync_stdout = run_sync(
-                [bash_bin, SYNC, "-q"], sync_env, sync_timeout_seconds(), capture_status)
+                [bash_bin, SYNC, "-q"] + sync_cmd, sync_env, sync_timeout_seconds(), capture_status)
             if sync_stderr:
                 print(sync_stderr, end="" if sync_stderr.endswith("\n") else "\n", file=sys.stderr)
             if sync_rc == SYNC_BUSY_RC:
@@ -889,36 +901,57 @@ def main():
                 if index_failure:
                     die(f"INDEX_UPDATE_FAILED: 索引更新失败 rc={index_failure[1]}",
                         code=sync_rc or 1)
-                die(f"SYNC_FAILED: 同步脚本退出码 {sync_rc}", code=sync_rc or 1)
+                if capture_status and "SYNC_STATUS_RECORD " in (sync_stdout or ""):
+                    sync_failed_rc = sync_rc or 1
+                else:
+                    die(f"SYNC_FAILED: 同步脚本退出码 {sync_rc}", code=sync_rc or 1)
         except SystemExit:
             raise
         except Exception as e:
             die(f"执行同步失败：{e}（Windows 环境建议通过 PowerShell 执行 scripts\\setup-windows.ps1 或 git 镜像拉取）")
 
     if a.sync_only:
-        status = "busy" if sync_busy else "ok"
+        status = "busy" if sync_busy else ("failed" if sync_failed_rc else "ok")
         if a.json:
             details = {}
+            raw_record = ""
             if not sync_busy and parse_sync_status:
                 # Read this run's record while another sync may replace state/last_status.
                 prefix = "SYNC_STATUS_RECORD "
-                record = next((line[len(prefix):] for line in reversed(sync_stdout.splitlines())
-                               if line.startswith(prefix)), "")
-                details = parse_sync_status(record)
+                raw_record = next((line[len(prefix):] for line in reversed(sync_stdout.splitlines())
+                                   if line.startswith(prefix)), "")
+                details = parse_sync_status(raw_record)
+            owners_failed = []
+            m_of = re.search(r"(?:^|\s)owners_failed=([^\s]+)", raw_record)
+            if m_of:
+                owners_failed = [x for x in m_of.group(1).split(",") if x]
             enum_source = details.get("enum_source")
             degraded = details.get("degraded", False) or enum_source in ("cache", "disk")
+            if sync_failed_rc and (details.get("ok") or 0) > 0:
+                out_status = "partial"
+            elif sync_failed_rc:
+                out_status = "failed"
+            elif degraded:
+                out_status = "degraded"
+            else:
+                out_status = status
             print(json.dumps({
-                "status": "degraded" if degraded else status,
+                "status": out_status,
                 "owners": OWNERS,
+                **({"owners_failed": owners_failed} if owners_failed else {}),
                 "degraded": degraded,
                 "enum_source": enum_source,
                 **({"enum_issue": details["enum_issue"]} if details.get("enum_issue") else {}),
                 "cache_stale": details.get("cache_stale", False),
-                "complete_repo_list": not sync_busy and not degraded and enum_source in ("api", "ssh"),
+                "complete_repo_list": not sync_busy and not sync_failed_rc and not degraded and enum_source in ("api", "ssh"),
                 **{key: details.get(key) for key in ("ok", "fail", "total")},
             }, ensure_ascii=False))
+            if sync_failed_rc:
+                sys.exit(sync_failed_rc)
         else:
             print(f"sync {status}")
+            if sync_failed_rc:
+                sys.exit(sync_failed_rc)
         return
 
     if a.doctor:
@@ -1023,12 +1056,51 @@ def main():
 
     if a.repos:
         rl = pick_repos(a.repo)
+        is_stale = False
+        if read_sync_state:
+            st = read_sync_state(ROOT)
+            if st.get("status") in ("failed", "invalid"):
+                is_stale = True
+            elif st.get("last_success"):
+                try:
+                    ts = time.mktime(time.strptime(st["last_success"][:19], "%Y-%m-%d %H:%M:%S"))
+                    if (time.time() - ts) > 24 * 3600:
+                        is_stale = True
+                except Exception:
+                    pass
+        meta_map = {}
+        index_exists = False
+        if a.detail and indexer and hasattr(indexer, "get_repos_metadata"):
+            meta_info = indexer.get_repos_metadata(ROOT, rl)
+            meta_map = meta_info.get("repos", {})
+            index_exists = bool(meta_info.get("index_exists"))
         if a.json:
-            print(json.dumps({"owner": OWNER, "count": len(rl), "repos": rl,
-                              "mirror_last_sync": read_last_sync()}, ensure_ascii=False, indent=1))
+            payload = {
+                "owner": OWNER,
+                "count": len(rl),
+                "repos": rl,
+                "mirror_last_sync": read_last_sync(),
+                "stale": is_stale,
+            }
+            if a.detail:
+                payload["index_exists"] = index_exists
+                payload["details"] = {
+                    r: meta_map.get(r, {
+                        "default_branch": None,
+                        "head_sha": None,
+                        "last_indexed_at": None,
+                        "doc_count": 0,
+                    })
+                    for r in rl
+                }
+            print(json.dumps(payload, ensure_ascii=False, indent=1))
         else:
             for r in rl:
-                print(r)
+                if a.detail:
+                    d = meta_map.get(r, {})
+                    print(f"{r}\tbranch={d.get('default_branch') or '-'}\thead={d.get('head_sha') or '-'}\tdocs={d.get('doc_count', 0)}")
+                else:
+                    print(r)
             print(f"\n共 {len(rl)} 个仓；镜像 last_sync: {read_last_sync() or '未知'}")
         return
 

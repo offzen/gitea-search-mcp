@@ -54,7 +54,7 @@ bin/gts -D "Architecture"
 bash scripts/sync.sh -q
 ```
 
-`sync.sh` 同步成功后会自动调用 `lib/indexer.py --build` 更新 FTS5 索引（输出写入 `$GITEA_MIRROR_ROOT/state/index-last.log`），无需重复手动建索引。`v2.0.3` 起 `sync.sh` 自带全局锁（`state/sync.lock`）：Cron 与 MCP `sync_mirror`（或 `gts --sync`）同时触发时，后到者以退出码 `75`（`SYNC_BUSY`）让路，无需再套外层 `flock`。生产环境推荐配置宿主机 Cron 定时增量刷新：
+`sync.sh` 同步成功后会自动调用 `lib/indexer.py --build` 更新 FTS5 索引（输出写入 `$GITEA_MIRROR_ROOT/state/index-last.log`），无需重复手动建索引。`v2.0.3+` 起 `sync.sh` 自带全局锁（`state/sync.lock`）：Cron 与 MCP `sync_mirror`（或 `gts --sync`）同时触发时，后到者以退出码 `75`（`SYNC_BUSY`）让路，无需再套外层 `flock`；`v2.0.4` 起 `sync.sh` 原生支持逗号分隔多 owner（如 `GITEA_OWNERS="my-org,core-team"`）。生产环境推荐配置宿主机 Cron 或使用 [`../extras/systemd/`](../extras/systemd/README.md) 中的 `systemd --user` 定时器增量刷新：
 
 ```cron
 17 * * * * /opt/gitea-search-mcp/scripts/sync.sh -q >> /var/log/gitea-mirror.log 2>&1
@@ -170,6 +170,9 @@ pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
 | `GITEA_REDACT_SECRETS` | — | 开启 | 设 `0`/`false`/`off` 关闭「输出前自动脱敏疑似密钥」（`search_code` / `search_docs` / `read_file` 的返回文本；`lib/security.mjs`） |
 | `GITEA_BLOCK_SENSITIVE_PATHS` | — | 开启 | 设 `0`/`false`/`off` 关闭敏感路径护栏：默认不索引、不返回 `.env*`、`id_rsa`、`*.pem`/`*.key`、`credentials.json`、`auth.json`、`.aws/credentials`、`.docker/config.json`、`.dockercfg`、`.kube/config`、`kubeconfig`、`.pgpass`、`.htpasswd`、`*.tfstate[.backup]`、归档（`*.tar*`/`*.zip`）等；`*.example`/`*.sample`/`*.template` 模板文件不受影响 |
 | `GITEA_EXCLUDE_REPOS` | — | — | 索引时排除的仓库（逗号分隔，`owner/repo`、裸名子串或 `*` 通配）；用于排除归档/噪声仓，仅影响 FTS 索引，`search_code` 仍可搜 |
+| `GITEA_INDEX_EXTS` | — | 默认文档/配置/脚本集 | 扩展或裁剪 FTS5 索引后缀（默认叠加，如 `+.py,+.ts,-.sql`；以 `=` 开头如 `=.md,.rst` 则替换默认集；变更后下次增量 `--reindex` 自动生效，无需 `--full`） |
+| `GITEA_SESSION_PATHS` | — | `sessions/,session-summaries.md` | 额外识别为 `kind="session"` 的目录名或通配列表（逗号分隔，如 `会话记录,复盘`；以 `=` 开头则替换默认规则） |
+| `GITEA_COMPACT_TOOL_DESC` | — | `0` | 设为 `1` 时 `tools/list` 返回精简版工具描述，为上下文极度敏感的宿主进一步节省工具表 Token |
 | `GITEA_AUDIT_LOG` | — | 关闭（空 / `0`） | 可选审计埋点：设 `1`/`auto` 写入用户状态目录按月轮转 JSONL，或填显式 `.jsonl` 路径 |
 | `GITEA_AUDIT_INCLUDE_QUERY` | — | `0`（脱敏） | 设为 `1` 时才在服务端审计日志（`audit-YYYY-MM.jsonl`）和 FTS 性能日志（`state/perf-metrics.jsonl`）中记录截断后的原始 `query`/过滤词；默认两处均不落盘原始查询（审计日志仅记长度与 SHA-256 前 8 位，性能日志仅记 `query_len` 与聚合维度） |
 | `GITEA_AUDIT_CLIENT` / `GITEA_AUDIT_SESSION_ID` | — | 自动识别 | 可选覆写审计日志中的宿主客户端名称与进程会话关联 ID |

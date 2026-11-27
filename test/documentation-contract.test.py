@@ -62,6 +62,9 @@ class DocumentationContractTest(unittest.TestCase):
             "docs/TOOL-NAMING.md",
             "docs/dev/RELEASE.md",
             "docs/dev/ENGINEERING-NOTES.md",
+            "docs/dev/DEVELOPER-HANDOFF.md",
+            "docs/dev/TESTING.md",
+            "docs/dev/SIBLING-AUDIT-LEDGER.md",
         ):
             self.assertTrue((ROOT / expected).is_file(), f"Missing expected doc: {expected}")
 

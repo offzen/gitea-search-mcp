@@ -79,14 +79,24 @@ def get_configured_owners(explicit_owner=None, config_path=None, project_dir=Non
     # 配置无效（显式配置文件缺失/畸形/占位 owners）一律视为未配置，不带着半截结果继续。
     return effective["owners"] if effective["valid"] else []
 
-# 2026-10-21 阶段三方案C：文档 + 高价值配置/脚本（源码仍走 git-grep）
-DOC_EXTS = {".md", ".markdown", ".txt", ".rst"}
-CONFIG_EXTS = {
-    ".yml", ".yaml", ".conf", ".cfg", ".ini", ".toml", ".env",
-    ".sh", ".bash", ".service", ".timer", ".socket", ".properties",
-    ".json", ".sql",
+# 2026-10-21 阶段三方案C + v2.0.4 单一分类数据源：文档 + 高价值配置/脚本（源码默认走 git-grep，可经 GITEA_INDEX_EXTS 按需纳入）
+EXT_BY_KIND = {
+    "doc": frozenset({".md", ".markdown", ".txt", ".rst"}),
+    "script": frozenset({".sh", ".bash", ".service", ".timer", ".socket"}),
+    "config": frozenset({
+        ".yml", ".yaml", ".conf", ".cfg", ".ini", ".toml", ".env",
+        ".properties", ".json", ".sql",
+    }),
 }
+DOC_EXTS = set(EXT_BY_KIND["doc"])
+SCRIPT_EXTS = set(EXT_BY_KIND["script"])
+CONFIG_EXTS = set(EXT_BY_KIND["config"] | EXT_BY_KIND["script"])
 DEFAULT_EXTS = DOC_EXTS | CONFIG_EXTS
+
+FTS_FALLBACK_STOPWORDS = frozenset({
+    "的", "了", "吗", "呢", "啊", "吧", "在", "是", "有", "和", "与", "或",
+    "怎么", "如何", "什么", "为什么", "哪些", "哪里", "请问", "一下",
+})
 
 MAX_FILE_BYTES = 500 * 1024  # 单文件最多索引前 500KB，防大文件打爆索引
 
@@ -194,23 +204,128 @@ def _has_cjk(text):
     return False
 
 
+def _normalize_ext_token(tok):
+    t = (tok or "").strip().lower()
+    if not t:
+        return None
+    if not t.startswith("."):
+        t = "." + t
+    if "/" in t or "\\" in t or len(t) < 2:
+        return None
+    return t
+
+
+def resolve_index_exts(base_exts=None):
+    """解析有效索引扩展名集合：默认使用 DEFAULT_EXTS；
+    设置 GITEA_INDEX_EXTS 时默认在基准集合上叠加（支持 +.py / .py 新增、-.sql 移除；以 '=' 开头则完全替换）。"""
+    result = set(DEFAULT_EXTS if base_exts is None else base_exts)
+    raw = (os.environ.get("GITEA_INDEX_EXTS") or "").strip()
+    if not raw:
+        return result
+    if raw.startswith("="):
+        result = set()
+        raw = raw[1:]
+    for item in raw.split(","):
+        s = item.strip()
+        if not s:
+            continue
+        op = "+"
+        if s[0] in ("+", "-"):
+            op = s[0]
+            s = s[1:].strip()
+        ext = _normalize_ext_token(s)
+        if not ext:
+            continue
+        if op == "-":
+            result.discard(ext)
+        elif not (_sensitive_paths_enabled() and ext in SENSITIVE_EXTS):
+            result.add(ext)
+    return result
+
+
+def _session_path_patterns():
+    raw = (os.environ.get("GITEA_SESSION_PATHS") or "").strip()
+    if not raw:
+        return [], False
+    replace_defaults = raw.startswith("=")
+    if replace_defaults:
+        raw = raw[1:]
+    pats = []
+    for item in raw.split(","):
+        p = item.strip()
+        if not p:
+            continue
+        if IS_WINDOWS:
+            p = p.replace("\\", "/")
+        pats.append(p)
+    return pats, replace_defaults
+
+
+def _matches_session_path(p_norm):
+    extra_pats, replace_defaults = _session_path_patterns()
+    if not replace_defaults:
+        if p_norm.startswith("sessions/") or "/sessions/" in p_norm or p_norm.endswith("session-summaries.md"):
+            return True
+    base = os.path.basename(p_norm)
+    for pat in extra_pats:
+        if any(ch in pat for ch in "*?["):
+            if fnmatch.fnmatchcase(p_norm, pat) or fnmatch.fnmatchcase(base, pat):
+                return True
+        else:
+            clean = pat.strip("/")
+            if not clean:
+                continue
+            if (
+                p_norm == clean
+                or p_norm.startswith(clean + "/")
+                or ("/" + clean + "/") in p_norm
+                or p_norm.endswith("/" + clean)
+            ):
+                return True
+    return False
+
+
+def _effective_ext(path_str):
+    """提取用于索引准入与 kind 分类的有效扩展名。
+    对命中 SAFE_TEMPLATE_SUFFIX_RE 的安全模板文件（如 .env.example、config.yaml.sample），
+    剥除模板后缀后按内层扩展名识别，使配置模板也能进入 FTS5 索引（检索输出仍走脱敏护栏）。"""
+    p_norm = (path_str or "").replace("\\", "/") if IS_WINDOWS else (path_str or "")
+    base = os.path.basename(p_norm)
+    if not base:
+        return ""
+    m = SAFE_TEMPLATE_SUFFIX_RE.search(base)
+    if m:
+        if m.group(0).lower() == ".schema.json":
+            return ".json"
+        stem = base[:m.start()]
+        stem_low = stem.lower()
+        if stem_low == ".env" or stem_low.endswith(".env"):
+            return ".env"
+        inner_ext = os.path.splitext(stem)[1].lower()
+        if inner_ext:
+            return inner_ext
+        return ".conf"
+    if base.lower() == ".env":
+        return ".env"
+    return os.path.splitext(base)[1].lower()
+
+
 def classify_kind(path_str):
-    """按扩展名给 kind 分类：doc / session / config / script / code。"""
+    """按路径与扩展名单一数据源给 kind 分类：doc / session / config / script / code。"""
     # 仅 Windows 侧归一化：POSIX 上 "\" 是合法文件名字符，"foo\.md" 是一个真实文件名，
     # 其扩展名就是 ".md"。若转成 "foo/.md"，splitext 会把它当成隐藏文件而返回 ""，
     # 导致 kind 落入 code 而非 doc，检索时漏召回。
     p_norm = (path_str or "").replace("\\", "/") if IS_WINDOWS else (path_str or "")
-    ext = os.path.splitext(p_norm)[1].lower()
-    if p_norm.startswith('sessions/') or '/sessions/' in p_norm or p_norm.endswith('session-summaries.md'):
-        return 'session'
-    if ext in ('.md', '.markdown', '.txt', '.rst'):
-        return 'doc'
-    if ext in ('.sh', '.bash', '.service', '.timer', '.socket'):
-        return 'script'
-    if ext in ('.yml', '.yaml', '.conf', '.cfg', '.ini', '.toml', '.env',
-               '.properties', '.json', '.sql'):
-        return 'config'
-    return 'code'
+    if _matches_session_path(p_norm):
+        return "session"
+    ext = _effective_ext(p_norm)
+    if ext in EXT_BY_KIND["doc"]:
+        return "doc"
+    if ext in EXT_BY_KIND["script"]:
+        return "script"
+    if ext in EXT_BY_KIND["config"]:
+        return "config"
+    return "code"
 
 
 def get_db_path(mirror_root):
@@ -787,7 +902,7 @@ def get_tree_entries(gitdir, ref, valid_exts):
             fpath = path_bytes.decode("utf-8", "replace")
             if is_sensitive_path(fpath):
                 continue
-            ext = os.path.splitext(fpath)[1].lower()
+            ext = _effective_ext(fpath)
             if ext in valid_exts:
                 entries[fpath] = blob_sha
     return entries
@@ -1186,6 +1301,34 @@ def build_fts_query(raw_query):
     return ' AND '.join(fts_parts), clean_tokens
 
 
+def _extract_fts_or_parts(raw_query):
+    """为长多词查询构造有界 OR 回退表达式（剔除纯语气虚词，保留核心技术词项）。"""
+    q = (raw_query or "").strip()
+    if not q:
+        return None, []
+    prefix_words = set(re.findall(r'([A-Za-z0-9_\u4e00-\u9fff]+)\*', q))
+    raw_tokens = pretokenize(q).split()
+    or_parts = []
+    core_tokens = []
+    seen = set()
+    for tok in raw_tokens:
+        if not re.search(r'[A-Za-z0-9\u4e00-\u9fff]', tok):
+            continue
+        if tok in FTS_FALLBACK_STOPWORDS:
+            continue
+        low = tok.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        esc = tok.replace('"', '""')
+        is_prefix = (tok in prefix_words and q.endswith(tok + "*")) or ((tok + "*") in q)
+        or_parts.append(f'"{esc}"*' if is_prefix else f'"{esc}"')
+        core_tokens.append(tok)
+    if len(or_parts) < 3:
+        return None, core_tokens
+    return ' OR '.join(or_parts), core_tokens
+
+
 def _delete_indexed_repo(conn, repo_id):
     """Atomically remove every indexed row belonging to one vanished repository."""
     savepoint = "prune_repo"
@@ -1345,7 +1488,7 @@ def _retain_other_owners(conn, db_path, owners):
                 conn.execute("DETACH DATABASE previous")
 
 
-def build_index(mirror_root, owners=None, repo_filter=None, exts=DEFAULT_EXTS, full=False,
+def build_index(mirror_root, owners=None, repo_filter=None, exts=None, full=False,
                 verbose=True, allow_global_prune=True, skip_repos=None):
     # 缺 jieba 时默认 fail-closed：若无分词直接建库，中文会被当作整段连续字符写入 FTS5，
     # 且 repo_heads 仍会记录最新 commit sha，后续即使补装 jieba 增量索引也会因 sha 未变而跳过，
@@ -1356,6 +1499,7 @@ def build_index(mirror_root, owners=None, repo_filter=None, exts=DEFAULT_EXTS, f
             "（pip install jieba 或 apt install python3-jieba；若确认只需英文索引，设 GITEA_ALLOW_NO_JIEBA=1 降级）"
         )
 
+    effective_exts = resolve_index_exts() if exts is None else set(exts)
     db_path = get_db_path(mirror_root)
 
     with IndexLock(mirror_root):
@@ -1370,7 +1514,7 @@ def build_index(mirror_root, owners=None, repo_filter=None, exts=DEFAULT_EXTS, f
         try:
             return _build_index_locked(
                 conn, work_path, db_path, atomic_full, mirror_root, owners, repo_filter,
-                exts, full, verbose, allow_global_prune, skip_repos=skip_repos,
+                effective_exts, full, verbose, allow_global_prune, skip_repos=skip_repos,
             )
         except BaseException:
             try:
@@ -1434,6 +1578,24 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
     op_name = "index_build" if full else "index_incremental"
     total_mod = 0
     total_del = _purge_sensitive_index_paths(conn)
+    # 2.0.4：记录索引扩展名与会话目录分类指纹；当用户修改 GITEA_INDEX_EXTS 或 GITEA_SESSION_PATHS 时，
+    # 自动失效受影响 owner 的 repo_heads（会话规则变化时一并失效 file_blobs 以重算 kind），免手工 --full。
+    session_pats, session_replace = _session_path_patterns()
+    exts_fp = json.dumps(sorted(exts), ensure_ascii=False)
+    sess_fp = json.dumps({"pats": session_pats, "replace": session_replace}, ensure_ascii=False, sort_keys=True)
+    is_default_exts = (set(exts) == DEFAULT_EXTS)
+    is_default_sess = (not session_pats and not session_replace)
+    prev_exts_row = conn.execute("SELECT value FROM index_meta WHERE key='index_exts_fp'").fetchone()
+    prev_sess_row = conn.execute("SELECT value FROM index_meta WHERE key='session_paths_fp'").fetchone()
+    exts_changed = (prev_exts_row is not None and prev_exts_row[0] != exts_fp) or (prev_exts_row is None and not is_default_exts)
+    sess_changed = (prev_sess_row is not None and prev_sess_row[0] != sess_fp) or (prev_sess_row is None and not is_default_sess)
+    if (exts_changed or sess_changed) and not full:
+        with conn:
+            for o in owners:
+                prefix = o + "/"
+                conn.execute("DELETE FROM repo_heads WHERE substr(repo, 1, ?) = ?", (len(prefix), prefix))
+                if sess_changed:
+                    conn.execute("DELETE FROM file_blobs WHERE substr(repo, 1, ?) = ?", (len(prefix), prefix))
     total_same = 0
     total_repos_scanned = 0
     prune_trusted = bool(allow_global_prune) and not repo_filter and not skip_repos
@@ -1519,6 +1681,17 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
     # 「用户未完成的上一轮构建」卡死（2.0.2 的 F2）。
     with conn:
         conn.execute(f"PRAGMA user_version={INDEX_IDENTITY_VERSION}")
+        if not failures and not repo_filter and not skip_repos:
+            if is_default_exts:
+                if prev_exts_row is not None:
+                    conn.execute("DELETE FROM index_meta WHERE key='index_exts_fp'")
+            else:
+                conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('index_exts_fp', ?)", (exts_fp,))
+            if is_default_sess:
+                if prev_sess_row is not None:
+                    conn.execute("DELETE FROM index_meta WHERE key='session_paths_fp'")
+            else:
+                conn.execute("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('session_paths_fp', ?)", (sess_fp,))
 
     if atomic_full:
         if missing_owners:
@@ -1775,12 +1948,48 @@ def _perf_search_context(raw_query, hits, repo, kind):
     return ctx
 
 
+def get_repos_metadata(mirror_root, repo_ids=None):
+    """用单次只读 SQLite 查询批量返回仓库默认分支、HEAD 短 SHA、索引时间与文档数（零 git 子进程）。"""
+    db_path = get_db_path(mirror_root)
+    if not os.path.exists(db_path):
+        return {"index_exists": False, "repos": {}}
+    out = {}
+    try:
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("PRAGMA busy_timeout=2000;")
+            for repo, ref, head_commit, updated_at in conn.execute(
+                "SELECT repo, ref, head_commit, updated_at FROM repo_heads"
+            ):
+                out[repo] = {
+                    "default_branch": ref,
+                    "head_sha": (head_commit or "")[:12],
+                    "last_indexed_at": int(updated_at) if updated_at else None,
+                    "doc_count": 0,
+                }
+            for repo, cnt in conn.execute(
+                "SELECT repo, COUNT(*) FROM doc_rowid GROUP BY repo"
+            ):
+                slot = out.setdefault(repo, {
+                    "default_branch": None,
+                    "head_sha": None,
+                    "last_indexed_at": None,
+                    "doc_count": 0,
+                })
+                slot["doc_count"] = int(cnt)
+    except sqlite3.Error:
+        return {"index_exists": True, "repos": {}}
+    if repo_ids is not None:
+        allow = set(repo_ids)
+        out = {k: v for k, v in out.items() if k in allow}
+    return {"index_exists": True, "repos": out}
+
+
 def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
     """owners：当前宿主有效的 owner 集合。共享 mirror_root 的索引可能含其它 owner 的行，
     传入后查询必须与该集合取交集（与可选 repo 过滤叠加）；None 保持旧行为（不限 owner，仅供直接库调用）。"""
     db_path = get_db_path(mirror_root)
     if not os.path.exists(db_path):
-        return {"total": 0, "results": [], "error": "索引尚未建立，请先执行 indexer.py 进行索引。"}
+        return {"total": 0, "results": [], "error": "INDEX_NOT_BUILT: 索引尚未建立，请先执行 indexer.py 进行索引。"}
 
     # 缺 jieba 且 query 含 CJK 时必须显式返回 DEPENDENCY_MISSING 错误：
     # 索引库里的中文已按 jieba 分词后以空格分隔存储，若检索端缺 jieba，pretokenize() 原样返回整串中文，
@@ -1871,12 +2080,13 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
             params.append(fetch_n)
 
             with IoTracker("fts_search") as tracker:
+                used_or_fallback = False
                 try:
                     cursor.execute(sql, params)
                     rows = cursor.fetchall()
                 except sqlite3.OperationalError as exc:
-                    if _is_sqlite_locked_error(exc):
-                        return {"total": 0, "results": [], "error": f"FTS 查询错误: {exc}"}
+                    if ("locked" in str(exc).lower()) or ("busy" in str(exc).lower()):
+                        return {"total": 0, "results": [], "error": f"FTS_QUERY_ERROR: FTS 查询错误: {exc}"}
                     # 如果 MATCH 语法由于特殊符号解析失败，降级为对原始查询词加引号字面匹配
                     escaped = '"' + raw_query.replace('"', '""') + '"'
                     params[0] = escaped
@@ -1884,7 +2094,38 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         cursor.execute(sql, params)
                         rows = cursor.fetchall()
                     except Exception as e:
-                        return {"total": 0, "results": [], "error": f"FTS 查询错误: {e}"}
+                        return {"total": 0, "results": [], "error": f"FTS_QUERY_ERROR: FTS 查询错误: {e}"}
+
+                # 2.0.4 C1：严格 AND 返回 0 命中且有效词项 >= 3 时，自动走有界 OR 回退（要求至少命中 >= 2 个不同核心词）
+                if not rows:
+                    or_expr, core_tokens = _extract_fts_or_parts(raw_query)
+                    if or_expr and len(core_tokens) >= 3:
+                        or_params = list(params)
+                        or_params[0] = or_expr
+                        or_params[-1] = min(max(fetch_n * 2, 60), 500)
+                        try:
+                            cursor.execute(sql, or_params)
+                            cand_rows = cursor.fetchall()
+                        except sqlite3.OperationalError:
+                            cand_rows = []
+                        if cand_rows:
+                            scored_rows = []
+                            low_core = [t.lower() for t in core_tokens if t]
+                            for crow in cand_rows:
+                                c_repo, c_ref, c_path, c_title, c_snip, c_rank, c_bsha, c_kind, c_mtime, c_bkp = crow
+                                if has_body_raw:
+                                    raw_r = cursor.execute("SELECT body_raw FROM docs_fts WHERE rowid=?", (c_snip,)).fetchone()
+                                    hay = f"{c_title or ''}\n{(raw_r[0] if raw_r and raw_r[0] else '')}".lower()
+                                else:
+                                    hay = f"{c_title or ''}\n{c_snip or ''}".lower()
+                                hit_cnt = sum(1 for tok in low_core if tok in hay)
+                                if hit_cnt >= 2:
+                                    scored_rows.append((-hit_cnt, c_bkp, c_rank, -(c_mtime or 0), crow))
+                            if scored_rows:
+                                scored_rows.sort(key=lambda item: item[:4])
+                                rows = [item[4] for item in scored_rows[:fetch_n]]
+                                qtok = core_tokens
+                                used_or_fallback = True
 
                 results = []
                 seen_blobs = set()
@@ -1929,7 +2170,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
     except RuntimeError as exc:
         return {"total": 0, "results": [], "error": str(exc)}
     except sqlite3.Error as exc:
-        return {"total": 0, "results": [], "error": f"FTS 查询错误: {exc}"}
+        return {"total": 0, "results": [], "error": f"FTS_QUERY_ERROR: FTS 查询错误: {exc}"}
     judgment = evaluate_perf_budget(
         "fts_search",
         tracker.metrics,
@@ -1948,6 +2189,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
         "returned": len(results),
         "has_more": has_more,
         "total_relation": total_relation,
+        "match_mode": "partial_or_fallback" if used_or_fallback else "all_terms_and",
         "results": results,
         "perf": {
             "status": judgment["status"],
@@ -2293,7 +2535,7 @@ def main():
     parser.add_argument("-r", "--repo", help="限定仓库名/通配符")
     parser.add_argument("-q", "--query", help="执行全文检索测试")
     parser.add_argument("-n", "--limit", type=int, default=15, help="检索返回上限")
-    parser.add_argument("--kind", help="限定内容类型（doc,session,config,script）")
+    parser.add_argument("--kind", help="限定内容类型（doc,session,config,script,code）")
     parser.add_argument("-o", "--owner", help="指定 owner（支持逗号分隔多个，默认取环境配置）")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式")
     args = parser.parse_args()

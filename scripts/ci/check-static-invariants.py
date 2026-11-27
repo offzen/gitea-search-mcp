@@ -119,7 +119,7 @@ def check_invariants() -> list[tuple[str, str]]:
             fail("INV-07", "lib/indexer.py: search_fts() must set PRAGMA busy_timeout before _require_current_index()")
         if "contextlib.closing(sqlite3.connect(" not in body:
             fail("INV-07", "lib/indexer.py: search_fts() must wrap sqlite3.connect() in contextlib.closing()")
-    for fn_name in ("get_stats", "inspect_dsh_sessions_health", "run_doctor"):
+    for fn_name in ("get_repos_metadata", "get_stats", "inspect_dsh_sessions_health", "run_doctor"):
         m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
         if not m or "contextlib.closing(sqlite3.connect(" not in m.group(0):
             fail("INV-07", f"lib/indexer.py: {fn_name}() must wrap sqlite3.connect() in contextlib.closing()")

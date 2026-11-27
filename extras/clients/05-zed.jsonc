@@ -1,0 +1,36 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// gitea-search-mcp · Zed 编辑器配置模板
+//
+// 配置文件位置（Zed settings.json）：
+//   macOS   ~/.config/zed/settings.json（旧版兼容 ~/.zed/settings.json）
+//   Linux   ~/.config/zed/settings.json
+//   Windows %APPDATA%\Zed\settings.json
+//   快捷入口：命令面板 (⌘⇧P / Ctrl+Shift+P) → "zed: open settings"
+//
+// ⚠️ Zed 与其他宿主的 3 处格式差异：
+//   1. 顶层键是 "context_servers"（不是 mcpServers 或 servers）。
+//   2. "command" 必须是对象 `{ "path": "...", "args": [...], "env": {...} }`，不能是字符串。
+//   3. "path" 必须写 node 的绝对路径（通过 `command -v node` 查看），Zed 不会搜索 shell PATH。
+//
+// 💡 关于工作目录（cwd）：
+//   Zed 不提供 cwd 字段，但 gitea-search-mcp 采用原生 Node ESM（基于 import.meta.url 解析
+//   项目自身的 node_modules/@modelcontextprotocol/sdk 与 bin/gts），完全不依赖进程 cwd，
+//   也**无需设置 NODE_PATH 或创建任何外部软链接**，直接指定绝对路径即可启动。
+// ─────────────────────────────────────────────────────────────────────────────
+{
+  "context_servers": {
+    "gitea-search": {
+      "command": {
+        "path": "/usr/local/bin/node",
+        "args": [
+          "/opt/gitea-search-mcp/bin/mcp-server"
+        ],
+        "env": {
+          "GITEA_MIRROR_ROOT": "/srv/gitea-mirror",
+          "GITEA_OWNERS": "acme-team"
+        }
+      },
+      "settings": {}
+    }
+  }
+}

@@ -11,7 +11,7 @@ if ! command -v shellcheck >/dev/null 2>&1; then
 fi
 
 shopt -s nullglob
-scripts=(scripts/*.sh scripts/ci/*.sh)
+scripts=(scripts/*.sh scripts/ci/*.sh extras/clients/*.sh)
 if [ "${#scripts[@]}" -eq 0 ]; then
   echo "SHELLCHECK_ERROR: no shell scripts found" >&2
   exit 1

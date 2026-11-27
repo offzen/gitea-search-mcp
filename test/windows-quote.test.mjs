@@ -18,39 +18,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { _internal } from '../lib/server.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_SRC = fs.readFileSync(path.join(HERE, '../lib/server.mjs'), 'utf8');
 const IS_WIN = process.platform === 'win32';
 
-// ── 从**真实源码**抽取 winQuoteArg，避免复制一份会漂移的实现 ────────────────
-function sliceFunction(src, name) {
-  const start = src.indexOf(`function ${name}(`);
-  if (start === -1) throw new Error(`找不到函数 ${name}`);
-  let depth = 0;
-  let seen = false;
-  for (let i = start; i < src.length; i += 1) {
-    if (src[i] === '{') { depth += 1; seen = true; }
-    else if (src[i] === '}') {
-      depth -= 1;
-      if (seen && depth === 0) return src.slice(start, i + 1);
-    }
-  }
-  throw new Error(`函数 ${name} 括号未配平`);
-}
-
-const quoteSrc = sliceFunction(SERVER_SRC, 'winQuoteArg');
-// eslint-disable-next-line no-new-func
-const winQuoteArg = new Function(`${quoteSrc}; return winQuoteArg;`)();
-
-// ── 从真实源码抽取 cmdLine（cmd /s 语义所需的两层引用），避免复制一份会漂移的实现 ──
-const cmdLineSrc = sliceFunction(SERVER_SRC, 'cmdLine');
-// eslint-disable-next-line no-new-func
-const buildCmdLine = new Function(`${quoteSrc}; ${cmdLineSrc}; return cmdLine;`)();
+const { winQuoteArg, cmdLine: buildCmdLine, createRunImpl } = _internal;
 
 /**
  * 直接复用 `lib/server.mjs` 里**真实的** cmdLine 来整形命令串（不复制实现）。
@@ -282,14 +259,18 @@ test('B5 cmdLine：.exe 目标不受 BatBadBut 拒绝影响（直执行不经 cm
   assert.doesNotThrow(() => buildCmdLine('C:\\tools\\gts.exe', ['a&b', '%PATH%', 'x^y', '!z', '<|>']));
 });
 
-// 用真实 run() 源码 + 桩 spawn 证明「拒绝发生在构造命令行与 spawn 之前」。
+// 直接通过 _internal.createRunImpl 注入桩 spawn，验证拒绝发生在构造命令行与 spawn 之前。
 function loadRun({ isWin }) {
   const spawnCalls = [];
-  const spawn = (...a) => { spawnCalls.push(a); return { stub: true }; };
-  const carry = (p, timeoutMs, resolve) => resolve({ code: 0, out: 'spawned', err: '', timedOut: false });
-  const body = `${quoteSrc}; ${cmdLineSrc}; ${sliceFunction(SERVER_SRC, 'run')}; return run;`;
-  // eslint-disable-next-line no-new-func
-  const run = new Function('IS_WIN', 'spawn', 'carry', 'MIRROR_ROOT', 'OWNERS', body)(isWin, spawn, carry, '/m', ['o']);
+  const spawnFn = (...a) => { spawnCalls.push(a); return { stub: true }; };
+  const carryFn = (_p, _opts, resolve) => resolve({ code: 0, out: 'spawned', err: '', timedOut: false });
+  const run = createRunImpl({
+    isWin,
+    spawnFn,
+    carryFn,
+    getMirrorRoot: () => '/m',
+    getOwners: () => ['o'],
+  });
   return { run, spawnCalls };
 }
 

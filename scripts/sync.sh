@@ -121,13 +121,17 @@ if [ -n "$EXPECTED_AUTH_ORIGIN" ]; then
 else
   CACHE_SCOPE_API="$API_BASE"
 fi
-_cache_slug=$(printf '%s' "${CACHE_SCOPE_API#*://}_${OWNER}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//')
-if [ -n "$EXPECTED_AUTH_PATH_PREFIX" ] && command -v cksum >/dev/null 2>&1; then
-  _cache_hash=$(printf '%s' "${CACHE_SCOPE_API}|${OWNER}" | cksum | awk '{print $1}')
-  _cache_slug="${_cache_slug}_${_cache_hash}"
-fi
-[ -n "$_cache_slug" ] || _cache_slug="default"
-CACHE_FILE=${GITQ_REPOS_CACHE:-$ROOT/state/repos.${_cache_slug}.cache}
+_compute_owner_cache_file() {
+  local _cur_owner="$1" _slug _hash
+  _slug=$(printf '%s' "${CACHE_SCOPE_API#*://}_${_cur_owner}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//')
+  if [ -n "$EXPECTED_AUTH_PATH_PREFIX" ] && command -v cksum >/dev/null 2>&1; then
+    _hash=$(printf '%s' "${CACHE_SCOPE_API}|${_cur_owner}" | cksum | awk '{print $1}')
+    _slug="${_slug}_${_hash}"
+  fi
+  [ -n "$_slug" ] || _slug="default"
+  printf '%s\n' "${GITQ_REPOS_CACHE:-$ROOT/state/repos.${_slug}.cache}"
+}
+CACHE_FILE=$(_compute_owner_cache_file "$OWNER")
 CACHE_MAXAGE_H=${GITQ_CACHE_MAXAGE_H:-24}   # 缓存仓名列表最长可用小时数（超期只用于救急）
 HOST=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
 export GIT_TERMINAL_PROMPT=0
@@ -147,12 +151,76 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$RAW_OWNER" in
-  *,*)
-    echo "CONFIG_ERROR: sync.sh currently supports exactly one owner; sync each owner separately." >&2
-    exit 2
-    ;;
-esac
+_parsed_owners=()
+_rem_owners="${RAW_OWNER},"
+while [ -n "$_rem_owners" ]; do
+  _part_o="${_rem_owners%%,*}"
+  _rem_owners="${_rem_owners#*,}"
+  _part_o="${_part_o#"${_part_o%%[![:space:]]*}"}"
+  _part_o="${_part_o%"${_part_o##*[![:space:]]}"}"
+  [ -n "$_part_o" ] || continue
+  case "$_part_o" in
+    .|..|*/*|*[[:cntrl:][:space:]]*)
+      echo "CONFIG_ERROR: 非法 owner 名称: ${_part_o}" >&2
+      exit 2
+      ;;
+  esac
+  _dup_o=0
+  for _existing_o in "${_parsed_owners[@]+"${_parsed_owners[@]}"}"; do
+    if [ "$_existing_o" = "$_part_o" ]; then _dup_o=1; break; fi
+  done
+  [ "$_dup_o" -eq 0 ] && _parsed_owners+=("$_part_o")
+done
+if [ "${#_parsed_owners[@]}" -eq 0 ]; then
+  echo "CONFIG_ERROR: GITEA_OWNERS 不能为空" >&2
+  exit 2
+fi
+
+_raw_only=("${ONLY[@]+"${ONLY[@]}"}")
+ONLY=()
+for _raw_r in "${_raw_only[@]+"${_raw_only[@]}"}"; do
+  _rem_r="${_raw_r},"
+  while [ -n "$_rem_r" ]; do
+    _part_r="${_rem_r%%,*}"
+    _rem_r="${_rem_r#*,}"
+    _part_r="${_part_r#"${_part_r%%[![:space:]]*}"}"
+    _part_r="${_part_r%"${_part_r##*[![:space:]]}"}"
+    [ -n "$_part_r" ] || continue
+    case "$_part_r" in
+      .|..|*/|/*|*//*|*/*/*|*[[:cntrl:][:space:]]*)
+        echo "CONFIG_ERROR: 非法仓库过滤参数: ${_part_r}" >&2
+        exit 2
+        ;;
+    esac
+    ONLY+=("$_part_r")
+  done
+done
+
+MULTI_OWNER=0
+if [ "${#_parsed_owners[@]}" -eq 1 ]; then
+  OWNER="${_parsed_owners[0]}"
+  CACHE_FILE=$(_compute_owner_cache_file "$OWNER")
+  _norm_only=()
+  for _item_r in "${ONLY[@]+"${ONLY[@]}"}"; do
+    case "$_item_r" in
+      */*)
+        _item_o="${_item_r%%/*}"
+        _item_n="${_item_r#*/}"
+        if [ "$_item_o" != "$OWNER" ]; then
+          echo "CONFIG_ERROR: -r ${_item_r} 不属于当前配置的 owner (${OWNER})" >&2
+          exit 2
+        fi
+        _norm_only+=("$_item_n")
+        ;;
+      *)
+        _norm_only+=("$_item_r")
+        ;;
+    esac
+  done
+  ONLY=("${_norm_only[@]+"${_norm_only[@]}"}")
+else
+  MULTI_OWNER=1
+fi
 
 # 兼容 bash 3.2（macOS 自带）：无 mapfile
 _fill_repos() { repos=(); while IFS= read -r _lr; do [ -n "$_lr" ] && repos+=("$_lr"); done; }
@@ -205,7 +273,14 @@ _run_timeout() {
   fi
 }
 export -f _run_timeout
-say() { [ "$QUIET" = 1 ] || echo "$@"; }
+say() {
+  [ "$QUIET" = 1 ] && return 0
+  if [ "$LIST_ONLY" = 1 ]; then
+    echo "$@" >&2
+  else
+    echo "$@"
+  fi
+}
 log() {
   local _lf="${GITQ_LOG:-$ROOT/sync.log}" _ld
   _ld=$(dirname "$_lf")
@@ -313,7 +388,8 @@ list_from_cache() {
 list_from_disk() {
   ls -d "$ROOT/$OWNER"/*.git 2>/dev/null | sed -e 's#.*/##' -e 's#\.git$##'
 }
-# 尝试一个枚举来源；成功（≥1 行）则把仓名填进全局数组 repos、记 ENUM_SOURCE、刷新缓存并返回 0。
+# API 完整翻页后允许得到空仓单；其他来源的空输出继续回退。
+# 只有成功的 API/SSH 枚举能替换缓存，切勿用中途失败的分页前缀覆盖上次完整清单。
 try_enum() {
   local fn=$1 label=$2 got
   local rc=0
@@ -391,30 +467,99 @@ resolve_repos() {
   [ ${#repos[@]} -gt 0 ]
 }
 
-# 审计 #10：非 --list 模式下在枚举之前就建立镜像根与 owner/state 目录并验证可写，
-# 避免纯 API 首次同步时因为 $ROOT 尚未创建导致枚举阶段 mktemp 失败而误报「没有可同步的仓」。
-if [ "$LIST_ONLY" != 1 ]; then
-  if ! mkdir -p "$ROOT/$OWNER" "$ROOT/state" 2>/dev/null || [ ! -w "$ROOT" ] || [ ! -w "$ROOT/$OWNER" ]; then
-    echo "MIRROR_ROOT_NOT_WRITABLE: 无法创建或写入镜像目录 ${ROOT}/${OWNER}" >&2
-    exit 1
-  fi
+# 多 owner --list：按 owner 依次枚举并输出 canonical owner/repo，不截断也不混同。
+if [ "$MULTI_OWNER" -eq 1 ] && [ "$LIST_ONLY" = 1 ]; then
+  _list_any=0
+  for _mo in "${_parsed_owners[@]}"; do
+    _mo_out=""
+    _mo_rc=0
+    _mo_out=$(GITEA_OWNERS="$_mo" GITEA_OWNER="$_mo" GITQ_OWNER="$_mo" bash "$0" -q --list) || _mo_rc=$?
+    if [ "$_mo_rc" -eq 2 ]; then
+      exit 2
+    fi
+    if [ -n "$_mo_out" ]; then
+      while IFS= read -r _mo_repo; do
+        [ -n "$_mo_repo" ] || continue
+        printf '%s/%s\n' "$_mo" "$_mo_repo"
+        _list_any=1
+      done <<< "$_mo_out"
+    fi
+  done
+  [ "$_list_any" -ge 0 ]
+  exit 0
 fi
 
-if [ ${#ONLY[@]} -gt 0 ]; then
-  repos=("${ONLY[@]}")
-  ENUM_SOURCE=only
-elif [ "$LIST_ONLY" = 1 ]; then
-  resolve_repos || _fill_repos <<< "$(list_from_disk)"
-  printf '%s\n' "${repos[@]+"${repos[@]}"}"
-  exit 0
-else
-  if ! resolve_repos; then
-    _fill_repos <<< "$(list_from_disk)"
-  fi
+# 多 owner -r 预校验（在加锁前拒绝歧义或越界 owner/repo）
+if [ "$MULTI_OWNER" -eq 1 ] && [ "${#ONLY[@]}" -gt 0 ]; then
+  for _item_r in "${ONLY[@]}"; do
+    case "$_item_r" in
+      */*)
+        _item_o="${_item_r%%/*}"
+        _matched_o=0
+        for _mo in "${_parsed_owners[@]}"; do
+          if [ "$_mo" = "$_item_o" ]; then _matched_o=1; break; fi
+        done
+        if [ "$_matched_o" -eq 0 ]; then
+          echo "CONFIG_ERROR: -r ${_item_r} 不在配置的 GITEA_OWNERS (${RAW_OWNER}) 中" >&2
+          exit 2
+        fi
+        ;;
+      *)
+        _disk_hits=()
+        _item_lc=$(printf '%s' "$_item_r" | tr 'A-Z' 'a-z')
+        for _mo in "${_parsed_owners[@]}"; do
+          for _cand_d in "$ROOT/$_mo"/*.git; do
+            [ -e "$_cand_d" ] || continue
+            _cand_lc=$(basename "$_cand_d" .git | tr 'A-Z' 'a-z')
+            if [ "$_cand_lc" = "$_item_lc" ]; then
+              _disk_hits+=("$_mo")
+              break
+            fi
+          done
+        done
+        if [ "${#_disk_hits[@]}" -gt 1 ]; then
+          echo "AMBIGUOUS_REPO: 裸仓名 ${_item_r} 在多个 owner 下存在，请使用 owner/repo" >&2
+          exit 2
+        elif [ "${#_disk_hits[@]}" -eq 0 ]; then
+          echo "AMBIGUOUS_REPO: 多 owner 模式下同步本地尚不存在的仓库 ${_item_r} 请使用 owner/repo" >&2
+          exit 2
+        fi
+        ;;
+    esac
+  done
 fi
-if [ ${#repos[@]} -eq 0 ] && [ "$ENUM_SOURCE" != api ]; then
-  echo "没有可同步的仓" >&2
-  exit 1
+
+# 审计 #10：非 --list 单 owner 模式下在枚举之前就建立镜像根与 owner/state 目录并验证可写，
+# 避免纯 API 首次同步时因为 $ROOT 尚未创建导致枚举阶段 mktemp 失败而误报「没有可同步的仓」。
+if [ "$MULTI_OWNER" -eq 0 ]; then
+  if [ "$LIST_ONLY" != 1 ]; then
+    if ! mkdir -p "$ROOT/$OWNER" "$ROOT/state" 2>/dev/null || [ ! -w "$ROOT" ] || [ ! -w "$ROOT/$OWNER" ]; then
+      echo "MIRROR_ROOT_NOT_WRITABLE: 无法创建或写入镜像目录 ${ROOT}/${OWNER}" >&2
+      exit 1
+    fi
+  fi
+
+  if [ ${#ONLY[@]} -gt 0 ]; then
+    repos=("${ONLY[@]}")
+    ENUM_SOURCE=only
+  elif [ "$LIST_ONLY" = 1 ]; then
+    resolve_repos || _fill_repos <<< "$(list_from_disk)"
+    printf '%s\n' "${repos[@]+"${repos[@]}"}"
+    exit 0
+  else
+    if ! resolve_repos; then
+      _fill_repos <<< "$(list_from_disk)"
+    fi
+  fi
+  if [ ${#repos[@]} -eq 0 ] && [ "$ENUM_SOURCE" != api ]; then
+    echo "没有可同步的仓" >&2
+    exit 1
+  fi
+else
+  if ! mkdir -p "$ROOT/state" 2>/dev/null || [ ! -w "$ROOT" ]; then
+    echo "MIRROR_ROOT_NOT_WRITABLE: 无法创建或写入镜像目录 ${ROOT}" >&2
+    exit 1
+  fi
 fi
 
 # ── 全局同步锁（2.0.3）──────────────────────────────────────────────────────
@@ -468,7 +613,9 @@ trap '_cleanup_sync_resources; exit 130' INT
 trap '_cleanup_sync_resources; exit 143' TERM
 mkdir -p "$ROOT/state" 2>/dev/null || true
 _lock_acquired=0
-if command -v flock >/dev/null 2>&1; then
+if [ "${GITQ_PARENT_LOCK_HELD:-0}" = "1" ]; then
+  _lock_acquired=1
+elif command -v flock >/dev/null 2>&1; then
   exec 9>"$ROOT/state/sync.lock" || { echo "SYNC_LOCK_FAILED: 无法创建同步锁 $ROOT/state/sync.lock" >&2; exit 1; }
   if ! flock -n 9; then
     echo "SYNC_BUSY: 另一轮同步正在进行（锁 ${ROOT}/state/sync.lock），本次不重复执行" >&2
@@ -1121,50 +1268,164 @@ case "$JOBS" in
     ;;
 esac
 
-say "== 同步 $REMOTE:$OWNER —— ${#repos[@]} 个仓，并发 ${JOBS}，目标 $ROOT/$OWNER =="
 start=$(date +%s)
 fail=0
+ok=0
+total_repos=0
 sync_status=ok
-# 2026-10-08：临时文件改 mktemp + trap —— 原先固定写 $ROOT/.sync.out，
-# cron 一旦重叠（无锁时真发生过）两轮会互相覆盖这个文件，ok/fail 计数与日志都会串。
-OUT=$(mktemp "$ROOT/.sync.out.XXXXXX") || {
-  echo "SYNC_EXECUTOR_FAILED: 无法创建同步临时文件" >&2
-  exit 1
-}
-[ -n "$OUT" ] && [ -f "$OUT" ] || {
-  echo "SYNC_EXECUTOR_FAILED: 同步临时文件无效" >&2
-  exit 1
-}
-xargs_rc=0
-# 审计 #6：不关闭锁描述符 fd 9，避免工作进程仍在写镜像时外层锁被提前释放；
-# 搭配 `_run_timeout`（GNU timeout --foreground）确保取消时 sync.sh 与所有 git 工作进程同组退出并原子释放锁。
-if [ "${#repos[@]}" -gt 0 ]; then
-  printf '%s\n' "${repos[@]+"${repos[@]}"}" | xargs -P "$JOBS" -I{} bash -c 'sync_one "$@"' _ {} > "$OUT" 2>&1 || xargs_rc=$?
-fi
-fail=$(grep -c '^FAIL[[:space:]]' "$OUT" 2>/dev/null || true)
-ok=$(grep -c '^ok[[:space:]]' "$OUT" 2>/dev/null || true)
-accounted=$((ok + fail))
-if [ "$accounted" -ne "${#repos[@]}" ]; then
-  sync_status=unaccounted
-  unaccounted=$(( ${#repos[@]} - ok ))
-  [ "$unaccounted" -gt 0 ] || unaccounted=1
-  [ "$fail" -ge "$unaccounted" ] || fail=$unaccounted
-  echo "SYNC_ACCOUNTING_FAILED: expected=${#repos[@]} ok=$ok accounted=$accounted" >&2
-elif [ "$xargs_rc" -ne 0 ] && [ "$xargs_rc" -ne 123 ]; then
-  sync_status=executor_failed
-  echo "SYNC_EXECUTOR_FAILED: xargs rc=$xargs_rc" >&2
-fi
+failed_repos=""
+owners_failed_csv=""
 
-# 防御：正常绝不会出现 $ROOT/$OWNER/.git（那是仓名解析成空的症状），出现就报警
-if [ -d "$ROOT/$OWNER/.git" ]; then
-  echo "!! 异常：$ROOT/$OWNER/.git 存在（仓名为空的痕迹），请检查后再重跑" >&2
-  log "ERROR 出现 $ROOT/$OWNER/.git，仓名解析异常"
-fi
-
-if [ "$QUIET" = 1 ]; then
-  [ "$fail" -gt 0 ] && grep '^FAIL' "$OUT" >&2
+if [ "$MULTI_OWNER" -eq 1 ]; then
+  # 2.0.4 A2：在单一全局同步锁保护下按 owner 顺序复用单 owner 同步引擎，最后统一执行一次增量索引与状态落盘。
+  for _mo in "${_parsed_owners[@]}"; do
+    _child_args=(-j "$JOBS")
+    [ "$QUIET" = 1 ] && _child_args+=(-q)
+    if [ "${#ONLY[@]}" -gt 0 ]; then
+      _mo_only=()
+      for _item_r in "${ONLY[@]}"; do
+        case "$_item_r" in
+          */*)
+            if [ "${_item_r%%/*}" = "$_mo" ]; then
+              _mo_only+=("${_item_r#*/}")
+            fi
+            ;;
+          *)
+            _item_lc=$(printf '%s' "$_item_r" | tr 'A-Z' 'a-z')
+            for _cand_d in "$ROOT/$_mo"/*.git; do
+              [ -e "$_cand_d" ] || continue
+              _cand_lc=$(basename "$_cand_d" .git | tr 'A-Z' 'a-z')
+              if [ "$_cand_lc" = "$_item_lc" ]; then
+                _mo_only+=("$_item_r")
+                break
+              fi
+            done
+            ;;
+        esac
+      done
+      [ "${#_mo_only[@]}" -gt 0 ] || continue
+      for _mr in "${_mo_only[@]}"; do
+        _child_args+=(-r "$_mr")
+      done
+    fi
+    _child_out=""
+    _child_rc=0
+    _child_out=$(
+      GITEA_OWNERS="$_mo" GITEA_OWNER="$_mo" GITQ_OWNER="$_mo" \
+      GITQ_PARENT_LOCK_HELD=1 GITQ_DEFER_INDEX_AND_STATE=1 \
+      bash "$0" "${_child_args[@]}"
+    ) || _child_rc=$?
+    _child_rec=""
+    while IFS= read -r _cline; do
+      case "$_cline" in
+        SYNC_CHILD_RESULT\ *) _child_rec="${_cline#SYNC_CHILD_RESULT }" ;;
+        *) [ "$QUIET" = 1 ] || printf '%s\n' "$_cline" ;;
+      esac
+    done <<< "$_child_out"
+    if [ -n "$_child_rec" ]; then
+      _c_ok=0; _c_fail=0; _c_tot=0; _c_deg=0; _c_src=""; _c_stale=0; _c_issue=""; _c_st="ok"; _c_frepos=""
+      for _kv in $_child_rec; do
+        case "$_kv" in
+          ok=*) _c_ok="${_kv#ok=}" ;;
+          fail=*) _c_fail="${_kv#fail=}" ;;
+          total=*) _c_tot="${_kv#total=}" ;;
+          degraded=*) _c_deg="${_kv#degraded=}" ;;
+          enum_source=*) _c_src="${_kv#enum_source=}" ;;
+          cache_stale=*) _c_stale="${_kv#cache_stale=}" ;;
+          enum_issue=*) _c_issue="${_kv#enum_issue=}" ;;
+          sync_status=*) _c_st="${_kv#sync_status=}" ;;
+          failed_repos=*) _c_frepos="${_kv#failed_repos=}" ;;
+        esac
+      done
+      ok=$((ok + _c_ok))
+      fail=$((fail + _c_fail))
+      total_repos=$((total_repos + _c_tot))
+      [ "$_c_deg" = "1" ] && DEGRADED=1
+      [ "$_c_stale" = "1" ] && CACHE_STALE=1
+      [ -n "$_c_issue" ] && [ -z "$ENUM_ISSUE" ] && ENUM_ISSUE="$_c_issue"
+      if [ -z "$ENUM_SOURCE" ]; then
+        ENUM_SOURCE="$_c_src"
+      elif [ -n "$_c_src" ] && [ "$ENUM_SOURCE" != "$_c_src" ]; then
+        if [ "$_c_src" = "disk" ] || [ "$ENUM_SOURCE" = "disk" ]; then
+          ENUM_SOURCE="disk"
+        elif [ "$_c_src" = "cache" ] || [ "$ENUM_SOURCE" = "cache" ]; then
+          ENUM_SOURCE="cache"
+        fi
+      fi
+      [ "$_c_st" != "ok" ] && sync_status="$_c_st"
+      if [ -n "$_c_frepos" ]; then
+        failed_repos="${failed_repos:+${failed_repos},}${_c_frepos}"
+      fi
+      if [ "$_child_rc" -ne 0 ] || [ "$_c_fail" -gt 0 ] || [ "$_c_st" != "ok" ]; then
+        owners_failed_csv="${owners_failed_csv:+${owners_failed_csv},}${_mo}"
+      fi
+    else
+      fail=$((fail + 1))
+      total_repos=$((total_repos + 1))
+      owners_failed_csv="${owners_failed_csv:+${owners_failed_csv},}${_mo}"
+      [ "$_child_rc" -eq 2 ] && exit 2
+    fi
+  done
+  OWNER="$RAW_OWNER"
 else
-  cat "$OUT"
+  say "== 同步 $REMOTE:$OWNER —— ${#repos[@]} 个仓，并发 ${JOBS}，目标 $ROOT/$OWNER =="
+  total_repos="${#repos[@]}"
+  # 2026-10-08：临时文件改 mktemp + trap —— 原先固定写 $ROOT/.sync.out，
+  # cron 一旦重叠（无锁时真发生过）两轮会互相覆盖这个文件，ok/fail 计数与日志都会串。
+  OUT=$(mktemp "$ROOT/.sync.out.XXXXXX") || {
+    echo "SYNC_EXECUTOR_FAILED: 无法创建同步临时文件" >&2
+    exit 1
+  }
+  [ -n "$OUT" ] && [ -f "$OUT" ] || {
+    echo "SYNC_EXECUTOR_FAILED: 同步临时文件无效" >&2
+    exit 1
+  }
+  xargs_rc=0
+  # 审计 #6：不关闭锁描述符 fd 9，避免工作进程仍在写镜像时外层锁被提前释放；
+  # 搭配 `_run_timeout`（GNU timeout --foreground）确保取消时 sync.sh 与所有 git 工作进程同组退出并原子释放锁。
+  if [ "${#repos[@]}" -gt 0 ]; then
+    printf '%s\n' "${repos[@]+"${repos[@]}"}" | xargs -P "$JOBS" -I{} bash -c 'sync_one "$@"' _ {} > "$OUT" 2>&1 || xargs_rc=$?
+  fi
+  fail=$(grep -c '^FAIL[[:space:]]' "$OUT" 2>/dev/null || true)
+  ok=$(grep -c '^ok[[:space:]]' "$OUT" 2>/dev/null || true)
+  accounted=$((ok + fail))
+  if [ "$accounted" -ne "${#repos[@]}" ]; then
+    sync_status=unaccounted
+    unaccounted=$(( ${#repos[@]} - ok ))
+    [ "$unaccounted" -gt 0 ] || unaccounted=1
+    [ "$fail" -ge "$unaccounted" ] || fail=$unaccounted
+    echo "SYNC_ACCOUNTING_FAILED: expected=${#repos[@]} ok=$ok accounted=$accounted" >&2
+  elif [ "$xargs_rc" -ne 0 ] && [ "$xargs_rc" -ne 123 ]; then
+    sync_status=executor_failed
+    echo "SYNC_EXECUTOR_FAILED: xargs rc=$xargs_rc" >&2
+  fi
+
+  # 防御：正常绝不会出现 $ROOT/$OWNER/.git（那是仓名解析成空的症状），出现就报警
+  if [ -d "$ROOT/$OWNER/.git" ]; then
+    echo "!! 异常：$ROOT/$OWNER/.git 存在（仓名为空的痕迹），请检查后再重跑" >&2
+    log "ERROR 出现 $ROOT/$OWNER/.git，仓名解析异常"
+  fi
+
+  if [ "$QUIET" = 1 ]; then
+    [ "$fail" -gt 0 ] && grep '^FAIL' "$OUT" >&2
+  else
+    cat "$OUT"
+  fi
+
+  # 审计 #2：对本轮 fetch/clone/HEAD 校验失败的仓，显式通知索引器跳过，防止覆盖或清除其旧文档。
+  failed_repos=$(awk -v o="$OWNER" '/^FAIL[[:space:]]+(fetch|clone|head)[[:space:]]+/ { r=$3; if (!seen[r]++) { out = (out ? out "," : "") o "/" r } } END { print out }' "$OUT" 2>/dev/null || true)
+  if [ "$fail" -gt 0 ] || [ "$sync_status" != ok ]; then
+    owners_failed_csv="$OWNER"
+  fi
+fi
+
+if [ "${GITQ_DEFER_INDEX_AND_STATE:-0}" = "1" ]; then
+  printf 'SYNC_CHILD_RESULT ok=%d fail=%d total=%d degraded=%d enum_source=%s cache_stale=%d enum_issue=%s sync_status=%s failed_repos=%s\n' \
+    "$ok" "$fail" "$total_repos" "$DEGRADED" "${ENUM_SOURCE:-none}" "$CACHE_STALE" "${ENUM_ISSUE:-}" "$sync_status" "$failed_repos"
+  if [ "$fail" -gt 0 ] || [ "$sync_status" != ok ]; then
+    exit 1
+  fi
+  exit 0
 fi
 
 # 增量刷新 SQLite FTS5 索引（文档与导出会话全文检索）。索引结果属于整轮成功契约，
@@ -1181,15 +1442,13 @@ if [ -f "$INDEXER" ]; then
   if [ ${#ONLY[@]} -gt 0 ] || [ "$DEGRADED" -ne 0 ] || [ "$fail" -gt 0 ] || [ "$sync_status" != ok ]; then
     INDEX_ARGS+=(--no-global-prune)
   fi
-  # 审计 #2：对本轮 fetch/clone/HEAD 校验失败的仓，显式通知索引器跳过，防止覆盖或清除其旧文档。
-  failed_repos=$(awk -v o="$OWNER" '/^FAIL[[:space:]]+(fetch|clone|head)[[:space:]]+/ { r=$3; if (!seen[r]++) { out = (out ? out "," : "") o "/" r } } END { print out }' "$OUT" 2>/dev/null || true)
   if [ -n "$failed_repos" ]; then
     INDEX_ARGS+=(--skip-repos "$failed_repos")
   fi
   # 2.0.3：索引输出落盘到 state/index-last.log（原先整体丢进 /dev/null，失败时无从诊断）。
   mkdir -p "$ROOT/state" 2>/dev/null || true
   INDEX_LOG="$ROOT/state/index-last.log"
-  python3 "$INDEXER" "${INDEX_ARGS[@]}" >"$INDEX_LOG" 2>&1 9>&-
+  GITEA_OWNERS="$RAW_OWNER" GITQ_OWNER="$RAW_OWNER" python3 "$INDEXER" "${INDEX_ARGS[@]}" >"$INDEX_LOG" 2>&1 9>&-
   index_rc=$?
   if [ "$index_rc" -ne 0 ]; then
     index_status=failed
@@ -1207,7 +1466,7 @@ sync_scope=full
 [ ${#ONLY[@]} -gt 0 ] && sync_scope=partial
 date '+%F %T' > "$ROOT/last_sync"
 # 机器可读状态（供巡检/排障）：last_status 每轮都写；state/last_ok 仅在全量同步（sync_scope=full）
-# 且已知仓同步与索引均成功时刷新（局部 -r 同步不刷新），枚举覆盖范围由 last_status 单独记录。
+# 且已知仓处理成功、索引状态为 ok 或 skipped 时刷新。枚举是否完整须另看 degraded/enum_source。
 # 巡检按它断言新鲜度 ⇒「同步静默停摆/一直失败」能被及时发现。
 mkdir -p "$ROOT/state"
 mtime=$(stat -c %Y "$ROOT/state/last_ok" 2>/dev/null || stat -f %m "$ROOT/state/last_ok" 2>/dev/null || echo 0)
@@ -1218,17 +1477,20 @@ else
 fi
 [ -z "$last_ok_age_h" ] && last_ok_age_h="unknown"
 status_record=$(printf 'time=%s host=%s ok=%d fail=%d total=%d dur=%ds degraded=%d enum_source=%s cache_stale=%d transport=%s sync_scope=%s sync_status=%s last_ok_age_h=%s index_status=%s index_rc=%d' \
-    "$(date '+%F %T')" "$HOST" "$ok" "$fail" "${#repos[@]}" "$dur" "$DEGRADED" \
+    "$(date '+%F %T')" "$HOST" "$ok" "$fail" "$total_repos" "$dur" "$DEGRADED" \
     "${ENUM_SOURCE:-none}" "$CACHE_STALE" "$TRANSPORT" "$sync_scope" "$sync_status" "$last_ok_age_h" "$index_status" "$index_rc")
 if [ "$DEGRADED" = 1 ] && [ -n "$ENUM_ISSUE" ]; then
   status_record="$status_record enum_issue=$ENUM_ISSUE"
+fi
+if [ -n "$owners_failed_csv" ]; then
+  status_record="$status_record owners_failed=$owners_failed_csv"
 fi
 printf '%s\n' "$status_record" > "$ROOT/state/last_status"
 if [ "${GITQ_SYNC_STATUS_STDOUT:-0}" = 1 ]; then
   printf 'SYNC_STATUS_RECORD %s\n' "$status_record"
 fi
 [ "$sync_scope" = full ] && [ "$fail" -eq 0 ] && [ "$sync_status" = ok ] && [ "$index_status" != failed ] && date '+%F %T' > "$ROOT/state/last_ok"
-summary="完成：成功 ${ok}，失败 ${fail}，用时 ${dur}s（${#repos[@]} 个仓，枚举源=${ENUM_SOURCE:-none}）"
+summary="完成：成功 ${ok}，失败 ${fail}，用时 ${dur}s（${total_repos} 个仓，枚举源=${ENUM_SOURCE:-none}）"
 if [ "$DEGRADED" = 1 ]; then
   _issue_note=""
   [ -n "$ENUM_ISSUE" ] && _issue_note="，原因=${ENUM_ISSUE}"
@@ -1242,8 +1504,8 @@ fi
 say "$summary"
 log "$summary"
 # 只在「整轮全失败」或「枚举降级」时进 journal —— 避免任何一个仓抖动都刷警（告警疲劳）
-if [ "$fail" -gt 0 ] && [ "$fail" -eq "${#repos[@]}" ]; then
-  logger -t gitea-mirror "镜像同步整轮失败（$fail/${#repos[@]}）—— 远端可能不可达，详见 /var/log/gitea-mirror.log" 2>/dev/null || true
+if [ "$fail" -gt 0 ] && [ "$fail" -eq "$total_repos" ]; then
+  logger -t gitea-mirror "镜像同步整轮失败（${fail}/${total_repos}）—— 远端可能不可达，详见 /var/log/gitea-mirror.log" 2>/dev/null || true
 fi
 if [ "$DEGRADED" = 1 ]; then
   logger -t gitea-mirror "枚举降级：Gitea 仓枚举失败，本轮按本地目录同步，新仓可能未被发现" 2>/dev/null || true

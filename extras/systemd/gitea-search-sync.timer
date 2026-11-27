@@ -1,0 +1,12 @@
+[Unit]
+Description=Run gitea-search-mcp mirror sync every 30 minutes
+Documentation=https://github.com/offzen/gitea-search-mcp
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30min
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

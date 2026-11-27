@@ -1,0 +1,30 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# gitea-search-mcp · 定时增量同步与 FTS5 索引更新服务（配合 gitea-search-sync.timer）
+#
+# 配置 ~/.config/gitea-search-mcp/sync.env（chmod 600）：
+#   GITEA_URL=https://git.example.com
+#   GITEA_MIRROR_ROOT=/home/you/git-mirror
+#   GITEA_OWNERS=acme-team,infra-team
+#   GITQ_TRANSPORT=https
+# 并将只读 Token 放入 <GITEA_MIRROR_ROOT>/.sync-token（chmod 600）。
+# ─────────────────────────────────────────────────────────────────────────────
+
+[Unit]
+Description=gitea-search-mcp incremental mirror sync and FTS5 reindex
+Documentation=https://github.com/offzen/gitea-search-mcp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/gitea-search-mcp/sync.env
+ExecStart=/bin/bash %h/code/gitea-search-mcp/scripts/sync.sh -q
+# 退出码 75 (SYNC_BUSY) 表示另一轮同步正在运行、正常让路，不应记为 systemd 失败告警
+SuccessExitStatus=0 75
+TimeoutStartSec=900
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=gitea-search-sync

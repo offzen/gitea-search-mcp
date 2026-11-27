@@ -1,7 +1,7 @@
 {
   "name": "gitea-search-mcp",
   "type": "module",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "通用 Gitea / Forgejo / 本地 Git 裸镜像混合检索 MCP Server（git grep + SQLite FTS5 + Jieba）",
   "license": "Apache-2.0",
   "main": "lib/server.mjs",
@@ -23,6 +23,7 @@
     "scripts/doctor-mcp.ps1",
     "scripts/doctor-mcp.sh",
     "scripts/dsh-session-health.mjs",
+    "scripts/import-local.sh",
     "scripts/launch-spec.mjs",
     "scripts/onboarding.ps1",
     "scripts/onboarding.sh",

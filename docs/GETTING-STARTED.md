@@ -1,4 +1,4 @@
-# 新用户零门槛入门手册（Getting Started · v2.0.3）
+# 新用户零门槛入门手册（Getting Started · v2.0.4）
 
 欢迎使用 **`gitea-search-mcp`**！本手册专为**第一次接触本项目的新用户**编写，不假设你熟悉裸镜像（bare mirror）或内部架构，带你用 **3～10 分钟**在自己的电脑和 AI 客户端里跑通第一次跨仓库搜索。
 
@@ -44,7 +44,7 @@
 #### Linux / macOS
 
 ```bash
-git clone --branch v2.0.3 https://github.com/offzen/gitea-search-mcp.git
+git clone --branch v2.0.4 https://github.com/offzen/gitea-search-mcp.git
 cd gitea-search-mcp
 
 # 1) 安装 Node 侧 MCP SDK
@@ -65,7 +65,7 @@ python3 -m pip install '.[fts]'
 #### Windows（原生 PowerShell）
 
 ```powershell
-git clone --branch v2.0.3 https://github.com/offzen/gitea-search-mcp.git
+git clone --branch v2.0.4 https://github.com/offzen/gitea-search-mcp.git
 cd gitea-search-mcp
 
 # 先安装 MCP SDK 与生成原生 Scripts\gts.exe（-SkipIndex 表示稍后再建索引）
@@ -125,7 +125,17 @@ powershell -ExecutionPolicy Bypass -File scripts\doctor-mcp.ps1 -Verify
 
 ### 路线 B：5 分钟接入任意 GitHub / GitLab / 本地仓库（免搭 Gitea）
 
-只需按 `<GITEA_MIRROR_ROOT>/<owner>/<repo>.git` 结构执行 `git clone --mirror`，再跑一次 `--reindex`：
+最简单的方式是直接运行 `scripts/import-local.sh`，一条命令自动把本机已有 Git 项目或远端仓库克隆为标准裸镜像、建好 FTS5 索引并打印出 MCP 配置（不修改任何已有 `config.json`）：
+
+```bash
+# 一条命令导入一个或多个本地 Git 目录 / 远端 URL（默认写入 ~/git-mirror/local/*.git）
+bash scripts/import-local.sh --mirror-root "$HOME/git-mirror" --owner my-work ~/code/my-app https://github.com/offzen/gitea-search-mcp.git
+
+# 自检确认全绿
+GITEA_MIRROR_ROOT="$HOME/git-mirror" GITEA_OWNERS="my-work" bash scripts/doctor-mcp.sh --verify
+```
+
+当然，你也可以完全手工按 `<GITEA_MIRROR_ROOT>/<owner>/<repo>.git` 结构执行 `git clone --mirror`，再跑一次 `--reindex`：
 
 ```bash
 # 1. 创建镜像目录（这里以 owner="my-work" 为例，请勿使用 myorg / your-org 等示例占位词）
@@ -159,7 +169,7 @@ bash scripts/doctor-mcp.sh --verify
 
    bash scripts/sync.sh
    ```
-   > 💡 `sync.sh` 同步成功后会自动构建/增量更新 SQLite FTS5 索引，无需再手动执行 `--reindex`。单次运行 `sync.sh` 只同步 1 个 owner；若有多个组织，分别设 `GITEA_OWNERS=org-a`、`GITEA_OWNERS=org-b` 各跑一次 `sync.sh`，之后在客户端里填 `GITEA_OWNERS="org-a,org-b"` 即可同时跨组织检索！
+   > 💡 `sync.sh` 同步成功后会自动构建/增量更新 SQLite FTS5 索引，无需再手动执行 `--reindex`。`v2.0.4` 起 `sync.sh`、`gts --sync` 与 MCP `sync_mirror` 均原生支持多组织（如 `GITEA_OWNERS="org-a,org-b"`），一次执行即可顺序同步全部组织并统一更新索引！
 3. **运行只读验收助手确认全绿**：
    ```bash
    bash scripts/onboarding.sh --verify
@@ -196,7 +206,8 @@ bash scripts/doctor-mcp.sh --verify
 | **Claude Desktop** | macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`<br>Windows: `%APPDATA%\Claude\claude_desktop_config.json` |
 | **Cursor** | 全局 `~/.cursor/mcp.json` 或项目级 `.cursor/mcp.json` |
 | **Claude Code CLI** | 终端直接运行：`claude mcp add gitea-search -e GITEA_MIRROR_ROOT=/srv/gitea-mirror -e GITEA_OWNERS=acme-team -- node /绝对路径/gitea-search-mcp/bin/mcp-server` |
-| **Cline / Windsurf** | 在各自设置面板打开 MCP Servers JSON 配置文件 |
+| **Cline / Windsurf** | 在各自设置面板打开 MCP Servers JSON 配置文件（Cline `autoApprove` 专用模板见 [`../extras/clients/04-cline.jsonc`](../extras/clients/04-cline.jsonc)） |
+| **VS Code Copilot / Zed / Antigravity** | 顶层键与格式各有差异（`servers` / `context_servers`），提供现成模板与一键生成脚本 [`../extras/clients/render-configs.sh`](../extras/clients/README.md) |
 | **Codex CLI** | `~/.codex/config.toml`（TOML，**不是** `mcpServers` JSON；见下方专用模板），或终端运行 `codex mcp add` |
 | **DeepSeek Harness (DSH)** | `~/.dsh/profiles/<desktop\|web\|headless>/cordis.patch.yml`（见下方专用 YAML） |
 
