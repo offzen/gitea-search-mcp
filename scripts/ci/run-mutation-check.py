@@ -227,6 +227,47 @@ MUTANTS: tuple[Mutant, ...] = (
         test_cmd=("node", "--test", "--test-name-pattern=SA-19", "test/sibling-audit-invariants.test.mjs"),
         description="Swallow node:sqlite schema errors and mask behind sqlite3-cli fallback",
     ),
+    # ── Follow-up Cross-Audit mutants (SA-M10..SA-M14) ──
+    Mutant(
+        id="SA-M10",
+        rel_path="scripts/audit-usage.mjs",
+        target="        isZeroHit: tool !== 'read_file' && tool !== 'sync_mirror' && rec.hits === 0,",
+        replacement="        isZeroHit: tool !== 'sync_mirror' && rec.hits === 0,",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-24", "test/sibling-audit-invariants.test.mjs"),
+        description="Drop read_file exclusion from Layer-1 parseAuditLogs isZeroHit classifier",
+    ),
+    Mutant(
+        id="SA-M11",
+        rel_path="lib/server.mjs",
+        target="          .sort((a, b) => Number(b.slice(7)) - Number(a.slice(7)));",
+        replacement="          .sort()\n          .reverse();",
+        test_cmd=(PY, "scripts/ci/check-static-invariants.py"),
+        description="Revert Windows Python3xx discovery sort back to lexicographic (Python39 > Python313)",
+    ),
+    Mutant(
+        id="SA-M12",
+        rel_path="scripts/doctor-mcp.ps1",
+        target="if (-not $mirrorRoot -and $gts -and (Test-Path -LiteralPath $gts -PathType Leaf)) {",
+        replacement="if (-not $mirrorRoot -and (Test-Path -LiteralPath $gts -PathType Leaf)) {",
+        test_cmd=(PY, "scripts/ci/check-static-invariants.py"),
+        description="Remove empty-$gts guard before Test-Path -LiteralPath $gts in doctor-mcp.ps1",
+    ),
+    Mutant(
+        id="SA-M13",
+        rel_path="scripts/doctor-mcp.ps1",
+        target="for _s in (sys.stdout, sys.stderr):\n    if _s is not None and hasattr(_s, 'reconfigure'):\n        try:\n            _s.reconfigure(encoding='utf-8', errors='replace')\n        except Exception:\n            pass\n",
+        replacement="",
+        test_cmd=("node", "--test", "--test-name-pattern=SA-20/22/23", "test/sibling-audit-invariants.test.mjs"),
+        description="Remove UTF-8 stdio reconfigure from doctor-mcp.ps1 embedded Python (cp1252 crash)",
+    ),
+    Mutant(
+        id="SA-M14",
+        rel_path="bin/gts",
+        target='            for name in (r[0], r[1], r[0][len("refs/heads/"):] if r[0].startswith("refs/heads/") else r[0])',
+        replacement='            for name in (r[0], r[1], r[0].removeprefix("refs/heads/"))',
+        test_cmd=(PY, "scripts/ci/check-static-invariants.py"),
+        description="Reintroduce Python 3.9+ str.removeprefix() into Ubuntu 20.04 Python 3.8 runtime path",
+    ),
 )
 
 

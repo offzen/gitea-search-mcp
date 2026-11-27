@@ -32,8 +32,8 @@ function Resolve-GtsCli([string]$Root) {
     if ($base -and (Test-Path -LiteralPath $base -PathType Container)) {
       $cands += (Join-Path $base 'Scripts\gts.exe')
       Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^Python3\d+$' } |
-        Sort-Object Name -Descending |
+        Where-Object { $_.Name -match '^Python3(\d+)$' } |
+        Sort-Object { [int]($_.Name -replace '^Python3', '') } -Descending |
         ForEach-Object { $cands += (Join-Path $_.FullName 'Scripts\gts.exe') }
     }
   }
@@ -54,7 +54,7 @@ Write-Output "Checking standalone server; this does not verify host registration
 
 # Read-only SQLite FTS5 index PRAGMA user_version precheck (never mutates files).
 $mirrorRoot = if ($env:GITEA_MIRROR_ROOT) { $env:GITEA_MIRROR_ROOT } elseif ($env:GITEA_MIRROR_PATH) { $env:GITEA_MIRROR_PATH } elseif ($env:GITQ_MIRROR_ROOT) { $env:GITQ_MIRROR_ROOT } else { '' }
-if (-not $mirrorRoot -and (Test-Path -LiteralPath $gts -PathType Leaf)) {
+if (-not $mirrorRoot -and $gts -and (Test-Path -LiteralPath $gts -PathType Leaf)) {
   try {
     $cfgJson = & $gts --show-effective-config 2>$null
     if ($LASTEXITCODE -eq 0 -and $cfgJson) { $mirrorRoot = ($cfgJson | ConvertFrom-Json).mirror_root }
@@ -66,6 +66,12 @@ if ($ftsDb -and (Test-Path -LiteralPath $ftsDb -PathType Leaf)) {
   if ($pyCmd) {
     $checkCode = @'
 import contextlib, pathlib, sqlite3, sys
+for _s in (sys.stdout, sys.stderr):
+    if _s is not None and hasattr(_s, 'reconfigure'):
+        try:
+            _s.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
 db_path = pathlib.Path(sys.argv[1]).resolve()
 try:
     uri = db_path.as_uri() + '?mode=ro'

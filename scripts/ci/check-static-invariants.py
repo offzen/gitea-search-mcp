@@ -123,6 +123,10 @@ def check_invariants() -> list[tuple[str, str]]:
         m = re.search(rf"def {fn_name}\([\s\S]*?(?=\ndef |\Z)", indexer_src)
         if not m or "contextlib.closing(sqlite3.connect(" not in m.group(0):
             fail("INV-07", f"lib/indexer.py: {fn_name}() must wrap sqlite3.connect() in contextlib.closing()")
+    for helper_rel in ("scripts/doctor-mcp.sh", "scripts/doctor-mcp.ps1"):
+        helper_txt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
+        if "sqlite3.connect(" in helper_txt and "contextlib.closing(sqlite3.connect(" not in helper_txt:
+            fail("INV-07", f"{helper_rel}: embedded Python sqlite3.connect() must use contextlib.closing()")
 
     # INV-08: sync.sh traps EXIT/INT/TERM on unified cleanup & embedded GITQ_ASKPASS passes POSIX sh -n.
     sync_src = (ROOT / "scripts" / "sync.sh").read_text(encoding="utf-8")
@@ -149,9 +153,9 @@ def check_invariants() -> list[tuple[str, str]]:
             finally:
                 pathlib.Path(tf_path).unlink(missing_ok=True)
 
-    # INV-09: scripts/audit-usage.mjs excludes read_file & sync_mirror from isZeroHit in all 3 transcript parsers.
+    # INV-09: scripts/audit-usage.mjs excludes read_file & sync_mirror from isZeroHit in all 4 parsers.
     audit_src = (ROOT / "scripts" / "audit-usage.mjs").read_text(encoding="utf-8")
-    for fn_name in ("parseT3Transcript", "parseDshSession", "parseCodexSession"):
+    for fn_name in ("parseAuditLogs", "parseT3Transcript", "parseDshSession", "parseCodexSession"):
         m = re.search(rf"function {fn_name}\([\s\S]*?(?=\n/\*\*|\nfunction |\Z)", audit_src)
         if not m or ("!== 'read_file'" not in m.group(0)) or ("!== 'sync_mirror'" not in m.group(0)):
             fail("INV-09", f"scripts/audit-usage.mjs: {fn_name}() must exclude read_file and sync_mirror from isZeroHit")
@@ -214,7 +218,8 @@ def check_invariants() -> list[tuple[str, str]]:
         if re.search(r'(?<!\+)"\$\{(?:_owner_items|FOUND|TARGETS|_valid_owners)\[@\]\}"', sh_txt):
             fail("INV-15", f"{sh_name}: unguarded empty-array expansion breaks Bash 3.2 under set -u")
 
-    # INV-16: PowerShell UTF-8 BOM + no extensionless bin\\gts fallback; all runnable Python CLIs reconfigure UTF-8 stdio.
+    # INV-16: PowerShell UTF-8 BOM, no bin\\gts fallback, numeric Python3xx sort, empty-$gts guard,
+    # and UTF-8 stdio reconfigure across all runnable & embedded Python entrypoints.
     for ps1 in PS1_SCRIPTS:
         raw = ps1.read_bytes()
         if not raw.startswith(b"\xef\xbb\xbf"):
@@ -222,10 +227,38 @@ def check_invariants() -> list[tuple[str, str]]:
         ps_txt = raw.decode("utf-8-sig")
         if re.search(r"Join-Path\s+\$RootDir\s+['\"]bin\\gts['\"]", ps_txt):
             fail("INV-16", f"{rel(ps1)}: must not fall back to unexecutable extensionless bin\\gts on Windows")
+        if "Sort-Object Name -Descending" in ps_txt and "Python3" in ps_txt:
+            fail("INV-16", f"{rel(ps1)}: Python3xx discovery must sort numerically, not lexicographically (Python39 > Python313)")
+        if ps1.name == "doctor-mcp.ps1":
+            if re.search(r"-not\s+\$mirrorRoot\s+-and\s+\(Test-Path\s+-LiteralPath\s+\$gts\b", ps_txt):
+                fail("INV-16", "scripts/doctor-mcp.ps1: must guard $gts non-empty before Test-Path -LiteralPath $gts")
+            if "reconfigure(" not in ps_txt:
+                fail("INV-16", "scripts/doctor-mcp.ps1: embedded Python SQLite check must reconfigure UTF-8 stdio")
+    if re.search(r"Python3\\d\+\$/i\.test\([\s\S]{0,120}?\.sort\(\)\s*\.reverse\(\)", server_src):
+        fail("INV-16", "lib/server.mjs: Windows Python3xx discovery must sort numerically, not lexicographically")
     for py in PROD_PY:
         py_txt = py.read_text(encoding="utf-8")
         if ("__main__" in py_txt or py.name == "gts") and ("_force_utf8_stdio" not in py_txt and "reconfigure(" not in py_txt):
             fail("INV-16", f"{rel(py)}: runnable Python entrypoint missing UTF-8 stdio reconfigure()")
+
+    # INV-17: Ubuntu 20.04 (Python 3.8 git-minimum CI) runtime paths must not use Python 3.9+ removeprefix/removesuffix.
+    py38_runtime = (
+        ROOT / "bin" / "gts",
+        ROOT / "lib" / "indexer.py",
+        ROOT / "lib" / "config.py",
+        ROOT / "lib" / "mirror_state.py",
+        ROOT / "scripts" / "doctor-mcp.sh",
+    )
+    for fp in py38_runtime:
+        if re.search(r"\.(?:removeprefix|removesuffix)\(", fp.read_text(encoding="utf-8")):
+            fail("INV-17", f"{rel(fp)}: Python 3.9+ removeprefix/removesuffix breaks Ubuntu 20.04 Python 3.8 baseline CI")
+
+    # INV-18: Every shell script that traps EXIT for temp/lock cleanup must also trap INT and TERM.
+    for sh in SHELL_SCRIPTS:
+        sh_txt = sh.read_text(encoding="utf-8")
+        if re.search(r"^\s*trap\s+.+\s+EXIT\b", sh_txt, re.MULTILINE):
+            if not re.search(r"^\s*trap\s+.+\s+INT\b", sh_txt, re.MULTILINE) or not re.search(r"^\s*trap\s+.+\s+TERM\b", sh_txt, re.MULTILINE):
+                fail("INV-18", f"{rel(sh)}: traps EXIT without matching INT/TERM cleanup traps")
 
     return failures
 
@@ -237,7 +270,7 @@ def main() -> int:
             print(f"FAIL [{inv}] {msg}", file=sys.stderr)
         print(f"STATIC_INVARIANTS_FAILED: {len(failures)} violation(s)", file=sys.stderr)
         return 1
-    print(f"STATIC_INVARIANTS_OK: 16/16 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
+    print(f"STATIC_INVARIANTS_OK: 18/18 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
     return 0
 
 

@@ -6,7 +6,7 @@
 
 | 层级 | 触发时机 | 标准入口 | 核心目标 |
 |---|---|---|---|
-| **L1 静态分析与卫生** | 每次提交 / PR | `npm run test:shellcheck`、`npm run test:invariants`、`npm run test:hygiene` | 拦截 Bash 引号/未定义变量/`SC2034`、16 项全仓同类结构不变量（`INV-01..INV-16`）、公开树敏感串与脏文件 |
+| **L1 静态分析与卫生** | 每次提交 / PR | `npm run test:shellcheck`、`npm run test:invariants`、`npm run test:hygiene` | 拦截 Bash 引号/未定义变量/`SC2034`、18 项全仓同类结构不变量（`INV-01..INV-18`）、公开树敏感串与脏文件 |
 | **L2 单元、契约、属性与故障注入** | 每次提交 / PR | `python3 scripts/collect-test-counts.py`（自动含 `test/property-*.test.*`） | 验证核心逻辑、MCP 契约、脱敏双端一致性、SQLite/Git/API 故障矩阵与 4 表不变式 |
 | **L3 最低依赖与多平台隔离 CI** | PR / 发版前 | U2 `gate2`（[linux-gate.sh](../../scripts/ci/linux-gate.sh)）+ GitHub `ci.yml`（含 `ubuntu:20.04` 原生 Git 2.25.1 / `jq 1.6` + `macos-latest`）+ `windows-ci.yml` | 验证真实最低依赖、跨 OS 路径/CRLF/文件锁与四格打包（`wheel` / `sdist` / `npm .tgz`） |
 | **L4 实机与隔离冒烟** | 改动涉及安装器/同步/索引/MCP 入口或发版前 | Linux 隔离冒烟（`probe-stdio.mjs` + `doctor-mcp.sh --verify`）+ Windows 实机全套与隔离桌面冒烟 | 验证真实 PE `gts.exe`、MCP stdio 握手、诊断脚本与现役数据零破坏 |

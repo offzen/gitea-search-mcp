@@ -638,7 +638,8 @@ def get_head_ref_and_sha(gitdir):
     try:
         # The usual files backend only needs one Git subprocess per repository.
         with open(os.path.join(gitdir, "HEAD"), encoding="utf-8", errors="replace") as stream:
-            full = stream.read().strip().removeprefix("ref: ")
+            raw_head = stream.read().strip()
+        full = raw_head[5:] if raw_head.startswith("ref: ") else raw_head
         if full.startswith("refs/heads/"):
             match = heads(full).get(full)
             if match:

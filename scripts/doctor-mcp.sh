@@ -36,7 +36,7 @@ if [[ -n "$MIRROR_ROOT_CHECK" ]] && [[ -f "$MIRROR_ROOT_CHECK/state/gitea-fts.sq
 import contextlib, pathlib, sqlite3, sys
 db_path = pathlib.Path(sys.argv[1]).resolve()
 try:
-    with contextlib.closing(sqlite3.connect(f"file:{db_path.as_uri().removeprefix('file:')}?mode=ro", uri=True, timeout=2.0)) as con:
+    with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2.0)) as con:
         version = int(con.execute("PRAGMA user_version").fetchone()[0])
         try:
             has_docs = con.execute("SELECT 1 FROM docs_fts LIMIT 1").fetchone() is not None

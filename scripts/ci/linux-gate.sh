@@ -23,6 +23,8 @@ cleanup() {
   rm -rf -- "$SCRATCH"
 }
 trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # Strip ambient config aliases so tests run strictly against the isolated scratch mirror.
 for key in \

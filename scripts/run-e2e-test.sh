@@ -98,7 +98,12 @@ EOF
   chmod +x "$MIRROR_ROOT/sync.sh"
 
   TMP_WORK="$(node -e 'const fs=require("node:fs"),os=require("node:os"),path=require("node:path");process.stdout.write(fs.mkdtempSync(path.join(os.tmpdir(),"gts-work-")))')"
-  trap 'rm -rf "$TMP_WORK"' EXIT
+  _cleanup_e2e() {
+    if [ -n "${TMP_WORK:-}" ]; then rm -rf -- "$TMP_WORK"; fi
+  }
+  trap '_cleanup_e2e' EXIT
+  trap '_cleanup_e2e; exit 130' INT
+  trap '_cleanup_e2e; exit 143' TERM
 
   init_Test_repo() {
     local rname="$1"

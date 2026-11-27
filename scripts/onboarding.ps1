@@ -30,8 +30,8 @@ function Resolve-GtsCli([string]$Root) {
     if ($base -and (Test-Path -LiteralPath $base -PathType Container)) {
       $cands += (Join-Path $base 'Scripts\gts.exe')
       Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^Python3\d+$' } |
-        Sort-Object Name -Descending |
+        Where-Object { $_.Name -match '^Python3(\d+)$' } |
+        Sort-Object { [int]($_.Name -replace '^Python3', '') } -Descending |
         ForEach-Object { $cands += (Join-Path $_.FullName 'Scripts\gts.exe') }
     }
   }

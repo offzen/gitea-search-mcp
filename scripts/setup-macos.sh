@@ -97,9 +97,19 @@ echo -n "[4/6] 安装 MCP SDK ... "
 if [ -d "$ROOT_DIR/node_modules/@modelcontextprotocol/sdk" ]; then
   echo "✅ 已就绪"
 else
-  # npm cache 可能因权限失败，落到临时目录重试一次
-  (cd "$ROOT_DIR" && npm install --no-audit --no-fund --silent) \
-    || (cd "$ROOT_DIR" && npm install --no-audit --no-fund --silent --cache "$(mktemp -d)")
+  # npm cache 可能因权限失败，落到临时目录重试一次（完成后清理临时缓存目录）
+  if ! (cd "$ROOT_DIR" && npm install --no-audit --no-fund --silent); then
+    _npm_cache_tmp="$(mktemp -d)"
+    _cleanup_setup_macos() {
+      if [ -n "${_npm_cache_tmp:-}" ]; then rm -rf -- "$_npm_cache_tmp"; fi
+    }
+    trap '_cleanup_setup_macos' EXIT
+    trap '_cleanup_setup_macos; exit 130' INT
+    trap '_cleanup_setup_macos; exit 143' TERM
+    (cd "$ROOT_DIR" && npm install --no-audit --no-fund --silent --cache "$_npm_cache_tmp")
+    _cleanup_setup_macos
+    _npm_cache_tmp=""
+  fi
   echo "✅ 安装完成"
 fi
 

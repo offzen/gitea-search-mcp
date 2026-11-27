@@ -358,7 +358,7 @@ function parseAuditLogs(pathsOrDirs, sinceMs = null) {
         elapsedMs: typeof rec.elapsed_ms === 'number' ? rec.elapsed_ms : null,
         internalMs: typeof rec.internal_ms === 'number' ? rec.internal_ms : null,
         hits: typeof rec.hits === 'number' ? rec.hits : null,
-        isZeroHit: tool !== 'sync_mirror' && rec.hits === 0,
+        isZeroHit: tool !== 'read_file' && tool !== 'sync_mirror' && rec.hits === 0,
         isError: Boolean(rec.is_error),
         truncated: Boolean(rec.truncated),
         sync: isSyncCall(tool, rec.args, argsMeta, toolOutputText(rec.output ?? rec.content)),

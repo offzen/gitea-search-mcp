@@ -54,6 +54,15 @@ find_pid() { find_pid_in "$TARGET_DIR"; }
 #   ③ 空目录 ⇒ 必须命中 0 个（而不是命中扫描脚本自己）
 if [ "$SELFTEST" = 1 ]; then
   T=$(mktemp -d /tmp/respawn-selftest.XXXXXX)
+  HOLD=""; HOLD_V2=""
+  _cleanup_selftest() {
+    if [ -n "${HOLD:-}" ]; then kill "$HOLD" 2>/dev/null || true; fi
+    if [ -n "${HOLD_V2:-}" ]; then kill "$HOLD_V2" 2>/dev/null || true; fi
+    if [ -n "${T:-}" ]; then rm -rf -- "$T"; fi
+  }
+  trap '_cleanup_selftest' EXIT
+  trap '_cleanup_selftest; exit 130' INT
+  trap '_cleanup_selftest; exit 143' TERM
   mkdir -p "$T/gitea-search" "$T/gitea-v2/bin" "$T/gitea-empty"
   printf '// selftest\n' > "$T/gitea-search/server.mjs"
   printf '// selftest\n' > "$T/gitea-v2/bin/mcp-server"

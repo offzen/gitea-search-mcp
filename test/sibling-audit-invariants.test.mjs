@@ -292,14 +292,14 @@ test('SA-07 setup.sh and setup-macos.sh reject uppercase and multi-owner placeho
 });
 
 // ── SA-10: L1 static invariant gate runs clean on repository ──
-test('SA-10 L1 check-static-invariants.py passes all 16 structural invariants', () => {
+test('SA-10 L1 check-static-invariants.py passes all 18 structural invariants', () => {
   const r = spawnSync(PY, [path.join(ROOT, 'scripts', 'ci', 'check-static-invariants.py')], {
     encoding: 'utf8',
     env: cleanEnv,
     timeout: 15000,
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 16\/16/);
+  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 18\/18/);
 });
 
 // ── SA-11: bin/gts path (-p) & files-only (-l) modes use NUL-delimited Git output ──
@@ -427,6 +427,120 @@ test('SA-19 dsh-session-health.mjs preserves real SQLite schema error instead of
     const report = JSON.parse(r.stdout);
     assert.ok(report.sqlite.error, 'corrupt sqlite must surface sqlite.error');
     assert.doesNotMatch(report.sqlite.error, /ENOENT/i, 'must report real SQLite error rather than sqlite3 CLI ENOENT');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── SA-20 & SA-22 & SA-23: doctor-mcp.ps1 embedded Python cp1252 safety, empty $gts guard, numeric Python3xx sort ──
+test('SA-20/22/23 doctor-mcp.ps1 embedded Python survives cp1252 on v1 DB and Python3xx sorting is numeric', () => {
+  const ps1Path = path.join(ROOT, 'scripts', 'doctor-mcp.ps1');
+  const ps1 = fs.readFileSync(ps1Path, 'utf8').replace(/^\uFEFF/, '');
+  assert.match(ps1, /if\s*\(-not\s+\$mirrorRoot\s+-and\s+\$gts\s+-and\s+\(Test-Path\s+-LiteralPath\s+\$gts/, 'doctor-mcp.ps1 must guard $gts non-empty');
+  const m = ps1.match(/\$checkCode\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/);
+  assert.ok(m, 'doctor-mcp.ps1 must contain $checkCode embedded Python');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa22-'));
+  try {
+    const dbPath = path.join(tmp, 'gitea-fts.sqlite');
+    const mk = spawnSync(PY, ['-c', `
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute('PRAGMA user_version = 1')
+c.execute('CREATE VIRTUAL TABLE docs_fts USING fts5(title)')
+c.execute("INSERT INTO docs_fts VALUES ('hello')")
+c.commit(); c.close()
+`, dbPath], { encoding: 'utf8', env: cleanEnv, timeout: 10000 });
+    assert.equal(mk.status, 0, mk.stderr);
+    // Simulate English Windows cp1252 console encoding; without reconfigure() the Chinese WARN throws UnicodeEncodeError.
+    const res = spawnSync(PY, ['-c', m[1], dbPath], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, PYTHONIOENCODING: 'cp1252:strict', PYTHONUTF8: '0' },
+      timeout: 10000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /PRAGMA user_version=1/, 'must print v1 upgrade WARN instead of failing with UnicodeEncodeError');
+    assert.doesNotMatch(res.stdout, /unable to inspect SQLite FTS5 index/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Numeric sort contract for Python3xx directories (Python313 must beat Python39)
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'lib', 'server.mjs'), 'utf8');
+  assert.match(serverSrc, /Number\(b\.slice\(7\)\)\s*-\s*Number\(a\.slice\(7\)\)/, 'server.mjs must sort Python3xx numerically');
+  const sorted = ['Python39', 'Python312', 'Python313', 'Python310'].sort((a, b) => Number(b.slice(7)) - Number(a.slice(7)));
+  assert.deepEqual(sorted, ['Python313', 'Python312', 'Python310', 'Python39']);
+});
+
+// ── SA-21: Python 3.8 runtime compatibility (no str.removeprefix) and doctor-mcp.sh # path URI ──
+test('SA-21 runtime Python files avoid Py3.9+ removeprefix and doctor-mcp.sh handles # in DB path', { skip: !POSIX }, () => {
+  for (const rel of ['bin/gts', 'lib/indexer.py', 'lib/config.py', 'lib/mirror_state.py', 'scripts/doctor-mcp.sh']) {
+    const txt = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.doesNotMatch(txt, /\.(?:removeprefix|removesuffix)\(/, `${rel} must remain Python 3.8 compatible`);
+  }
+  const shTxt = fs.readFileSync(path.join(ROOT, 'scripts', 'doctor-mcp.sh'), 'utf8');
+  const pyBlock = shTxt.match(/<<'PY'\n([\s\S]*?)\nPY/);
+  assert.ok(pyBlock, 'doctor-mcp.sh must contain embedded Python SQLite check');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa21#hash-'));
+  try {
+    const dbPath = path.join(tmp, 'gitea-fts.sqlite');
+    const mk = spawnSync(PY, ['-c', "import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute('PRAGMA user_version=2'); c.commit(); c.close()", dbPath], { encoding: 'utf8', env: cleanEnv });
+    assert.equal(mk.status, 0, mk.stderr);
+    const res = spawnSync(PY, ['-', dbPath], { input: pyBlock[1], encoding: 'utf8', env: cleanEnv, timeout: 10000 });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /user_version=2 \(OK\)/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ── SA-24: parseAuditLogs excludes read_file from isZeroHit symmetrically with Layer-2 parsers ──
+test('SA-24 audit-usage parseAuditLogs never marks read_file (even hits=0 blocked_sensitive) as isZeroHit', async () => {
+  const { parseAuditLogs } = await import(new URL('../scripts/audit-usage.mjs', import.meta.url).href);
+  const auditFile = path.join(tmpDir, 'audit-2026-11.jsonl');
+  fs.writeFileSync(auditFile, [
+    JSON.stringify({ schema: 1, ts: '2026-11-27T01:00:01Z', started_ts: '2026-11-27T01:00:00Z', proc_session_id: 'sa24', client: 't3', tool: 'read_file', raw_tool: 'read_file', hits: 0, blocked_sensitive: 1, is_error: true, elapsed_ms: 5, resp_bytes: 120 }),
+    JSON.stringify({ schema: 1, ts: '2026-11-27T01:00:02Z', started_ts: '2026-11-27T01:00:02Z', proc_session_id: 'sa24', client: 't3', tool: 'search_code', raw_tool: 'search_code', hits: 0, is_error: false, elapsed_ms: 8, resp_bytes: 60 }),
+  ].join('\n') + '\n');
+  const parsed = parseAuditLogs([auditFile]);
+  assert.equal(parsed.sessions.length, 1);
+  const calls = parsed.sessions[0].calls;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].tool, 'read_file');
+  assert.equal(calls[0].isZeroHit, false, 'Layer-1 audit_log read_file must match Layer-2 and never be marked isZeroHit');
+  assert.equal(calls[1].tool, 'search_code');
+  assert.equal(calls[1].isZeroHit, true, 'search_code with hits=0 must still be marked isZeroHit');
+});
+
+// ── SA-25: quickstart-local.sh cleans TMP_SRC on SIGTERM (rc=143) ──
+test('SA-25 quickstart-local.sh cleans up TMP_SRC when terminated by SIGTERM', { skip: !POSIX }, async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sa25-'));
+  try {
+    const targetMirror = path.join(tmp, 'mirror');
+    const cfgPath = path.join(tmp, 'config.json');
+    const fakeBin = path.join(tmp, 'fake-bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const marker = path.join(tmp, 'git-started');
+    const tmpSrcRecord = path.join(tmp, 'tmp-src-path');
+    fs.writeFileSync(path.join(fakeBin, 'git'), `#!/bin/sh\necho "$2" > "${tmpSrcRecord}"\ntouch "${marker}"\nexec sleep 30\n`, { mode: 0o755 });
+    const child = spawn('bash', [path.join(ROOT, 'scripts', 'quickstart-local.sh'), targetMirror], {
+      detached: true,
+      env: { ...cleanEnv, PATH: `${fakeBin}:${process.env.PATH}`, GITEA_SEARCH_CONFIG: cfgPath },
+      stdio: 'ignore',
+    });
+    const deadline = Date.now() + 10000;
+    while (!fs.existsSync(marker) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(fs.existsSync(marker), 'quickstart-local.sh must reach git init');
+    const recordedTmpSrc = fs.readFileSync(tmpSrcRecord, 'utf8').trim();
+    assert.ok(recordedTmpSrc.startsWith('/tmp/demo-src-') && fs.existsSync(recordedTmpSrc), `expected TMP_SRC to exist: ${recordedTmpSrc}`);
+    const exitPromise = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+    process.kill(-child.pid, 'SIGTERM');
+    const { code, signal } = await exitPromise;
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    assert.equal(code, 143, `quickstart-local.sh must exit 143 via TERM trap (got code=${code}, signal=${signal})`);
+    assert.equal(fs.existsSync(recordedTmpSrc), false, `SIGTERM leaked TMP_SRC: ${recordedTmpSrc}`);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

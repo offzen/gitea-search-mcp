@@ -512,7 +512,7 @@ def search_repo(repo, a, and_words=None):
             want = [w for w in want if w.upper() != "HEAD"] + ([head] if head else [])
         rl = [r for r in rl if any(
             branch_matches(name, w) for w in want
-            for name in (r[0], r[1], r[0].removeprefix("refs/heads/"))
+            for name in (r[0], r[1], r[0][len("refs/heads/"):] if r[0].startswith("refs/heads/") else r[0])
         )]
     if not rl:
         return [], False, None

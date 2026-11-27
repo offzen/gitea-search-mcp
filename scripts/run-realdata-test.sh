@@ -31,7 +31,12 @@ MIRROR="${1:-${GITEA_MIRROR_ROOT:-${GITQ_MIRROR_ROOT:-/srv/gitea-mirror}}}"
 OWNER="${GITEA_OWNERS:-${GITQ_OWNER:-myorg}}"
 PRIMARY_OWNER="${OWNER%%,*}"
 OUT="/tmp/gts-realdata-test-$$"
-trap 'rm -rf "$OUT"' EXIT
+_cleanup_realdata() {
+  if [ -n "${OUT:-}" ]; then rm -rf -- "$OUT"; fi
+}
+trap '_cleanup_realdata' EXIT
+trap '_cleanup_realdata; exit 130' INT
+trap '_cleanup_realdata; exit 143' TERM
 
 # 自动探测 DSH_HOME_DIR
 if [ -z "${DSH_HOME_DIR:-}" ]; then
