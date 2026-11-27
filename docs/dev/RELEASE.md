@@ -30,7 +30,10 @@ npm run test:hygiene
 >   2. `ci`（`uses: ./.github/workflows/ci.yml`）与 `windows-ci`（`uses: ./.github/workflows/windows-ci.yml`）并行在**同一 tag SHA** 上运行 Ubuntu、macOS、Windows 全套门禁；
 >   3. `release`（`needs: [preflight, ci, windows-ci]`）：三端全部绿灯后才构建并树外校验 `wheel` / `sdist` / `.tgz` + `SHA256SUMS`，签发 Sigstore 证明并上传 GitHub Release。
 
-个人私有 GitHub 仓可以用同一工作流验证候选版本。候选 tag 仍须通过同一 SHA 的 `preflight`、三端 `workflow_call` CI、四格打包核验并生成 `SHA256SUMS`。工作流仅在私有仓跳过构建证明和 GitHub Release 上传，并在日志中标明候选版本验证完成。正式发版从公开发布仓执行，必须签发构建证明并上传制品。
+个人私有 GitHub 仓（优先主池，余额不足时切至备用私有仓，推送前须校验 `private == true`）默认采用 **macOS-Only 配额治理模式**验证候选版本：
+- 私有仓执行 `.github/workflows/ci.yml` 时默认**仅运行 `test-macos`**，自动跳过 Ubuntu 与 `.github/workflows/windows-ci.yml`（Linux 由本地 + 私有 Forgejo `.gitea/workflows/ci.yml` 覆盖，Windows 由实机全套与隔离桌面冒烟覆盖），必要时可通过 `workflow_dispatch` 显式开启 `run_all_platforms=true`；
+- 私有仓推送候选 tag 时，`release.yml` 仅执行 `preflight` + macOS 门禁 + 四格打包与 `SHA256SUMS` 核验，跳过 Windows 托管 runner、构建证明和 GitHub Release 上传，并在日志中标明候选版本验证完成；
+- 正式发版从公开发布仓（免费不限额）执行，自动运行完整三端（Ubuntu + macOS + Windows）`workflow_call` 门禁、签发 Sigstore 构建证明并上传制品。
 
 ## 2. 公开三步发版流
 

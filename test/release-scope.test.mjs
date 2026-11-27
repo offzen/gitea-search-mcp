@@ -78,11 +78,16 @@ test('Windows hosted gates preserve UTF-8 output and native fallback prerequisit
 });
 
 test('private release candidates share verification and only public tags attest and publish', () => {
-  const steps = releaseWorkflow.split(/\n      - name: /).slice(1);
-  const verification = steps.filter((step) => /check-public-hygiene\.py|sha256sum/.test(step));
+  const preflightJob = releaseWorkflow.split(/\n  ci:\n/)[0];
+  const releaseJob = releaseWorkflow.split(/\n  release:\n/)[1];
+  assert.ok(preflightJob && releaseJob, 'release.yml must define preflight and release jobs');
+  const preflightSteps = preflightJob.split(/\n      - name: /).slice(1);
+  const releaseSteps = releaseJob.split(/\n      - name: /).slice(1);
+  const allSteps = [...preflightSteps, ...releaseSteps];
+  const verification = allSteps.filter((step) => /check-public-hygiene\.py|sha256sum/.test(step));
   assert.equal(verification.length, 2);
   for (const step of verification) assert.doesNotMatch(step, /^ {8}if:/m);
-  const publicSteps = steps.filter((step) => /repository\.private == false/.test(step));
+  const publicSteps = releaseSteps.filter((step) => /repository\.private == false/.test(step));
   assert.equal(publicSteps.length, 2);
   assert.match(publicSteps[0], /uses: actions\/attest-build-provenance@v2/);
   assert.match(publicSteps[1], /gh release upload/);
@@ -90,8 +95,8 @@ test('private release candidates share verification and only public tags attest 
   assert.match(releaseWorkflow, /uses:\s*\.\/\.github\/workflows\/windows-ci\.yml/);
   assert.match(releaseWorkflow, /needs: \[preflight, ci, windows-ci\]/);
   assert.doesNotMatch(releaseWorkflow, /continue-on-error:/);
-  const privateSteps = steps.filter((step) => /repository\.private == true/.test(step));
+  const privateSteps = releaseSteps.filter((step) => /repository\.private == true/.test(step));
   assert.equal(privateSteps.length, 1);
   assert.match(privateSteps[0], /::notice::.*Attested releases are published only from the public release repository/);
-  assert.match(releaseGuide, /个人私有 GitHub 仓.*候选版本/);
+  assert.match(releaseGuide, /个人私有 GitHub 仓.*macOS-Only/);
 });

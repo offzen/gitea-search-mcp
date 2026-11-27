@@ -48,3 +48,13 @@ test('GitHub workflows run Linux, macOS, and Windows gates via reusable workflow
   assert.match(releaseCi, /uses:\s*\.\/\.github\/workflows\/windows-ci\.yml/);
   assert.match(releaseCi, /actions\/attest-build-provenance@v2/);
 });
+
+test('private GitHub repositories default to macOS-only CI while public repositories run all platforms', () => {
+  const guardPattern = /github\.event\.repository\.private == false \|\| inputs\.run_all_platforms == true/g;
+  assert.equal((githubCi.match(guardPattern) || []).length, 3, 'ci.yml must guard test, git-minimum, and package jobs on private repos');
+  assert.equal((windowsCi.match(guardPattern) || []).length, 4, 'windows-ci.yml must guard all 4 Windows jobs on private repos');
+  const macosBlock = githubCi.slice(githubCi.indexOf('  test-macos:'));
+  assert.doesNotMatch(macosBlock, /repository\.private == false/, 'test-macos must remain enabled in private repositories');
+  assert.match(releaseCi, /windows-ci:[\s\S]*?github\.event\.repository\.private == false/);
+  assert.match(releaseCi, /github\.event\.repository\.private == true && needs\.windows-ci\.result == 'skipped'/);
+});

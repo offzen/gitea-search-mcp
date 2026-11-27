@@ -6,7 +6,18 @@ on:
   pull_request:
     branches: [ main ]
   workflow_call:
+    inputs:
+      run_all_platforms:
+        type: boolean
+        required: false
+        default: false
   workflow_dispatch:
+    inputs:
+      run_all_platforms:
+        description: 'Run Ubuntu + Git 2.25.1 + Packaging jobs in private repos (consumes free-tier quota)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +29,9 @@ concurrency:
 jobs:
   test:
     name: Unit + E2E + Floors (Ubuntu, py${{ matrix.python }}, node${{ matrix.node }})
-    if: github.server_url == 'https://github.com'
+    if: >-
+      github.server_url == 'https://github.com' &&
+      (github.event.repository.private == false || inputs.run_all_platforms == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -62,7 +75,9 @@ jobs:
 
   git-minimum:
     name: Search and read with Git 2.25.1
-    if: github.server_url == 'https://github.com'
+    if: >-
+      github.server_url == 'https://github.com' &&
+      (github.event.repository.private == false || inputs.run_all_platforms == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -83,7 +98,9 @@ jobs:
 
   package:
     name: Packaging (wheel + sdist + npm pack) & Hygiene
-    if: github.server_url == 'https://github.com'
+    if: >-
+      github.server_url == 'https://github.com' &&
+      (github.event.repository.private == false || inputs.run_all_platforms == true)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
