@@ -2241,7 +2241,7 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     assert.match(impOnPlainDir.stderr, /IMPORT_ERROR: 目标目录已存在且不是有效的裸 Git 仓库/);
     assert.equal(fs.readFileSync(path.join(preExistPlainDir, 'config'), 'utf8'), 'keep-non-git-config\n');
 
-    // RC21: Competing destination directory created during promotion (after pre-move existence check, before `mv` completes)
+    // RC21: Competing destination bare repo created during promotion (after pre-move existence check, before rename completes)
     // must fail closed without nesting `repo.tmp` inside the competing directory or reporting false success!
     const realMvPath = spawnSync('which', ['mv'], { env, encoding: 'utf8' }).stdout.trim();
     const raceMvBin = path.join(syncRbDir, 'bin-race-mv');
@@ -2273,6 +2273,16 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
       `exec "${realGitPath}" "$@"`,
       '',
     ].join('\n'), { mode: 0o755 });
+    const raceBarePyHook = path.join(syncRbDir, 'py-race-bare-hook');
+    fs.mkdirSync(raceBarePyHook, { recursive: true });
+    fs.writeFileSync(path.join(raceBarePyHook, 'sitecustomize.py'), [
+      'import os, subprocess, sys',
+      'if len(sys.argv) == 3 and sys.argv[2].endswith("race-up.git"):',
+      '    d = sys.argv[2]',
+      '    if not os.path.exists(d):',
+      `        subprocess.run([${JSON.stringify(realGitPath)}, "init", "--bare", "-q", d], check=True)`,
+      '',
+    ].join('\n'));
     const raceMirrorSync = path.join(syncRbDir, 'race-mirror-sync');
     fs.mkdirSync(path.join(raceMirrorSync, 'local'), { recursive: true });
     const raceSyncDest = path.join(raceMirrorSync, 'local', 'race-up.git');
@@ -2280,6 +2290,7 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
       env: {
         ...env,
         PATH: `${raceMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: raceBarePyHook,
         GITEA_MIRROR_ROOT: raceMirrorSync,
         GITEA_OWNERS: 'local',
         GITEA_REMOTE: syncRbDir,
@@ -2301,6 +2312,7 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
       env: {
         ...env,
         PATH: `${raceMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: raceBarePyHook,
       },
       encoding: 'utf8',
     });
@@ -2359,53 +2371,69 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     assert.equal(tplImpRes.status, 0, `import-local.sh with GIT_TEMPLATE_DIR/repo.tmp failed: ${tplImpRes.stdout}\n${tplImpRes.stderr}`);
     assert.equal(fs.readFileSync(path.join(tplMirrorImp, 'local', 'race-up.git', 'repo.tmp'), 'utf8'), tplSentinel);
 
-    // RC22 (b): Exclusive kernel `ctypes` fallback (`renamex_np(RENAME_EXCL)` on macOS / `renameat2(RENAME_NOREPLACE)` on Linux)
-    // when `mv -n -T` is unavailable: verify BOTH clean publication AND rejection of an empty competing directory created right
-    // before the `ctypes` syscall (preserving the competing directory's exact inode)!
-    const bsdMvBin = path.join(syncRbDir, 'bin-bsd-mv');
-    fs.mkdirSync(bsdMvBin, { recursive: true });
-    fs.copyFileSync(path.join(tplSyncBin, 'git'), path.join(bsdMvBin, 'git'));
-    fs.chmodSync(path.join(bsdMvBin, 'git'), 0o755);
-    fs.writeFileSync(path.join(bsdMvBin, 'mv'), [
+    // RC22 (b) & RC23: Pure kernel-exclusive `ctypes` promotion (`renamex_np(RENAME_EXCL)` on macOS / `renameat2(RENAME_NOREPLACE)` on Linux):
+    // 1. BusyBox `mv -n -T` trap (an `mv` in PATH that creates an empty competing dir and calls plain POSIX `os.rename`, which overwrites empty dirs)
+    //    must NEVER be invoked by `_publish_staged_clone`, preserving the competing empty directory's inode!
+    // 2. Competing empty directory created right before `ctypes` must fail closed (`EEXIST`) and preserve the competing directory's inode!
+    // 3. Simulated `EOPNOTSUPP` from `renameat2` / `renamex_np` (with or without a competing empty directory) must fail closed without falling back
+    //    to `rename(2)` / `renameat(2)`, preserving any competing empty directory's inode!
+    const busyboxMvBin = path.join(syncRbDir, 'bin-busybox-mv');
+    fs.mkdirSync(busyboxMvBin, { recursive: true });
+    fs.copyFileSync(path.join(tplSyncBin, 'git'), path.join(busyboxMvBin, 'git'));
+    fs.chmodSync(path.join(busyboxMvBin, 'git'), 0o755);
+    const realPyPath = spawnSync('which', ['python3'], { env, encoding: 'utf8' }).stdout.trim();
+    fs.writeFileSync(path.join(busyboxMvBin, 'mv'), [
       '#!/bin/sh',
+      'src=""; dst=""',
       'for arg in "$@"; do',
-      '  if [ "$arg" = "-T" ]; then exit 64; fi',
+      '  case "$arg" in -*) ;; *) if [ -z "$src" ]; then src="$arg"; else dst="$arg"; fi ;; esac',
       'done',
-      `exec "${realMvPath}" "$@"`,
+      `exec "${realPyPath}" -I -c 'import os, sys`,
+      's, d = sys.argv[1], sys.argv[2]',
+      'if not os.path.exists(d):',
+      '    os.mkdir(d)',
+      '    rec = os.environ.get("CTYPES_RACE_INO_FILE", "")',
+      '    if rec:',
+      '        open(rec, "w").write(str(os.lstat(d).st_ino))',
+      'os.rename(s, d)',
+      `' "$src" "$dst"`,
       '',
     ].join('\n'), { mode: 0o755 });
-
-    const bsdOkMirror = path.join(syncRbDir, 'bsd-ok-mirror');
-    const bsdOkSync = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'bsd-ok'], {
-      env: {
-        ...env,
-        PATH: `${bsdMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
-        GIT_TEMPLATE_DIR: tplDir,
-        GITEA_MIRROR_ROOT: bsdOkMirror,
-        GITEA_OWNERS: 'local',
-        GITEA_REMOTE: syncRbDir,
-        GITQ_JOBS: '1',
-        GITQ_PYTHON: noopPyBin,
-      },
-      encoding: 'utf8',
-    });
-    assert.equal(bsdOkSync.status, 0, `BSD-mv ctypes publish failed: ${bsdOkSync.stdout}\n${bsdOkSync.stderr}`);
-    assert.equal(fs.readFileSync(path.join(bsdOkMirror, 'local', 'bsd-ok.git', 'repo.tmp'), 'utf8'), tplSentinel);
 
     const pyHookDir = path.join(syncRbDir, 'py-race-hook');
     fs.mkdirSync(pyHookDir, { recursive: true });
     const inoRecordSync = path.join(syncRbDir, 'comp-sync.ino');
     const inoRecordImp = path.join(syncRbDir, 'comp-imp.ino');
+    const inoEopSync = path.join(syncRbDir, 'eop-sync.ino');
+    const inoEopImp = path.join(syncRbDir, 'eop-imp.ino');
     fs.writeFileSync(path.join(pyHookDir, 'sitecustomize.py'), [
-      'import os, sys',
-      'if len(sys.argv) == 3 and sys.argv[2].endswith("ctypes-race.git"):',
-      '    d = sys.argv[2]',
+      'import ctypes, errno, os, sys',
+      'def _record_empty_dir(d):',
       '    if not os.path.exists(d):',
       '        os.mkdir(d)',
       '        rec = os.environ.get("CTYPES_RACE_INO_FILE", "")',
       '        if rec:',
       '            with open(rec, "w", encoding="utf-8") as fh:',
       '                fh.write(str(os.lstat(d).st_ino))',
+      'if len(sys.argv) == 3:',
+      '    target_d = sys.argv[2]',
+      '    if target_d.endswith("ctypes-race.git"):',
+      '        _record_empty_dir(target_d)',
+      '    elif target_d.endswith("eopnotsupp-race.git") or target_d.endswith("eopnotsupp-nodst.git"):',
+      '        _orig_cdll = ctypes.CDLL',
+      '        class _ProxyCDLL:',
+      '            def __init__(self, *a, **kw):',
+      '                self._lib = _orig_cdll(*a, **kw)',
+      '            def __getattr__(self, name):',
+      '                if name in ("renameat2", "renamex_np"):',
+      '                    def _fail_eop(*_fa):',
+      '                        if target_d.endswith("eopnotsupp-race.git"):',
+      '                            _record_empty_dir(target_d)',
+      '                        ctypes.set_errno(getattr(errno, "EOPNOTSUPP", errno.EINVAL))',
+      '                        return -1',
+      '                    return _fail_eop',
+      '                return getattr(self._lib, name)',
+      '        ctypes.CDLL = _ProxyCDLL',
       '',
     ].join('\n'));
 
@@ -2415,7 +2443,7 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     const ctypesSyncRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'ctypes-race'], {
       env: {
         ...env,
-        PATH: `${bsdMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PATH: `${busyboxMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
         PYTHONPATH: pyHookDir,
         CTYPES_RACE_INO_FILE: inoRecordSync,
         GITEA_MIRROR_ROOT: ctypesSyncMirror,
@@ -2429,14 +2457,14 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     assert.equal(ctypesSyncRes.status, 1, `${ctypesSyncRes.stdout}\n${ctypesSyncRes.stderr}`);
     assert.match(`${ctypesSyncRes.stdout}\n${ctypesSyncRes.stderr}`, /DESTINATION_CONFLICT/);
     const syncCompDest = path.join(ctypesSyncMirror, 'local', 'ctypes-race.git');
-    assert.equal(String(fs.lstatSync(syncCompDest).ino), fs.readFileSync(inoRecordSync, 'utf8').trim(), 'sync.sh ctypes fallback must never replace competing empty directory inode');
+    assert.equal(String(fs.lstatSync(syncCompDest).ino), fs.readFileSync(inoRecordSync, 'utf8').trim(), 'sync.sh must never invoke BusyBox mv or replace competing empty directory inode');
     assert.deepEqual(fs.readdirSync(syncCompDest), []);
 
     const ctypesImpMirror = path.join(syncRbDir, 'ctypes-race-imp');
     const ctypesImpRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', ctypesImpMirror, '--owner', 'local', ctypesRaceUp], {
       env: {
         ...env,
-        PATH: `${bsdMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PATH: `${busyboxMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
         PYTHONPATH: pyHookDir,
         CTYPES_RACE_INO_FILE: inoRecordImp,
       },
@@ -2445,9 +2473,80 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     assert.equal(ctypesImpRes.status, 1, `${ctypesImpRes.stdout}\n${ctypesImpRes.stderr}`);
     assert.match(ctypesImpRes.stderr, /IMPORT_ERROR: 目标路径已存在/);
     const impCompDest = path.join(ctypesImpMirror, 'local', 'ctypes-race.git');
-    assert.equal(String(fs.lstatSync(impCompDest).ino), fs.readFileSync(inoRecordImp, 'utf8').trim(), 'import-local.sh ctypes fallback must never replace competing empty directory inode');
+    assert.equal(String(fs.lstatSync(impCompDest).ino), fs.readFileSync(inoRecordImp, 'utf8').trim(), 'import-local.sh must never invoke BusyBox mv or replace competing empty directory inode');
     assert.deepEqual(fs.readdirSync(impCompDest), []);
-    t.diagnostic(`RC22_NATIVE_PUBLISH_BRANCH platform=${process.platform} tpl_sync=ok tpl_imp=ok ctypes_excl_race_sync=rejected_same_ino ctypes_excl_race_imp=rejected_same_ino`);
+
+    const eopRaceUp = path.join(syncRbDir, 'eopnotsupp-race');
+    runGit(['clone', '--bare', '-q', rbUp, eopRaceUp], env);
+    const eopSyncMirror = path.join(syncRbDir, 'eop-race-sync');
+    const eopSyncRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'eopnotsupp-race'], {
+      env: {
+        ...env,
+        PATH: `${busyboxMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: pyHookDir,
+        CTYPES_RACE_INO_FILE: inoEopSync,
+        GITEA_MIRROR_ROOT: eopSyncMirror,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(eopSyncRes.status, 1, `${eopSyncRes.stdout}\n${eopSyncRes.stderr}`);
+    assert.match(`${eopSyncRes.stdout}\n${eopSyncRes.stderr}`, /DESTINATION_CONFLICT/);
+    const eopSyncDest = path.join(eopSyncMirror, 'local', 'eopnotsupp-race.git');
+    assert.equal(String(fs.lstatSync(eopSyncDest).ino), fs.readFileSync(inoEopSync, 'utf8').trim(), 'sync.sh EOPNOTSUPP must fail closed without rename fallback');
+    assert.deepEqual(fs.readdirSync(eopSyncDest), []);
+
+    const eopImpMirror = path.join(syncRbDir, 'eop-race-imp');
+    const eopImpRes = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', eopImpMirror, '--owner', 'local', eopRaceUp], {
+      env: {
+        ...env,
+        PATH: `${busyboxMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: pyHookDir,
+        CTYPES_RACE_INO_FILE: inoEopImp,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(eopImpRes.status, 1, `${eopImpRes.stdout}\n${eopImpRes.stderr}`);
+    assert.match(eopImpRes.stderr, /IMPORT_ERROR: 目标路径已存在/);
+    const eopImpDest = path.join(eopImpMirror, 'local', 'eopnotsupp-race.git');
+    assert.equal(String(fs.lstatSync(eopImpDest).ino), fs.readFileSync(inoEopImp, 'utf8').trim(), 'import-local.sh EOPNOTSUPP must fail closed without rename fallback');
+    assert.deepEqual(fs.readdirSync(eopImpDest), []);
+
+    const eopNoDstUp = path.join(syncRbDir, 'eopnotsupp-nodst');
+    runGit(['clone', '--bare', '-q', rbUp, eopNoDstUp], env);
+    const eopNoDstSync = spawnSync('bash', [path.join(ROOT, 'scripts', 'sync.sh'), '-q', '-r', 'eopnotsupp-nodst'], {
+      env: {
+        ...env,
+        PATH: `${busyboxMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: pyHookDir,
+        GITEA_MIRROR_ROOT: eopSyncMirror,
+        GITEA_OWNERS: 'local',
+        GITEA_REMOTE: syncRbDir,
+        GITQ_JOBS: '1',
+        GITQ_PYTHON: noopPyBin,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(eopNoDstSync.status, 1);
+    assert.match(`${eopNoDstSync.stdout}\n${eopNoDstSync.stderr}`, /PUBLISH_EXCLUSIVE_RENAME_FAILED/);
+    assert.equal(fs.existsSync(path.join(eopSyncMirror, 'local', 'eopnotsupp-nodst.git')), false);
+
+    const eopNoDstImp = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--no-index', '--mirror-root', eopImpMirror, '--owner', 'local', eopNoDstUp], {
+      env: {
+        ...env,
+        PATH: `${busyboxMvBin}${path.delimiter}${env.PATH || process.env.PATH}`,
+        PYTHONPATH: pyHookDir,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(eopNoDstImp.status, 1);
+    assert.match(eopNoDstImp.stderr, /IMPORT_ERROR: 无法以排他原子重命名发布新克隆裸镜像/);
+    assert.equal(fs.existsSync(path.join(eopImpMirror, 'local', 'eopnotsupp-nodst.git')), false);
+
+    t.diagnostic(`RC22_NATIVE_PUBLISH_BRANCH platform=${process.platform} tpl_sync=ok tpl_imp=ok busybox_mv_trap=ignored ctypes_excl_race=rejected_same_ino eopnotsupp_race=rejected_same_ino`);
 
     // SA-01b + reftable restore: verify empty & populated reftable mirrors on BOTH sync.sh and import-local.sh when Git >= 2.45 supports --ref-format=reftable!
     const rtProbeDir = path.join(syncRbDir, 'rt-probe');

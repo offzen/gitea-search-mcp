@@ -395,11 +395,10 @@ def check_invariants() -> list[tuple[str, str]]:
         or ".clone-stage-" not in sync_src
         or '_SYNC_TXN_DIR="$clone_stage_dir"' not in sync_src
         or "_publish_staged_clone" not in sync_src
-        or "mv -n -T" not in sync_src
         or 'mv "$clone_dest"' in sync_src
         or 'rm -rf "$d"' in sync_src
     ):
-        fail("INV-20", "scripts/sync.sh: worker clone must stage into `.clone-stage-*`, publish via `_publish_staged_clone` (`mv -n -T`), and never `rm -rf \"$d\"`")
+        fail("INV-20", "scripts/sync.sh: worker clone must stage into `.clone-stage-*`, publish via `_publish_staged_clone`, and never `rm -rf \"$d\"`")
     if (
         re.search(r"remote\s+add\b", import_src)
         or "config --replace-all remote.origin.url" not in import_src
@@ -410,16 +409,24 @@ def check_invariants() -> list[tuple[str, str]]:
         or ".imp-clone-" not in import_src
         or '_IMP_TXN_DEST="$clone_stage_dir"' not in import_src
         or "_publish_staged_clone" not in import_src
-        or "mv -n -T" not in import_src
         or 'mv "$clone_dest"' in import_src
         or 'rm -rf "$dest"' in import_src
     ):
-        fail("INV-20", "scripts/import-local.sh: origin setup must use `config --replace-all`, stage clones into `.imp-clone-*`, publish via `_publish_staged_clone` (`mv -n -T`), and never `rm -rf \"$dest\"`")
+        fail("INV-20", "scripts/import-local.sh: origin setup must use `config --replace-all`, stage clones into `.imp-clone-*`, publish via `_publish_staged_clone`, and never `rm -rf \"$dest\"`")
     for sh_rel, sh_body in (("scripts/sync.sh", sync_src), ("scripts/import-local.sh", import_src)):
-        if "fs.renameSync" in sh_body or "os.rename(" in sh_body:
-            fail("INV-20", f"{sh_rel}: `_publish_staged_clone` must use exclusive kernel rename (`mv -n -T` / `renamex_np` / `renameat2`), never non-exclusive `os.rename`/`fs.renameSync`")
-        if '_path_dev_ino "$src"' not in sh_body or '"$dst_ino" = "$src_ino"' not in sh_body:
-            fail("INV-20", f"{sh_rel}: `_publish_staged_clone` must verify destination directory inode equality (`_path_dev_ino`) rather than filename heuristics")
+        pub_m = re.search(r"_publish_staged_clone\(\)\s*\{[\s\S]*?\n\}", sh_body)
+        if not pub_m:
+            fail("INV-20", f"{sh_rel}: missing `_publish_staged_clone()` helper")
+        else:
+            pub_body = pub_m.group(0)
+            if re.search(r"\bmv\b", pub_body):
+                fail("INV-20", f"{sh_rel}: `_publish_staged_clone` must never invoke `mv` (BusyBox `mv` and gnulib `renameatu` fall back to non-exclusive `rename`)")
+            for bad_call in ("fs.renameSync", "os.rename", "os.replace", "shutil.move", "libc.rename(", "libc.renameat("):
+                if bad_call in pub_body:
+                    fail("INV-20", f"{sh_rel}: `_publish_staged_clone` must never use non-exclusive `{bad_call}`")
+            for req_tok in ("renamex_np", "renameat2", "MoveFileExW", "EXCL_OK", "EXCL_ERR", '_path_dev_ino "$src"', '"$dst_ino" = "$src_ino"'):
+                if req_tok not in pub_body:
+                    fail("INV-20", f"{sh_rel}: `_publish_staged_clone` missing required exclusive-rename token `{req_tok}`")
         if "&& printf '%s\\n' \"$resolved\"" in sh_body:
             fail("INV-20", f"{sh_rel}: `[ -n \"$resolved\" ] && printf` fails under pipefail when mirror has zero resolved refs")
         if "^(#REFTABLE_B64#|)$" in sh_body:

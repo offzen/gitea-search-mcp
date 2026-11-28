@@ -465,10 +465,26 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         id="RC22-M01",
         rel_path="scripts/sync.sh",
-        target='  mv -n -T "$src" "$dst" 2>/dev/null || true\n  if [ ! -e "$src" ] && [ ! -L "$src" ]; then\n    dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)\n    if [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then',
-        replacement='  mv -n -T "$src" "$dst" 2>/dev/null || true\n  if [ ! -e "$src" ] && [ ! -L "$src" ]; then\n    if [ ! -e "$dst/$base" ] && [ -d "$dst" ]; then',
+        target='        *"EXCL_OK"*)\n          dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)\n          if [ ! -e "$src" ] && [ ! -L "$src" ] && [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then',
+        replacement='        *"EXCL_OK"*)\n          if [ ! -e "$src" ] && [ ! -L "$src" ] && [ ! -e "$dst/repo.tmp" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then',
         test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
         description="Replace inode identity verification with filename check that falsely rejects GIT_TEMPLATE_DIR/repo.tmp",
+    ),
+    Mutant(
+        id="RC23-M01",
+        rel_path="scripts/sync.sh",
+        target='  src_ino=$(_path_dev_ino "$src") || return 1\n  [ ! -e "$dst" ] && [ ! -L "$dst" ] || return 1',
+        replacement='  src_ino=$(_path_dev_ino "$src") || return 1\n  [ ! -e "$dst" ] && [ ! -L "$dst" ] || return 1\n  mv -n -T "$src" "$dst" 2>/dev/null && return 0',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Re-introduce initial `mv -n -T` path in sync.sh allowing BusyBox/gnulib fallback to replace a competing empty directory",
+    ),
+    Mutant(
+        id="RC23-M02",
+        rel_path="scripts/import-local.sh",
+        target='sys.stdout.write("EXCL_OK\\n" if ok else "EXCL_ERR\\n")',
+        replacement='ok = ok or (libc.rename(s, d) == 0)\nsys.stdout.write("EXCL_OK\\n" if ok else "EXCL_ERR\\n")',
+        test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
+        description="Fall back to non-exclusive `libc.rename` on EOPNOTSUPP in import-local.sh, replacing a competing empty directory",
     ),
 )
 

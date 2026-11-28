@@ -120,6 +120,9 @@ def node_counts() -> tuple[dict[str, int], str, bool]:
         counts = parse_node_summary(output, SPEC_SUMMARY)
     if counts is None:
         counts = {field: 0 for field in NODE_FIELDS}
+    for line in output.splitlines():
+        if "NATIVE_PUBLISH_BRANCH" in line:
+            print(line.strip())
     if result.returncode != 0:
         print("NODE_FAILED_SUMMARY:", file=sys.stderr)
         not_ok = [line for line in output.splitlines() if "not ok " in line or "error:" in line or "location:" in line]

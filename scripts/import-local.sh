@@ -229,31 +229,17 @@ _path_dev_ino() {
 }
 
 _publish_staged_clone() {
-  local src="$1" dst="$2" base="" src_ino="" dst_ino="" nested_ino="" _rem_path="" _pdir=""
-  base=$(basename "$src")
+  local src="$1" dst="$2" src_ino="" dst_ino="" _rem_path="" _pdir="" _py_cand="" _py_out=""
   [ -d "$src" ] && [ ! -L "$src" ] || return 1
   src_ino=$(_path_dev_ino "$src") || return 1
   [ ! -e "$dst" ] && [ ! -L "$dst" ] || return 1
 
-  mv -n -T "$src" "$dst" 2>/dev/null || true
-  if [ ! -e "$src" ] && [ ! -L "$src" ]; then
-    dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)
-    if [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then
-      return 0
-    fi
-    if [ -d "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
-      nested_ino=$(_path_dev_ino "$dst/$base" 2>/dev/null || true)
-      if [ -n "$nested_ino" ] && [ "$nested_ino" = "$src_ino" ]; then
-        mv "$dst/$base" "$src" 2>/dev/null || true
-      fi
-    fi
-    return 1
-  fi
-  if [ -e "$dst" ] || [ -L "$dst" ]; then
-    return 1
-  fi
-
   _rem_path="${PATH:-}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:"
+  if [ -n "${GITQ_PYTHON:-}" ] && [ -x "${GITQ_PYTHON}" ]; then
+    case "${GITQ_PYTHON}" in
+      /*) _rem_path="${_rem_path}$(dirname "${GITQ_PYTHON}"):" ;;
+    esac
+  fi
   while [ -n "$_rem_path" ]; do
     _pdir="${_rem_path%%:*}"
     _rem_path="${_rem_path#*:}"
@@ -261,36 +247,59 @@ _publish_staged_clone() {
       /*) ;;
       *) continue ;;
     esac
-    [ -x "$_pdir/python3" ] || continue
-    "$_pdir/python3" -c '
-import ctypes, os, sys
-s, d = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2])
-libc = ctypes.CDLL(None, use_errno=True)
-if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
-    fn = libc.renamex_np
-    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    for _py_cand in "$_pdir/python3" "$_pdir/python3.exe" "$_pdir/python.exe"; do
+      [ -x "$_py_cand" ] || continue
+      _py_out=$("$_py_cand" -c '
+import ctypes, os, platform, sys
+src_arg, dst_arg = sys.argv[1], sys.argv[2]
+if sys.platform == "win32":
+    fn = ctypes.windll.kernel32.MoveFileExW
+    fn.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
     fn.restype = ctypes.c_int
-    if fn(s, d, 4) != 0:
-        sys.exit(1)
-elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-    fn = libc.renameat2
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    fn.restype = ctypes.c_int
-    if fn(-100, s, -100, d, 1) != 0:
-        sys.exit(1)
+    ok = fn(src_arg, dst_arg, 0) != 0
 else:
-    sys.exit(2)
-' "$src" "$dst" >/dev/null 2>&1 || true
-    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
-      dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)
-      if [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then
-        return 0
+    s, d = os.fsencode(src_arg), os.fsencode(dst_arg)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        fn = libc.renamex_np
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        ok = fn(s, d, 4) == 0
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        ok = fn(-100, s, -100, d, 1) == 0
+    elif sys.platform.startswith("linux") and hasattr(libc, "syscall"):
+        nr = {"x86_64": 316, "amd64": 316, "aarch64": 276, "arm64": 276, "riscv64": 276, "loongarch64": 276}.get(platform.machine().lower())
+        if nr is None:
+            ok = False
+        else:
+            sc = libc.syscall
+            sc.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            sc.restype = ctypes.c_long
+            ok = sc(nr, -100, s, -100, d, 1) == 0
+    else:
+        ok = False
+sys.stdout.write("EXCL_OK\n" if ok else "EXCL_ERR\n")
+sys.exit(0 if ok else 1)
+' "$src" "$dst" 2>/dev/null || true)
+      case "$_py_out" in
+        *"EXCL_ERR"*)
+          return 1
+          ;;
+        *"EXCL_OK"*)
+          dst_ino=$(_path_dev_ino "$dst" 2>/dev/null || true)
+          if [ ! -e "$src" ] && [ ! -L "$src" ] && [ -n "$dst_ino" ] && [ "$dst_ino" = "$src_ino" ] && [ -d "$dst" ] && [ ! -L "$dst" ]; then
+            return 0
+          fi
+          return 1
+          ;;
+      esac
+      if [ ! -d "$src" ] || [ -L "$src" ] || [ -e "$dst" ] || [ -L "$dst" ]; then
+        return 1
       fi
-      return 1
-    fi
-    if [ -e "$dst" ] || [ -L "$dst" ]; then
-      return 1
-    fi
+    done
   done
   return 1
 }
@@ -725,7 +734,11 @@ for src in "${SOURCES[@]}"; do
     if ! _publish_staged_clone "$clone_dest" "$dest"; then
       rm -rf "$clone_stage_dir" 2>/dev/null || true
       _IMP_TXN_MODE=""
-      echo "IMPORT_ERROR: 目标路径已存在，拒绝覆盖或删除: ${dest}" >&2
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        echo "IMPORT_ERROR: 目标路径已存在，拒绝覆盖或删除: ${dest}" >&2
+      else
+        echo "IMPORT_ERROR: 无法以排他原子重命名发布新克隆裸镜像: ${dest}" >&2
+      fi
       exit 1
     fi
     _IMP_TXN_MODE=""
