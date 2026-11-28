@@ -81,15 +81,51 @@ fi
 
 # ── 3. jieba 装进独立 venv（绕过 PEP 668）──────────────────────────────────
 echo -n "[3/6] 准备 jieba 中文分词 ... "
+resolve_trusted_setup_venv_py() {
+  python3 - "$ROOT_DIR" "$VENV_DIR" <<'PY'
+import os, sys
+root_dir, venv_dir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.path.join(root_dir, "lib"))
+import config as _cfg
+det = _cfg.resolve_trusted_venv_details(venv_dir)
+if not det or not det.get("python_path"):
+    sys.exit(1)
+pip_cand = os.path.join(venv_dir, "bin", "pip")
+if os.path.lexists(pip_cand) and not _cfg.is_trusted_venv_node(pip_cand, expect_dir=False):
+    sys.exit(1)
+print(det["python_path"])
+PY
+}
 if python3 -c "import jieba" 2>/dev/null; then
+  if [ -e "$VENV_DIR" ] || [ -L "$VENV_DIR" ]; then
+    if ! resolve_trusted_setup_venv_py >/dev/null; then
+      echo "❌ 检测到不受信的虚拟环境目录 (${VENV_DIR}：含软链、组/全局可写或非当前用户持有)，请删除后重试" >&2
+      exit 1
+    fi
+  fi
   echo "✅ 系统 python 已装 jieba"
-elif [ -x "$VENV_DIR/bin/python" ] && "$VENV_DIR/bin/python" -c "import jieba" 2>/dev/null; then
-  echo "✅ venv 已装 jieba ($VENV_DIR)"
 else
-  [ -d "$VENV_DIR" ] || python3 -m venv "$VENV_DIR"
-  "$VENV_DIR/bin/pip" install --quiet --upgrade pip >/dev/null 2>&1 || true
-  "$VENV_DIR/bin/pip" install --quiet jieba
-  echo "✅ 已装入 venv ($VENV_DIR)"
+  VENV_PY=""
+  if [ -e "$VENV_DIR" ] || [ -L "$VENV_DIR" ]; then
+    if ! VENV_PY="$(resolve_trusted_setup_venv_py)"; then
+      echo "❌ 检测到不受信的虚拟环境目录 (${VENV_DIR}：含软链、组/全局可写或非当前用户持有)，拒绝执行其解释器" >&2
+      exit 1
+    fi
+  fi
+  if [ -n "$VENV_PY" ] && "$VENV_PY" -c "import jieba" 2>/dev/null; then
+    echo "✅ venv 已装 jieba ($VENV_DIR)"
+  else
+    if [ -z "$VENV_PY" ]; then
+      python3 -m venv "$VENV_DIR"
+      if ! VENV_PY="$(resolve_trusted_setup_venv_py)"; then
+        echo "❌ 新建虚拟环境后未通过可信权限校验 ($VENV_DIR)" >&2
+        exit 1
+      fi
+    fi
+    "$VENV_PY" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || true
+    "$VENV_PY" -m pip install --quiet jieba
+    echo "✅ 已装入 venv ($VENV_DIR)"
+  fi
 fi
 
 # ── 4. Node 依赖（@modelcontextprotocol/sdk）──────────────────────────────
@@ -99,7 +135,7 @@ if [ -d "$ROOT_DIR/node_modules/@modelcontextprotocol/sdk" ]; then
 else
   # npm cache 可能因权限失败，落到临时目录重试一次（完成后清理临时缓存目录）
   if ! (cd "$ROOT_DIR" && npm install --no-audit --no-fund --silent); then
-    _npm_cache_tmp="$(mktemp -d)"
+    _npm_cache_tmp="$(umask 0077 && mktemp -d "${TMPDIR:-/tmp}/gts-npm-cache.XXXXXX")"
     _cleanup_setup_macos() {
       if [ -n "${_npm_cache_tmp:-}" ]; then rm -rf -- "$_npm_cache_tmp"; fi
     }

@@ -45,6 +45,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
@@ -115,6 +117,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -138,7 +142,7 @@ jobs:
           node scripts/test-npm-package.mjs
 
       - name: Check public-tree hygiene
-        run: python scripts/check-public-hygiene.py
+        run: python scripts/check-public-hygiene.py --require-history
 
   test-macos:
     name: Unit + E2E + Floors (macOS, py3.12, node22)
@@ -148,6 +152,8 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

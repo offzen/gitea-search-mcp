@@ -20,6 +20,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { redactSecrets } from '../lib/security.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const IS_WIN = process.platform === 'win32';
@@ -1214,18 +1215,51 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     '        raise AssertionError("expected FTS_WAL_UNCHECKPOINTED")',
     '    except sqlite3.OperationalError as exc:',
     '        assert "FTS_WAL_UNCHECKPOINTED" in str(exc), exc',
-    // Also verify EACCES during WAL stat (unknown WAL state) refuses ?immutable=1 fallback!
-    'real_stat = os.stat',
-    'def _wal_eacces_stat(target, *a, **kw):',
-    '    if str(target).endswith("-wal"):',
-    '        raise PermissionError(13, "Permission denied", str(target))',
-    '    return real_stat(target, *a, **kw)',
-    'with _umock.patch.object(os, "stat", side_effect=_wal_eacces_stat), _umock.patch.object(sqlite3, "connect", side_effect=_ro_fail_connect):',
-    '    try:',
-    '        indexer._connect_readonly_db(db_p).close()',
-    '        raise AssertionError("expected FTS_WAL_UNCHECKPOINTED on WAL EACCES")',
-    '    except sqlite3.OperationalError as exc:',
-    '        assert "FTS_WAL_UNCHECKPOINTED" in str(exc), exc',
+    // Also verify EACCES during WAL lstat against an independently empty (0-byte) WAL fixture refuses ?immutable=1 fallback!
+    'eacces_dir = tempfile.mkdtemp(prefix="gts-wal-eacces-")',
+    'try:',
+    '    eacces_db = os.path.join(eacces_dir, "eacces.sqlite")',
+    '    eacces_wal = eacces_db + "-wal"',
+    '    ew_peer = sqlite3.connect(eacces_db)',
+    '    ew_peer.execute("PRAGMA journal_mode=WAL")',
+    '    ew_peer.execute("CREATE TABLE t(v INT)"); ew_peer.execute("INSERT INTO t VALUES (1)"); ew_peer.commit()',
+    '    ew_peer.execute("PRAGMA wal_checkpoint(TRUNCATE)")',
+    '    assert os.path.exists(eacces_wal) and os.path.getsize(eacces_wal) == 0, "fixture must have an empty 0-byte -wal"',
+    '    real_lstat = os.lstat',
+    '    wal_lstat_calls = []',
+    '    def _wal_eacces_lstat(target, *a, **kw):',
+    '        if str(target).endswith("-wal"):',
+    '            wal_lstat_calls.append(str(target))',
+    '            raise PermissionError(13, "Permission denied", str(target))',
+    '        return real_lstat(target, *a, **kw)',
+    '    with _umock.patch.object(os, "lstat", side_effect=_wal_eacces_lstat), _umock.patch.object(sqlite3, "connect", side_effect=_ro_fail_connect):',
+    '        try:',
+    '            indexer._connect_readonly_db(eacces_db).close()',
+    '            raise AssertionError("expected FTS_WAL_UNCHECKPOINTED on WAL EACCES")',
+    '        except sqlite3.OperationalError as exc:',
+    '            assert "FTS_WAL_UNCHECKPOINTED" in str(exc) and "Permission denied" in str(exc), exc',
+    '    assert len(wal_lstat_calls) >= 1, "os.lstat mock must actually be exercised on -wal"',
+    '    ew_peer.close()',
+    '    if os.name != "nt":',
+    '        os.unlink(eacces_wal) if os.path.lexists(eacces_wal) else None',
+    '        os.symlink("/dev/null", eacces_wal)',
+    '        with _umock.patch.object(sqlite3, "connect", side_effect=_ro_fail_connect):',
+    '            try:',
+    '                indexer._connect_readonly_db(eacces_db).close()',
+    '                raise AssertionError("expected FTS_WAL_UNCHECKPOINTED on symlink -wal")',
+    '            except sqlite3.OperationalError as exc:',
+    '                assert "FTS_WAL_UNCHECKPOINTED" in str(exc) and "非常规 -wal" in str(exc), exc',
+    '        os.unlink(eacces_wal)',
+    '        sym_target = eacces_db + ".real"',
+    '        os.rename(eacces_db, sym_target)',
+    '        os.symlink(sym_target, eacces_db)',
+    '        try:',
+    '            indexer._snapshot_immutable_sigs(eacces_db, eacces_wal)',
+    '            raise AssertionError("expected O_NOFOLLOW rejection on un-resolved symlink db path")',
+    '        except sqlite3.OperationalError as exc:',
+    '            assert "unable to stat database file" in str(exc), exc',
+    'finally:',
+    '    shutil.rmtree(eacces_dir, ignore_errors=True)',
     // Also verify symlinked/aliased db_path checks the resolved target WAL rather than the alias-side WAL!
     'if os.name != "nt":',
     '    alias_dir = tempfile.mkdtemp(dir="/tmp", prefix="gts-wal-alias-")',
@@ -1491,14 +1525,20 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     const bareTagUp = path.join(dir, 'tag-only-bare.git');
     runGit(['clone', '-q', '--bare', tagOnlyUp, bareTagUp], env);
     runGit([`--git-dir=${bareTagUp}`, 'update-ref', '-d', 'refs/heads/main'], env);
-    // Pre-create empty destination bare mirror (0 refs in snapshot)
+    // Pre-create destination bare mirror with an initial local branch so snapshot has 1 ref,
+    // then verify tag-only upstream fails specifically at HEAD convergence (`rc=1` + diagnostic) and rolls back cleanly.
     const preEmptyDest = path.join(emptyPreMirror, 'local', 'tag-only-bare.git');
     fs.mkdirSync(path.dirname(preEmptyDest), { recursive: true });
     runGit(['init', '--bare', '-q', preEmptyDest], env);
     const failHeadImp = spawnSync('bash', [path.join(ROOT, 'scripts', 'import-local.sh'), '--mirror-root', emptyPreMirror, '--owner', 'local', bareTagUp], {
       env, encoding: 'utf8',
     });
-    assert.notEqual(failHeadImp.status, 0, 'tag-only upstream without valid HEAD branch must fail import');
+    assert.equal(failHeadImp.status, 1, `tag-only upstream without valid HEAD branch must exit 1, got ${failHeadImp.status}: ${failHeadImp.stderr}`);
+    assert.match(
+      `${failHeadImp.stdout}\n${failHeadImp.stderr}`,
+      /IMPORT_HEAD_UNVERIFIED|HEAD|默认分支|branch/i,
+      `expected HEAD verification diagnostic, got: ${failHeadImp.stdout} ${failHeadImp.stderr}`,
+    );
     const leftoverRefs = spawnSync('git', [`--git-dir=${preEmptyDest}`, 'for-each-ref', '--format=%(refname)'], {
       env, encoding: 'utf8',
     }).stdout.trim();
@@ -2700,4 +2740,458 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
     if (prevOwnersEnv === undefined) delete process.env.GITEA_OWNERS;
     else process.env.GITEA_OWNERS = prevOwnersEnv;
   }
+});
+
+test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross-line YAML & escaped JSON redaction parity', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gs204-rc24-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const srvMod = await import(`${pathToFileURL(path.join(ROOT, 'lib', 'server.mjs')).href}?rc24=${Date.now()}`);
+  const { resolveTrustedRepoVenv, isCachedSearchCliValid, createRunImpl } = srvMod._internal;
+
+  // 1. Trust boundary checks on resolveTrustedRepoVenv & cached .venv CLI revalidation
+  const fakeRepo = path.join(dir, 'fake-repo');
+  fs.mkdirSync(fakeRepo, { recursive: true });
+  assert.equal(resolveTrustedRepoVenv(fakeRepo, IS_WIN), null, 'missing .venv returns null');
+
+  const outsideVenv = path.join(dir, 'outside-venv');
+  fs.mkdirSync(path.join(outsideVenv, IS_WIN ? 'Scripts' : 'bin'), { recursive: true });
+  fs.symlinkSync(outsideVenv, path.join(fakeRepo, '.venv'), IS_WIN ? 'junction' : 'dir');
+  assert.equal(resolveTrustedRepoVenv(fakeRepo, IS_WIN), null, 'symlink/junction .venv must be rejected');
+  fs.rmSync(path.join(fakeRepo, '.venv'), { recursive: true, force: true });
+
+  if (IS_WIN) {
+    fs.mkdirSync(path.join(fakeRepo, '.venv', 'Lib', 'site-packages'), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, '.venv', 'Scripts'), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepo, '.venv', 'Scripts', 'gts.exe'), 'MZ-stub', { mode: 0o755 });
+  } else {
+    fs.mkdirSync(path.join(fakeRepo, '.venv', 'lib', 'python3.12', 'site-packages'), { recursive: true });
+    fs.mkdirSync(path.join(fakeRepo, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepo, '.venv', 'bin', 'gts'), '#!/usr/bin/env python3\n', { mode: 0o755 });
+  }
+  assert.equal(resolveTrustedRepoVenv(fakeRepo, IS_WIN), path.join(fakeRepo, '.venv'), 'trusted .venv is accepted');
+  const fakeRelSegs = IS_WIN ? ['Scripts', 'gts.exe'] : ['bin', 'gts'];
+  const fakeCliEntry = {
+    bin: path.join(fakeRepo, '.venv', ...fakeRelSegs),
+    kind: 'direct',
+    fromRepoVenv: true,
+    venvDir: path.join(fakeRepo, '.venv'),
+    relSegs: fakeRelSegs,
+  };
+  assert.equal(isCachedSearchCliValid(fakeCliEntry, fakeRepo, IS_WIN), true, 'valid .venv CLI cache entry passes');
+
+  if (!IS_WIN) {
+    fs.chmodSync(path.join(fakeRepo, '.venv'), 0o775);
+    assert.equal(resolveTrustedRepoVenv(fakeRepo, false), null, 'group/world-writable .venv must be rejected on POSIX');
+    assert.equal(isCachedSearchCliValid(fakeCliEntry, fakeRepo, false), false, 'cached .venv CLI must be invalidated when .venv becomes group-writable');
+    fs.chmodSync(path.join(fakeRepo, '.venv'), 0o755);
+      fs.chmodSync(path.join(fakeRepo, '.venv', 'lib', 'python3.12', 'site-packages'), 0o775);
+      assert.equal(isCachedSearchCliValid(fakeCliEntry, fakeRepo, false), false, 'cached .venv CLI must be invalidated when site-packages becomes group-writable');
+      fs.chmodSync(path.join(fakeRepo, '.venv', 'lib', 'python3.12', 'site-packages'), 0o755);
+      // Shebang interpreter validation: a launcher pointing to an untrusted /tmp interpreter must be rejected
+      const badPy = path.join(dir, 'untrusted-py');
+      fs.writeFileSync(badPy, '#!/bin/sh\nexit 0\n', { mode: 0o777 });
+      fs.chmodSync(badPy, 0o775);
+      fs.writeFileSync(path.join(fakeRepo, '.venv', 'bin', 'gts'), `#!${badPy}\n`, { mode: 0o755 });
+      assert.equal(isCachedSearchCliValid(fakeCliEntry, fakeRepo, false), false, 'launcher with group-writable shebang interpreter must be rejected');
+      const pyCfgBadShebang = spawnSync('python3', [
+        '-c',
+        'import json, os, sys; sys.path.insert(0, os.path.join(sys.argv[1], "lib")); import config; print(json.dumps(config.resolve_trusted_venv_details(os.path.join(sys.argv[2], ".venv"))))',
+        ROOT,
+        fakeRepo,
+      ], { encoding: 'utf8' });
+      assert.equal(pyCfgBadShebang.status, 0, pyCfgBadShebang.stderr);
+      assert.equal(JSON.parse(pyCfgBadShebang.stdout.trim()).cli_path, '', 'config.py must also reject launcher with untrusted shebang');
+      fs.writeFileSync(path.join(fakeRepo, '.venv', 'bin', 'gts'), '#!/usr/bin/env -S PYTHONPATH=/tmp python3\n', { mode: 0o755 });
+      assert.equal(isCachedSearchCliValid(fakeCliEntry, fakeRepo, false), false, 'launcher with env -S split-string shebang must be rejected');
+      fs.writeFileSync(path.join(fakeRepo, '.venv', 'bin', 'gts'), '#!/usr/bin/env python3\n', { mode: 0o755 });
+      assert.equal(isCachedSearchCliValid(fakeCliEntry, fakeRepo, false), true);
+      // Dangling site-packages symlink must be rejected identically by server.mjs and config.py
+      const realSp = path.join(fakeRepo, '.venv', 'lib', 'python3.12', 'site-packages');
+      const savedSp = path.join(dir, 'saved-sp');
+      fs.renameSync(realSp, savedSp);
+      fs.symlinkSync(path.join(dir, 'missing-sp-target'), realSp);
+      assert.equal(resolveTrustedRepoVenv(fakeRepo, false), null, 'dangling site-packages symlink must be rejected');
+      fs.unlinkSync(realSp);
+      fs.renameSync(savedSp, realSp);
+      assert.equal(resolveTrustedRepoVenv(fakeRepo, false), path.join(fakeRepo, '.venv'));
+    }
+  // End-to-end findSearchCli() cache revalidation in an isolated server sandbox
+  const srvSandbox = path.join(dir, 'srv-sandbox');
+  fs.mkdirSync(srvSandbox, { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(srvSandbox, 'package.json'));
+  fs.cpSync(path.join(ROOT, 'lib'), path.join(srvSandbox, 'lib'), { recursive: true });
+  fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(srvSandbox, 'node_modules'), IS_WIN ? 'junction' : 'dir');
+  if (IS_WIN) {
+    fs.mkdirSync(path.join(srvSandbox, '.venv', 'Scripts'), { recursive: true });
+    fs.writeFileSync(path.join(srvSandbox, '.venv', 'Scripts', 'gts.exe'), 'MZ-stub', { mode: 0o755 });
+  } else {
+    fs.mkdirSync(path.join(srvSandbox, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(srvSandbox, '.venv', 'bin', 'gts'), '#!/usr/bin/env python3\n', { mode: 0o755 });
+  }
+  const savedSbCli = process.env.GITEA_SEARCH_CLI;
+  const savedSbGts = process.env.GTS_BIN;
+  const savedSbGitq = process.env.GITQ_BIN;
+  const savedSbVenv = process.env.GITEA_VENV_PATH;
+  const savedSbLegacy = process.env.GITQ_VENV_PATH;
+  const savedSbPath = process.env.PATH;
+  try {
+    delete process.env.GITEA_SEARCH_CLI;
+    delete process.env.GTS_BIN;
+    delete process.env.GITQ_BIN;
+    delete process.env.GITEA_VENV_PATH;
+    delete process.env.GITQ_VENV_PATH;
+    process.env.PATH = '';
+    const sbMod = await import(`${pathToFileURL(path.join(srvSandbox, 'lib', 'server.mjs')).href}?sb=${Date.now()}`);
+    const firstCli = sbMod._internal.findSearchCli();
+    assert.equal(firstCli.fromRepoVenv, true);
+    assert.equal(firstCli.bin, path.join(fs.realpathSync(srvSandbox), '.venv', ...fakeRelSegs));
+    if (!IS_WIN) {
+      const srvAlias = path.join(dir, 'srv-alias');
+      fs.symlinkSync(srvSandbox, srvAlias, 'dir');
+      fs.chmodSync(path.join(srvSandbox, '.venv'), 0o775);
+      const afterChmod = sbMod._internal.findSearchCli();
+      assert.notEqual(afterChmod?.bin, firstCli.bin, 'findSearchCli() must drop cached .venv CLI once .venv turns untrusted');
+      // F04: Even when rendered config turns .venv/bin/gts into explicit GITEA_SEARCH_CLI (real or symlinked parent prefix), server.mjs must still fail closed!
+      for (const candBin of [firstCli.bin, path.join(srvAlias, '.venv', ...fakeRelSegs)]) {
+        process.env.GITEA_SEARCH_CLI = candBin;
+        const expUntrusted = sbMod._internal.findSearchCli();
+        assert.ok(expUntrusted?.error, `explicit GITEA_SEARCH_CLI (${candBin}) inside untrusted .venv must fail closed, got ${JSON.stringify(expUntrusted)}`);
+      }
+      delete process.env.GITEA_SEARCH_CLI;
+      fs.chmodSync(path.join(srvSandbox, '.venv'), 0o755);
+    }
+    fs.rmSync(path.join(srvSandbox, '.venv'), { recursive: true, force: true });
+    const afterRm = sbMod._internal.findSearchCli();
+    assert.notEqual(afterRm?.bin, firstCli.bin, 'findSearchCli() must drop cached .venv CLI once .venv is removed');
+  } finally {
+    if (savedSbCli === undefined) delete process.env.GITEA_SEARCH_CLI; else process.env.GITEA_SEARCH_CLI = savedSbCli;
+    if (savedSbGts === undefined) delete process.env.GTS_BIN; else process.env.GTS_BIN = savedSbGts;
+    if (savedSbGitq === undefined) delete process.env.GITQ_BIN; else process.env.GITQ_BIN = savedSbGitq;
+    if (savedSbVenv === undefined) delete process.env.GITEA_VENV_PATH; else process.env.GITEA_VENV_PATH = savedSbVenv;
+    if (savedSbLegacy === undefined) delete process.env.GITQ_VENV_PATH; else process.env.GITQ_VENV_PATH = savedSbLegacy;
+    if (savedSbPath === undefined) delete process.env.PATH; else process.env.PATH = savedSbPath;
+  }
+  fs.rmSync(path.join(fakeRepo, '.venv', ...(IS_WIN ? ['Scripts'] : ['bin'])), { recursive: true, force: true });
+  assert.equal(resolveTrustedRepoVenv(fakeRepo, IS_WIN), path.join(fakeRepo, '.venv'), 'jieba-only .venv without bin/gts is accepted for GITEA_VENV_PATH');
+
+  // 2. createRunImpl auto-wires GITEA_VENV_PATH only when neither CLI nor VENV env is explicitly supplied
+  const savedCli = process.env.GITEA_SEARCH_CLI;
+  const savedGts = process.env.GTS_BIN;
+  const savedGitq = process.env.GITQ_BIN;
+  const savedVenv = process.env.GITEA_VENV_PATH;
+  const savedLegacyVenv = process.env.GITQ_VENV_PATH;
+  try {
+    delete process.env.GITEA_SEARCH_CLI;
+    delete process.env.GTS_BIN;
+    delete process.env.GITQ_BIN;
+    delete process.env.GITEA_VENV_PATH;
+    delete process.env.GITQ_VENV_PATH;
+
+    let capturedEnv = null;
+    const runAuto = createRunImpl({
+      isWin: IS_WIN,
+      repoRoot: fakeRepo,
+      getMirrorRoot: () => path.join(dir, 'm'),
+      getOwners: () => ['acme'],
+      spawnFn: (_bin, _args, opts) => {
+        capturedEnv = opts.env;
+        return { fake: true };
+      },
+      carryFn: (_p, _o, resolve) => resolve({ code: 0, out: 'ok', err: '', timedOut: false }),
+    });
+    await runAuto('/usr/local/bin/gts', ['--repos']);
+    assert.equal(capturedEnv.GITEA_VENV_PATH, path.join(fakeRepo, '.venv'), 'trusted repo-local .venv must auto-wire GITEA_VENV_PATH');
+
+    // Explicit empty GITEA_VENV_PATH="" must NOT be overwritten (preserves negative missing-jieba isolation)
+    process.env.GITEA_VENV_PATH = '';
+    capturedEnv = null;
+    await runAuto('/usr/local/bin/gts', ['--repos']);
+    assert.equal(capturedEnv.GITEA_VENV_PATH, '', 'explicit empty GITEA_VENV_PATH must not be overwritten by repo .venv');
+
+    // Explicit GITEA_SEARCH_CLI must NOT inject repo .venv
+    delete process.env.GITEA_VENV_PATH;
+    process.env.GITEA_SEARCH_CLI = '/custom/gts';
+    capturedEnv = null;
+    await runAuto('/custom/gts', ['--repos']);
+    assert.equal(capturedEnv.GITEA_VENV_PATH, undefined, 'explicit GITEA_SEARCH_CLI must not silently inject repo .venv');
+  } finally {
+    if (savedCli === undefined) delete process.env.GITEA_SEARCH_CLI; else process.env.GITEA_SEARCH_CLI = savedCli;
+    if (savedGts === undefined) delete process.env.GTS_BIN; else process.env.GTS_BIN = savedGts;
+    if (savedGitq === undefined) delete process.env.GITQ_BIN; else process.env.GITQ_BIN = savedGitq;
+    if (savedVenv === undefined) delete process.env.GITEA_VENV_PATH; else process.env.GITEA_VENV_PATH = savedVenv;
+    if (savedLegacyVenv === undefined) delete process.env.GITQ_VENV_PATH; else process.env.GITQ_VENV_PATH = savedLegacyVenv;
+  }
+
+  // 3. render-configs.sh emits GITEA_VENV_PATH & GITEA_SEARCH_CLI when repo .venv is present
+  if (process.platform !== 'win32') {
+    const projCopy = path.join(dir, 'proj-render');
+    fs.mkdirSync(path.join(projCopy, 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(projCopy, 'extras', 'clients'), { recursive: true });
+    fs.writeFileSync(path.join(projCopy, 'bin', 'mcp-server'), '#!/usr/bin/env node\n', { mode: 0o755 });
+    fs.copyFileSync(path.join(ROOT, 'extras', 'clients', 'render-configs.sh'), path.join(projCopy, 'extras', 'clients', 'render-configs.sh'));
+    fs.mkdirSync(path.join(projCopy, '.venv', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(projCopy, '.venv', 'bin', 'gts'), '#!/usr/bin/env python3\n', { mode: 0o755 });
+    const outCfgDir = path.join(dir, 'rendered-cfgs');
+    const cleanRenderEnv = { ...process.env };
+    delete cleanRenderEnv.GITEA_VENV_PATH;
+    delete cleanRenderEnv.GITQ_VENV_PATH;
+    delete cleanRenderEnv.GITEA_SEARCH_CLI;
+    delete cleanRenderEnv.GTS_BIN;
+    delete cleanRenderEnv.GITQ_BIN;
+    const rc = spawnSync('bash', [
+      path.join(projCopy, 'extras', 'clients', 'render-configs.sh'),
+      '--mirror-root', path.join(dir, 'mirror'),
+      '--owners', 'acme',
+      '--out-dir', outCfgDir,
+    ], { env: cleanRenderEnv, encoding: 'utf8' });
+    assert.equal(rc.status, 0, rc.stderr);
+    const claudeCfg = JSON.parse(fs.readFileSync(path.join(outCfgDir, '01-claude-desktop.json'), 'utf8'));
+    const srvEnv = claudeCfg.mcpServers['gitea-search'].env;
+    assert.equal(srvEnv.GITEA_VENV_PATH, path.join(projCopy, '.venv'));
+    assert.equal(srvEnv.GITEA_SEARCH_CLI, path.join(projCopy, '.venv', 'bin', 'gts'));
+
+    // Explicit empty GITEA_VENV_PATH="" must be preserved in rendered JSON so server.mjs keeps opt-out
+    const outEmptyVenvDir = path.join(dir, 'rendered-empty-venv');
+    const rcEmptyVenv = spawnSync('bash', [
+      path.join(projCopy, 'extras', 'clients', 'render-configs.sh'),
+      '--mirror-root', path.join(dir, 'mirror'),
+      '--owners', 'acme',
+      '--out-dir', outEmptyVenvDir,
+    ], { env: { ...cleanRenderEnv, GITEA_VENV_PATH: '' }, encoding: 'utf8' });
+    assert.equal(rcEmptyVenv.status, 0, rcEmptyVenv.stderr);
+    const emptyVenvRendered = JSON.parse(fs.readFileSync(path.join(outEmptyVenvDir, '01-claude-desktop.json'), 'utf8')).mcpServers['gitea-search'].env;
+    assert.equal(emptyVenvRendered.GITEA_VENV_PATH, '', 'render-configs.sh must preserve explicit empty GITEA_VENV_PATH opt-out');
+    assert.equal(emptyVenvRendered.GITEA_SEARCH_CLI, undefined, 'render-configs.sh must not auto-select .venv CLI when GITEA_VENV_PATH=""');
+
+    // Group-writable .venv/lib/python3.12/site-packages must be rejected by render-configs.sh (matches server.mjs depth)
+    fs.mkdirSync(path.join(projCopy, '.venv', 'lib', 'python3.12', 'site-packages'), { recursive: true });
+    fs.chmodSync(path.join(projCopy, '.venv', 'lib', 'python3.12', 'site-packages'), 0o775);
+    const outUntrustedSpDir = path.join(dir, 'rendered-untrusted-sp');
+    const rcUntrustedSp = spawnSync('bash', [
+      path.join(projCopy, 'extras', 'clients', 'render-configs.sh'),
+      '--mirror-root', path.join(dir, 'mirror'),
+      '--owners', 'acme',
+      '--out-dir', outUntrustedSpDir,
+    ], { env: cleanRenderEnv, encoding: 'utf8' });
+    assert.equal(rcUntrustedSp.status, 0, rcUntrustedSp.stderr);
+    const untrustedSpEnv = JSON.parse(fs.readFileSync(path.join(outUntrustedSpDir, '01-claude-desktop.json'), 'utf8')).mcpServers['gitea-search'].env;
+    assert.equal(untrustedSpEnv.GITEA_VENV_PATH, undefined, 'group-writable site-packages must be rejected by render-configs.sh');
+    assert.equal(untrustedSpEnv.GITEA_SEARCH_CLI, undefined);
+    fs.chmodSync(path.join(projCopy, '.venv', 'lib', 'python3.12', 'site-packages'), 0o755);
+
+    // Explicit GITEA_SEARCH_CLI must NOT pair with repo .venv in render-configs.sh
+    const outExpCliDir = path.join(dir, 'rendered-exp-cli');
+    const rcExp = spawnSync('bash', [
+      path.join(projCopy, 'extras', 'clients', 'render-configs.sh'),
+      '--mirror-root', path.join(dir, 'mirror'),
+      '--owners', 'acme',
+      '--out-dir', outExpCliDir,
+    ], { env: { ...cleanRenderEnv, GITEA_SEARCH_CLI: '/opt/custom/gts' }, encoding: 'utf8' });
+    assert.equal(rcExp.status, 0, rcExp.stderr);
+    const expCliEnv = JSON.parse(fs.readFileSync(path.join(outExpCliDir, '01-claude-desktop.json'), 'utf8')).mcpServers['gitea-search'].env;
+    assert.equal(expCliEnv.GITEA_SEARCH_CLI, '/opt/custom/gts');
+    assert.equal(expCliEnv.GITEA_VENV_PATH, undefined, 'render-configs.sh must not inject repo .venv when explicit CLI is set');
+
+    // F05: Explicit empty GITEA_VENV_PATH="" MUST stay serialized even when explicit GITEA_SEARCH_CLI is also set
+    const outBothExpDir = path.join(dir, 'rendered-both-exp');
+    const rcBothExp = spawnSync('bash', [
+      path.join(projCopy, 'extras', 'clients', 'render-configs.sh'),
+      '--mirror-root', path.join(dir, 'mirror'),
+      '--owners', 'acme',
+      '--out-dir', outBothExpDir,
+    ], { env: { ...cleanRenderEnv, GITEA_SEARCH_CLI: '/opt/custom/gts', GITEA_VENV_PATH: '' }, encoding: 'utf8' });
+    assert.equal(rcBothExp.status, 0, rcBothExp.stderr);
+    const bothExpEnv = JSON.parse(fs.readFileSync(path.join(outBothExpDir, '01-claude-desktop.json'), 'utf8')).mcpServers['gitea-search'].env;
+    assert.equal(bothExpEnv.GITEA_SEARCH_CLI, '/opt/custom/gts');
+    assert.equal(bothExpEnv.GITEA_VENV_PATH, '', 'render-configs.sh must preserve GITEA_VENV_PATH="" alongside explicit GITEA_SEARCH_CLI');
+
+    // F05b: Explicit empty GITEA_VENV_PATH="" must take precedence over populated legacy GITQ_VENV_PATH
+    const outLegacyConflict = path.join(dir, 'rendered-legacy-conflict');
+    const rcLegacyConflict = spawnSync('bash', [
+      path.join(projCopy, 'extras', 'clients', 'render-configs.sh'),
+      '--mirror-root', path.join(dir, 'mirror'),
+      '--owners', 'acme',
+      '--out-dir', outLegacyConflict,
+    ], { env: { ...cleanRenderEnv, GITEA_VENV_PATH: '', GITQ_VENV_PATH: '/opt/legacy/venv' }, encoding: 'utf8' });
+    assert.equal(rcLegacyConflict.status, 0, rcLegacyConflict.stderr);
+    const legacyConflictEnv = JSON.parse(fs.readFileSync(path.join(outLegacyConflict, '01-claude-desktop.json'), 'utf8')).mcpServers['gitea-search'].env;
+    assert.equal(legacyConflictEnv.GITEA_VENV_PATH, '', 'explicit empty GITEA_VENV_PATH must not be overridden by legacy GITQ_VENV_PATH');
+
+    // respawn-mcp.sh via piped stdin (`bash -s`) without explicit target must exit 2 instead of using caller pwd
+    const respawnStdin = spawnSync('bash', ['-s'], {
+      cwd: dir,
+      input: fs.readFileSync(path.join(ROOT, 'scripts', 'respawn-mcp.sh'), 'utf8'),
+      env: (() => {
+        const e = { ...cleanRenderEnv };
+        delete e.TARGET_DIR;
+        return e;
+      })(),
+      encoding: 'utf8',
+    });
+    assert.equal(respawnStdin.status, 2, `piped respawn-mcp.sh without TARGET_DIR must exit 2, got ${respawnStdin.status}`);
+    assert.match(respawnStdin.stderr, /TARGET_DIR|stdin/);
+  }
+
+  // 4. Cross-language redaction parity on P1-4 / F01 / F02 / F03 (Base64 '=', multiline YAML & block scalars, escaped JSON comma, NBSP linear time)
+  const ejDepth2 = JSON.stringify({ outer: JSON.stringify({ msg: JSON.stringify({ api_key: 'abc"def123XYZsecret' }) }) });
+  const ejDepth2Expected = JSON.stringify({ outer: JSON.stringify({ msg: JSON.stringify({ api_key: '[SECRET_REDACTED:kv_secret]' }) }) });
+  const cases = [
+    ['secret:\n  api_key: supersecretvalue123456', 'secret:\n  api_key: [SECRET_REDACTED:kv_secret]', 1],
+    ['secret:\n  "api_key": "supersecretvalue123456"', 'secret:\n  "api_key": "[SECRET_REDACTED:kv_secret]"', 1],
+    ['password:\n  Hunter2LongValue9', 'password:\n  [SECRET_REDACTED:kv_secret]', 1],
+    ['password:\n  FirstSecretLine123\n  SecondSecretLine456\nnext_key: safe_val_123456', 'password:\n  [SECRET_REDACTED:kv_secret]\n  [SECRET_REDACTED:kv_secret]\nnext_key: safe_val_123456', 1],
+    ['api_secret: |-\n  BlockSecretOne123\n  BlockSecretTwo456\npublic_name: demo', 'api_secret: |-\n  [SECRET_REDACTED:kv_secret]\n  [SECRET_REDACTED:kv_secret]\npublic_name: demo', 1],
+    ['api_secret: |2\n    MoreIndentedLine123\n  DeclaredIndentLine456\npublic_name: demo', 'api_secret: |2\n    [SECRET_REDACTED:kv_secret]\n  [SECRET_REDACTED:kv_secret]\npublic_name: demo', 1],
+    ['- api_secret: |2\n      SeqMoreIndented123\n    SeqDeclaredIndent456\n  public_name: demo', '- api_secret: |2\n      [SECRET_REDACTED:kv_secret]\n    [SECRET_REDACTED:kv_secret]\n  public_name: demo', 1],
+    ['- api_secret: |-\n    SeqBlockSecret123\n    SeqBlockSecret456\n  public_name: demo', '- api_secret: |-\n    [SECRET_REDACTED:kv_secret]\n    [SECRET_REDACTED:kv_secret]\n  public_name: demo', 1],
+    ['password: FirstInlineSecret123\n  SecondContinuation456\npublic_name: demo', 'password: [SECRET_REDACTED:kv_secret]\n  [SECRET_REDACTED:kv_secret]\npublic_name: demo', 1],
+    ['password: FirstFoldedSecret123\n\n  FoldedAfterBlankLine456\npublic_name: demo', 'password: [SECRET_REDACTED:kv_secret]\n\n  [SECRET_REDACTED:kv_secret]\npublic_name: demo', 1],
+    ['{"Authorization": "Bearer tok\u2028secret1234"}', '{"Authorization": "Bearer [SECRET_REDACTED:auth_header]"}', 1],
+    ['api_key: supersecret\u2028public_tail', 'api_key: [SECRET_REDACTED:kv_secret]\u2028public_tail', 1],
+    [`api_key: /etc/A${'a'.repeat(2000)}!`, `api_key: /etc/A${'a'.repeat(2000)}!`, 0],
+    ['{"password": "🔑abcd"}', '{"password": "🔑abcd"}', 0],
+    ['Authorization:\n  Bearer supersecrettoken12345', 'Authorization:\n  Bearer [SECRET_REDACTED:auth_header]', 1],
+    ['api_key: SYNTHETIC123=', 'api_key: [SECRET_REDACTED:kv_secret]', 1],
+    ['GITHUB_TOKEN=dGVzdC1zZWNyZXQtMTIzNA==', 'GITHUB_TOKEN=[SECRET_REDACTED:kv_secret]', 1],
+    ['api_token:\n  prod_api_key: supersecretvalue123456', 'api_token:\n  prod_api_key: [SECRET_REDACTED:kv_secret]', 1],
+    ['{\\"api_key\\": \\"supersecretvalue123456\\"}', '{\\"api_key\\": \\"[SECRET_REDACTED:kv_secret]\\"}', 1],
+    ['{\\"api_key\\": \\"abc\\\\\\"def123456\\"}', '{\\"api_key\\": \\"[SECRET_REDACTED:kv_secret]\\"}', 1],
+    [ejDepth2, ejDepth2Expected, 1],
+    ['{\\"Authorization\\": \\"Bearer supersecretvalue123456\\"}', '{\\"Authorization\\": \\"Bearer [SECRET_REDACTED:auth_header]\\"}', 1],
+    ['{\\"Authorization\\": \\"Bearer tok12345,part2secret\\"}', '{\\"Authorization\\": \\"Bearer [SECRET_REDACTED:auth_header]\\"}', 1],
+    ['pa\u017fword=Hunter2LongValue9', 'pa\u017fword=Hunter2LongValue9', 0],
+    ['api_key:\ufeffsecretvalue12', 'api_key:\ufeff[SECRET_REDACTED:kv_secret]', 1],
+    ['api_key:\u0085secretvalue12', 'api_key:[SECRET_REDACTED:kv_secret]', 1],
+  ];
+  for (const [input, expected, expCount] of cases) {
+    const jsRes = redactSecrets(input, { enabled: true });
+    assert.equal(jsRes.text, expected, `JS mismatch for ${JSON.stringify(input)}`);
+    assert.equal(jsRes.count, expCount, `JS count mismatch for ${JSON.stringify(input)}`);
+  }
+  const pyCheck = spawnSync(PY, [
+    '-c',
+    [
+      'import importlib.util, json, os, sqlite3, stat, sys, tempfile, time',
+      `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})`,
+      'import indexer',
+      `sp = importlib.util.spec_from_file_location('sei', ${JSON.stringify(path.join(ROOT, 'scripts', 'session-export-incremental.py'))})`,
+      'sei = importlib.util.module_from_spec(sp); sp.loader.exec_module(sei)',
+      'cases = json.loads(sys.stdin.read())',
+      'out = []',
+      'for inp, _, _ in cases:',
+      '    t, c, r = indexer.redact_secrets_text(inp)',
+      '    out.append([t, c, r])',
+      // F03: Verify fallback NBSP & unclosed escaped-quote backslash flood run in linear time (<40ms CPU) and redact escaped JSON/Base64/YAML
+      'sei._indexer = None',
+      't_nbsp = time.process_time()',
+      'sei.redact(\'"Authorization": "Bearer\' + ("\\u00a0" * 4000))',
+      'sei.redact(\'{\\\\"api_key\\\\": \\\\"\' + ("\\\\\\\\a" * 4000))',
+      'sei.redact(\'api_key: "\' + (\'api_key: "\' * 2000))',
+      'nbsp_ms = (time.process_time() - t_nbsp) * 1000.0',
+      'assert nbsp_ms < 40.0, f"fallback linear-time scanner regressed: {nbsp_ms:.2f}ms"',
+      'fb_cov = sei.redact("api_key: SYNTHETIC123=\\nAuthorization:\\n  Bearer multilinebearer99\\n- api_secret: |-\\n    BlockVal99\\n  public_name: demo\\npassword: InlineStart1\\n  InlineCont2\\n{\\\\\\"Authorization\\\\\\": \\\\\\"Bearer escauthval88,part2\\\\\\"}")',
+      'for leak in ("SYNTHETIC123=", "multilinebearer99", "BlockVal99", "InlineStart1", "InlineCont2", "escauthval88", "part2"):',
+      '    assert leak not in fb_cov, (leak, fb_cov)',
+      'assert "  public_name: demo" in fb_cov, fb_cov',
+      // F04: Verify indexer._get_jieba rejects group-writable intermediate .venv/lib on POSIX
+      'if os.name != "nt":',
+      '    with tempfile.TemporaryDirectory() as td:',
+      '        bad_lib = os.path.join(td, "lib")',
+      '        sp_dir = os.path.join(bad_lib, "python3.12", "site-packages")',
+      '        os.makedirs(sp_dir, exist_ok=True)',
+      '        os.chmod(bad_lib, 0o775)',
+      '        old_v = os.environ.get("GITEA_VENV_PATH")',
+      '        old_tried = indexer._JIEBA_TRIED',
+      '        try:',
+      '            os.environ["GITEA_VENV_PATH"] = td',
+      '            indexer._JIEBA_TRIED = False',
+      '            indexer._get_jieba()',
+      '            assert sp_dir not in sys.path, "group-writable .venv/lib must not enter sys.path"',
+      '        finally:',
+      '            indexer._JIEBA_TRIED = old_tried',
+      '            if old_v is None: os.environ.pop("GITEA_VENV_PATH", None)',
+      '            else: os.environ["GITEA_VENV_PATH"] = old_v',
+      // F09: Verify _snapshot_immutable_sigs detects header [24:40] change counter mutation even when size & mtime stay identical
+      'with tempfile.TemporaryDirectory() as td:',
+      '    db_f = os.path.join(td, "idx.sqlite")',
+      '    c = sqlite3.connect(db_f); c.execute("CREATE TABLE t(x INT)"); c.execute("INSERT INTO t VALUES (1)"); c.commit(); c.close()',
+      '    sig_before = indexer._snapshot_immutable_sigs(db_f, db_f + "-wal")',
+      '    st0 = os.stat(db_f)',
+      '    raw_b = bytearray(open(db_f, "rb").read())',
+      '    raw_b[27] = (raw_b[27] + 1) & 0xFF',
+      '    with open(db_f, "wb") as wf: wf.write(raw_b)',
+      '    os.utime(db_f, ns=(st0.st_atime_ns, st0.st_mtime_ns))',
+      '    sig_after = indexer._snapshot_immutable_sigs(db_f, db_f + "-wal")',
+      '    assert sig_before != sig_after, "SQLite header change counter mutation must invalidate immutable signature"',
+      'print(json.dumps(out))',
+    ].join('\n'),
+  ], { input: JSON.stringify(cases), encoding: 'utf8' });
+  assert.equal(pyCheck.status, 0, pyCheck.stderr);
+  const pyOut = JSON.parse(pyCheck.stdout);
+  for (let i = 0; i < cases.length; i += 1) {
+    assert.equal(pyOut[i][0], cases[i][1], `Python mismatch at case #${i}`);
+    assert.equal(pyOut[i][1], cases[i][2], `Python count mismatch at case #${i}`);
+  }
+
+  // 5. F02: End-to-end MCP `read_file` (including offset starting on indented value line & block scalars) and `search_code` redaction
+  const f02Mirror = path.join(dir, 'f02-mirror');
+  const f02Work = path.join(dir, 'f02-work');
+  const f02Home = path.join(dir, 'f02-home');
+  fs.mkdirSync(path.join(f02Mirror, 'acme'), { recursive: true });
+  fs.mkdirSync(f02Work, { recursive: true });
+  fs.mkdirSync(f02Home, { recursive: true });
+  const f02Env = makeEnv(f02Home, dir, { GITEA_MIRROR_ROOT: f02Mirror, GITEA_OWNERS: 'acme' });
+  initRepoMain(f02Work, f02Env);
+  fs.writeFileSync(
+    path.join(f02Work, 'secrets-multiline.yaml'),
+    [
+      'password:',
+      '  PlainMultilineSecret9988',
+      '  PlainContinuationLine7766',
+      'api_secret: |-',
+      '  LiteralBlockSecretOne5544',
+      '  LiteralBlockSecretTwo3322',
+      'Authorization:',
+      '  Bearer IndentedBearerSecret1122',
+      'safe_tail: public_ok_value',
+      '',
+    ].join('\n'),
+  );
+  runGit(['-C', f02Work, 'add', '.'], f02Env);
+  runGit(['-C', f02Work, 'commit', '-qm', 'add multiline secrets'], f02Env);
+  runGit(['clone', '-q', '--bare', f02Work, path.join(f02Mirror, 'acme', 'cfg.git')], f02Env);
+  runGit([`--git-dir=${path.join(f02Mirror, 'acme', 'cfg.git')}`, 'symbolic-ref', 'HEAD', 'refs/heads/main'], f02Env);
+
+  const prevMir = process.env.GITEA_MIRROR_ROOT;
+  const prevOwn = process.env.GITEA_OWNERS;
+  try {
+    process.env.GITEA_MIRROR_ROOT = f02Mirror;
+    process.env.GITEA_OWNERS = 'acme';
+    const mcpMod = await import(`${pathToFileURL(path.join(ROOT, 'lib', 'server.mjs')).href}?f02mcp=${Date.now()}`);
+    const pageFromValue = await mcpMod.readFile({ repo: 'acme/cfg', path: 'secrets-multiline.yaml', offset: 1, limit: 5 });
+    assert.equal(pageFromValue.isError, undefined, pageFromValue.text);
+    for (const leaked of ['PlainMultilineSecret9988', 'PlainContinuationLine7766', 'LiteralBlockSecretOne5544', 'LiteralBlockSecretTwo3322']) {
+      assert.equal(pageFromValue.text.includes(leaked), false, `read_file paginated from value line leaked ${leaked}: ${pageFromValue.text}`);
+    }
+    assert.ok(pageFromValue._audit.redactedHits >= 2, `expected redactedHits >= 2 on paginated read, got ${JSON.stringify(pageFromValue._audit)}`);
+
+    const searchIndented = await mcpMod.searchCode({ query: 'LiteralBlockSecretTwo3322', repo: 'acme/cfg' });
+    assert.equal(searchIndented.isError, undefined, searchIndented.text);
+    assert.equal(searchIndented.text.includes('LiteralBlockSecretTwo3322'), false, `search_code leaked indented block scalar secret: ${searchIndented.text}`);
+    assert.match(searchIndented.text, /\[SECRET_REDACTED:kv_secret\]/);
+  } finally {
+    if (prevMir === undefined) delete process.env.GITEA_MIRROR_ROOT; else process.env.GITEA_MIRROR_ROOT = prevMir;
+    if (prevOwn === undefined) delete process.env.GITEA_OWNERS; else process.env.GITEA_OWNERS = prevOwn;
+  }
+
+  const t0 = performance.now();
+  redactSecrets('"Authorization": "Bearer ' + ' '.repeat(200_000), { enabled: true });
+  redactSecrets('"Authorization": "Bearer' + '\u00a0'.repeat(50_000), { enabled: true });
+  redactSecrets('{\\"api_key\\": \\"' + '\\\\a'.repeat(25_000), { enabled: true });
+  redactSecrets('api_key: "' + 'api_key: "'.repeat(10_000), { enabled: true });
+  redactSecrets('C:' + '\\'.repeat(20_000) + '"', { enabled: true });
+  redactSecrets('api_key: ' + '\\'.repeat(10_000) + '"' + '\\'.repeat(10_000), { enabled: true });
+  const dtMs = performance.now() - t0;
+  assert.ok(dtMs < 150, `Authorization/backslash/unclosed-quote flood regressed (${dtMs.toFixed(1)}ms)`);
 });

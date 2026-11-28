@@ -127,7 +127,21 @@ def check_invariants() -> list[tuple[str, str]]:
                     "const r = redactSecrets(s, { enabled: true }); "
                     "const cpuMs = (process.cpuUsage(u0).user + process.cpuUsage(u0).system) / 1000; const dt = performance.now() - t0; "
                     "if (r.count !== 1500) { console.error('unexpected_count=' + r.count); process.exit(1); } "
-                    "if (cpuMs > 120 || dt > 1000) { console.error('slow_pem_cpu_ms=' + cpuMs.toFixed(1) + ' wall_ms=' + dt.toFixed(1)); process.exit(1); }"
+                    "if (cpuMs > 120 || dt > 1000) { console.error('slow_pem_cpu_ms=' + cpuMs.toFixed(1) + ' wall_ms=' + dt.toFixed(1)); process.exit(1); } "
+                    "const tAuth = performance.now(); redactSecrets('\"Authorization\": \"Bearer ' + ' '.repeat(200000), { enabled: true }); "
+                    "redactSecrets('\"Authorization\": \"Bearer' + '\\u00a0'.repeat(50000), { enabled: true }); "
+                    "redactSecrets('C:' + '\\\\'.repeat(20000) + '\"', { enabled: true }); "
+                    "redactSecrets('api_key: ' + '\\\\'.repeat(10000) + '\"' + '\\\\'.repeat(10000), { enabled: true }); "
+                    "if (performance.now() - tAuth > 120) { console.error('slow_auth_or_bs_ms=' + (performance.now() - tAuth).toFixed(1)); process.exit(1); } "
+                    "const y = redactSecrets('secret:\\n  api_key: supersecretvalue123456\\npassword:\\n  Hunter2LongValue9\\nblock_secret: |-\\n  BlockLineOne99\\n  BlockLineTwo88\\nAuthorization:\\n  Bearer multilinebearer9988', { enabled: true }); "
+                    "if (y.text.includes('supersecretvalue123456') || y.text.includes('Hunter2LongValue9') || y.text.includes('BlockLineOne99') || y.text.includes('BlockLineTwo88') || y.text.includes('multilinebearer9988') || !y.text.includes('api_key: [SECRET_REDACTED:kv_secret]')) { console.error('yaml_swallow=' + y.text); process.exit(1); } "
+                    "const b64 = redactSecrets('api_key: SYNTHETIC123=\\nGITHUB_TOKEN=dGVzdC1zZWNyZXQtMTIzNA==', { enabled: true }); "
+                    "if (b64.text.includes('SYNTHETIC123=') || b64.text.includes('dGVzdC1zZWNyZXQtMTIzNA==') || b64.count !== 2) { console.error('b64=' + JSON.stringify(b64)); process.exit(1); } "
+                    "const ej2 = JSON.stringify({ outer: JSON.stringify({ msg: JSON.stringify({ api_key: 'abc\"def123XYZsecret' }) }) }); "
+                    "const ejRes = redactSecrets(ej2, { enabled: true }); "
+                    "if (ejRes.text.includes('def123XYZsecret') || ejRes.count !== 1) { console.error('ej2=' + JSON.stringify(ejRes)); process.exit(1); } "
+                    "const ej = redactSecrets('{\\\\\"api_key\\\\\": \\\\\"abc\\\\\\\\\\\\\"def123\\\\\", \\\\\"Authorization\\\\\": \\\\\"Bearer supersecretvalue123456,tailsecret99\\\\\"}', { enabled: true }); "
+                    "if (ej.text.includes('def123') || ej.text.includes('supersecretvalue123456') || ej.text.includes('tailsecret99') || ej.count !== 2) { console.error('esc_json=' + JSON.stringify(ej)); process.exit(1); }"
                 ),
             ],
             cwd=ROOT,
@@ -144,7 +158,7 @@ def check_invariants() -> list[tuple[str, str]]:
             "-B",
             "-c",
             "\n".join([
-                "import importlib.util, sys, time",
+                "import importlib.util, json, sys, time",
                 "sys.path.insert(0, 'lib')",
                 "import indexer",
                 "doc = ('[SECRET_REDACTED:kv_secret] hitword ' * 3000) + ' password=real_probe_secret_998877'",
@@ -155,11 +169,20 @@ def check_invariants() -> list[tuple[str, str]]:
                 "assert dt < 200.0 and wdt < 1500.0, f'slow_make_snippet_cpu_ms={dt:.1f} wall_ms={wdt:.1f}'",
                 "sp = importlib.util.spec_from_file_location('sei', 'scripts/session-export-incremental.py')",
                 "sei = importlib.util.module_from_spec(sp); sp.loader.exec_module(sei)",
-                "vecs = [('a_' * 8000) + 'x', (';' * 8000) + 'a;', ('-----BEGIN SYNTHETIC PRIVATE KEY-----\\n' * 500)]",
+                "vecs = [('a_' * 8000) + 'x', (';' * 8000) + 'a;', ('-----BEGIN SYNTHETIC PRIVATE KEY-----\\n' * 500), '\"Authorization\": \"Bearer ' + (' ' * 16000), '\"Authorization\": \"Bearer' + ('\\u00a0' * 8000), 'C:' + ('\\\\' * 16000) + '\"', 'api_key: ' + ('\\\\' * 8000) + '\"' + ('\\\\' * 8000), '{\\\\\"api_key\\\\\": \\\\\"' + ('\\\\\\\\a' * 4000), 'api_key: \"' + ('api_key: \"' * 2000)]",
+                "py_yaml, _, _ = indexer.redact_secrets_text('secret:\\n  api_key: supersecretvalue123456\\npassword:\\n  Hunter2LongValue9\\n- block_secret: |-\\n    BlockLineOne99\\n    BlockLineTwo88\\n  public_name: demo\\ninline_secret: FirstInlinePart1\\n  SecondInlinePart2\\nAuthorization:\\n  Bearer multilinebearer9988')",
+                "assert 'supersecretvalue123456' not in py_yaml and 'Hunter2LongValue9' not in py_yaml and 'BlockLineOne99' not in py_yaml and 'BlockLineTwo88' not in py_yaml and 'FirstInlinePart1' not in py_yaml and 'SecondInlinePart2' not in py_yaml and 'public_name: demo' in py_yaml and 'multilinebearer9988' not in py_yaml and 'api_key: [SECRET_REDACTED:kv_secret]' in py_yaml, py_yaml",
+                "py_b64, py_b64_cnt, _ = indexer.redact_secrets_text('api_key: SYNTHETIC123=\\nGITHUB_TOKEN=dGVzdC1zZWNyZXQtMTIzNA==')",
+                "assert 'SYNTHETIC123=' not in py_b64 and 'dGVzdC1zZWNyZXQtMTIzNA==' not in py_b64 and py_b64_cnt == 2, (py_b64, py_b64_cnt)",
+                "ej2 = json.dumps({'outer': json.dumps({'msg': json.dumps({'api_key': 'abc\"def123XYZsecret'})})})",
+                "py_ej2, py_ej2_cnt, _ = indexer.redact_secrets_text(ej2)",
+                "assert 'def123XYZsecret' not in py_ej2 and py_ej2_cnt == 1, (py_ej2, py_ej2_cnt)",
+                "py_ej, py_ej_cnt, _ = indexer.redact_secrets_text('{\\\\\"api_key\\\\\": \\\\\"abc\\\\\\\\\\\\\"def123\\\\\", \\\\\"Authorization\\\\\": \\\\\"Bearer supersecretvalue123456,tailsecret99\\\\\"}')",
+                "assert 'def123' not in py_ej and 'supersecretvalue123456' not in py_ej and 'tailsecret99' not in py_ej and py_ej_cnt == 2, (py_ej, py_ej_cnt)",
                 "for mode in ('shared', 'fallback'):",
                 "    if mode == 'fallback': sei._indexer = None",
-                "    cov = sei.redact('{\"password\":\"ab12\", \"Authorization\": \"Bearer\\u00a0qtok,with;punct!\"} Authorization: Bearer\\u00a0unqtoken12,tail99} password=\\u00a0/sec/p1/p2 https://u:pw@example.com')",
-                "    for leak in ('ab12', 'qtok', 'punct!', 'unqtoken12', 'tail99}', '/sec/p1/p2', ':pw@'):",
+                "    cov = sei.redact('{\"password\":\"ab12\", \"Authorization\": \"Bearer\\u00a0qtok,with;punct!\"} Authorization: Bearer\\u00a0unqtoken12,tail99} password=\\u00a0/sec/p1/p2 https://u:pw@example.com secret:\\n  api_key: yamlsubsecret99\\napi_key: SYNTHETIC123=\\nblock_secret: |-\\n  BlockLineOne99 {\\\\\"api_key\\\\\": \\\\\"escjsonsecret88\\\\\", \\\\\"Authorization\\\\\": \\\\\"Bearer escauthtoken77,part2secret\\\\\"}')",
+                "    for leak in ('ab12', 'qtok', 'punct!', 'unqtoken12', 'tail99}', '/sec/p1/p2', ':pw@', 'yamlsubsecret99', 'SYNTHETIC123=', 'BlockLineOne99', 'escjsonsecret88', 'escauthtoken77', 'part2secret'):",
                 "        assert leak not in cov, (mode, leak, cov)",
                 "    for v in vecs:",
                 "        tc = time.process_time(); tw = time.monotonic(); _ = sei.redact(v)",
@@ -513,12 +536,63 @@ def check_invariants() -> list[tuple[str, str]]:
                 "INV-22",
                 f"lib/indexer.py: {fn_node.name}() calls _connect_readonly_db() without catching sqlite3.Error/Exception",
             )
+    snap_m = re.search(r"def _snapshot_immutable_sigs\([\s\S]*?(?=\nclass |\ndef |\Z)", indexer_src)
+    if not snap_m or "os.fstat(" not in snap_m.group(0) or "O_NOFOLLOW" not in snap_m.group(0):
+        fail("INV-22", "lib/indexer.py: _snapshot_immutable_sigs() must fstat and read from a single O_NOFOLLOW regular-file descriptor")
     for helper_rel in ("scripts/doctor-mcp.sh", "scripts/doctor-mcp.ps1"):
         htxt = (ROOT / helper_rel).read_text(encoding="utf-8-sig")
         if "locked" not in htxt or "?immutable=1" not in htxt:
             fail("INV-22", f"{helper_rel}: _open_ro() must re-raise locked/busy errors before ?immutable=1 fallback")
+        if "os.fstat(" not in htxt or "O_NOFOLLOW" not in htxt:
+            fail("INV-22", f"{helper_rel}: _snap_sigs() must fstat and read from a single O_NOFOLLOW regular-file descriptor")
         if "except Exception:\n        if c is not None:\n            c.close()\n        raise" not in htxt:
             fail("INV-22", f"{helper_rel}: _open_ro() must close mode=ro handle on non-OperationalError (e.g. corrupt DatabaseError)")
+
+    # INV-23 (v2.0.4 RC24 + R2): Repo-local `.venv` discovery must anchor strictly to trusted server/script root
+    # (never cwd or MIRROR_ROOT), revalidate cached `.venv` CLIs, validate full `.venv/lib` chains,
+    # guard piped `bash -s` in respawn-mcp.sh, and forbid predictable `/tmp/...$$` dirs.
+    venv_fn_m = re.search(r"function resolveTrustedRepoVenv\([\s\S]*?\n\}", server_src)
+    if not venv_fn_m:
+        fail("INV-23", "lib/server.mjs: missing resolveTrustedRepoVenv() helper")
+    else:
+        venv_fn_body = venv_fn_m.group(0)
+        if "process.cwd" in venv_fn_body or "MIRROR_ROOT" in venv_fn_body:
+            fail("INV-23", "lib/server.mjs: resolveTrustedRepoVenv() must never read untrusted process.cwd() or MIRROR_ROOT")
+        for req_tok in ("isSymbolicLink()", "0o022"):
+            if req_tok not in (venv_fn_body + server_src[:venv_fn_m.start()]):
+                fail("INV-23", f"lib/server.mjs: resolveTrustedRepoVenv() missing `{req_tok}` trust-boundary check")
+    if "isCachedSearchCliValid(" not in server_src or "redactSecretsByLine(" not in server_src:
+        fail("INV-23", "lib/server.mjs: must revalidate cached .venv CLIs via isCachedSearchCliValid() and use redactSecretsByLine() on blobs")
+    cfg_py_src = (ROOT / "lib" / "config.py").read_text(encoding="utf-8")
+    if "def resolve_trusted_venv_details(" not in cfg_py_src or "def is_trusted_venv_interpreter(" not in cfg_py_src:
+        fail("INV-23", "lib/config.py: must define canonical resolve_trusted_venv_details() and is_trusted_venv_interpreter()")
+    if "_is_trusted_venv_path(posix_lib)" not in indexer_src:
+        fail("INV-23", "lib/indexer.py: _get_jieba() must validate intermediate .venv/lib via _is_trusted_venv_path()")
+    for sh_rel in (
+        "scripts/quickstart-local.sh",
+        "scripts/import-local.sh",
+        "extras/clients/render-configs.sh",
+        "scripts/sync.sh",
+        "scripts/doctor-mcp.sh",
+        "scripts/onboarding.sh",
+    ):
+        stxt = (ROOT / sh_rel).read_text(encoding="utf-8")
+        if "resolve_trusted_venv_details" not in stxt or "GITEA_VENV_PATH" not in stxt:
+            fail("INV-23", f"{sh_rel}: must validate `.venv` via shared resolve_trusted_venv_details and wire `GITEA_VENV_PATH`")
+    for ps_rel in ("scripts/doctor-mcp.ps1", "scripts/onboarding.ps1"):
+        ptxt = (ROOT / ps_rel).read_text(encoding="utf-8-sig")
+        if "Test-TrustedRepoVenv" not in ptxt or "ReparsePoint" not in ptxt or "site-packages" not in ptxt or "GITEA_VENV_PATH" not in ptxt:
+            fail("INV-23", f"{ps_rel}: must guard `.venv` & `site-packages` via Test-TrustedRepoVenv (ReparsePoint check) and wire `GITEA_VENV_PATH`")
+    respawn_txt = (ROOT / "scripts" / "respawn-mcp.sh").read_text(encoding="utf-8")
+    if "IS_PIPED_STDIN" not in respawn_txt:
+        fail("INV-23", "scripts/respawn-mcp.sh: must reject piped `bash -s` invocations lacking explicit target directory")
+    for sh in SHELL_SCRIPTS:
+        stxt = sh.read_text(encoding="utf-8")
+        for lineno, ln in enumerate(stxt.splitlines(), 1):
+            if ln.lstrip().startswith("#"):
+                continue
+            if re.search(r"(?:/tmp|/var/tmp|/dev/shm|/run/lock)/[A-Za-z0-9_.*-]*(?:\$\$(?![A-Za-z0-9_])|\$\{?BASHPID\}?(?![A-Za-z0-9_]))", ln) and "XXXXXX" not in ln:
+                fail("INV-23", f"{rel(sh)}:{lineno}: predictable PID path in sticky temp directory")
 
     return failures
 
@@ -530,7 +604,7 @@ def main() -> int:
             print(f"FAIL [{inv}] {msg}", file=sys.stderr)
         print(f"STATIC_INVARIANTS_FAILED: {len(failures)} violation(s)", file=sys.stderr)
         return 1
-    print(f"STATIC_INVARIANTS_OK: 22/22 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
+    print(f"STATIC_INVARIANTS_OK: 23/23 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
     return 0
 
 

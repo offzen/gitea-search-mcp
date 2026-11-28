@@ -30,7 +30,11 @@ fi
 MIRROR="${1:-${GITEA_MIRROR_ROOT:-${GITQ_MIRROR_ROOT:-/srv/gitea-mirror}}}"
 OWNER="${GITEA_OWNERS:-${GITQ_OWNER:-myorg}}"
 PRIMARY_OWNER="${OWNER%%,*}"
-OUT="/tmp/gts-realdata-test-$$"
+OUT="$(umask 0077 && mktemp -d "${TMPDIR:-/tmp}/gts-realdata-test.XXXXXX")"
+if [ -z "$OUT" ] || [ ! -d "$OUT" ] || [ -L "$OUT" ]; then
+  echo "ERROR: failed to create secure temporary directory" >&2
+  exit 1
+fi
 _cleanup_realdata() {
   if [ -n "${OUT:-}" ]; then rm -rf -- "$OUT"; fi
 }
@@ -142,7 +146,7 @@ assert_ok "file_blobs == docs_fts == doc_rowid == JOIN 100% 1:1 对齐" "[ $ALIG
 T0=$(date +%s%3N); INC=$("$GTS" --reindex 2>&1); T1=$(date +%s%3N)
 INC_MS=$((T1-T0))
 echo "  二次 --reindex: $(echo "$INC" | tail -1)  (${INC_MS}ms)"
-assert_ok "增量门控：二次 --reindex 更新/新增 0 篇" "echo \"\$INC\" | grep -q '更新/新增 0 篇'"
+assert_ok "增量门控：二次 --reindex 更新/新增 0 篇" "grep -q '更新/新增 0 篇' <<< \"\$INC\""
 assert_ok "增量门控耗时 < 5000ms（head_commit 单进程快速跳过生效：${INC_MS}ms）" "[ $INC_MS -lt 5000 ]"
 
 # ── Phase 2: CLI 真实数据检索（git grep + FTS5）──────────────────────────────
@@ -156,7 +160,7 @@ assert_ok "仓过滤 '$PRIMARY_OWNER/dsh-*' >= 5 个（owner 前缀 + 通配符�
 assert_ok "代码字面量检索 gts 'gitea' 命中" "[ \$(\"$GTS\" --json 'gitea' 2>/dev/null | jcount) -ge 1 ]"
 assert_ok "文件路径检索 -p 'docker-compose' 命中" "[ \$(\"$GTS\" --json -p 'docker-compose' 2>/dev/null | jcount) -ge 1 ]"
 assert_ok "提交信息检索 -m 'release' 命中" "[ \$(\"$GTS\" --json -m 'release' 2>/dev/null | jcount) -ge 1 ]"
-assert_ok "单文件读取 --read（带 $PRIMARY_OWNER/ 前缀）返回 README 正文" "\"$GTS\" -r \"$PRIMARY_OWNER/dsh-gitea-search\" --read 'README.md' 2>/dev/null | grep -q 'dsh-gitea-search'"
+assert_ok "单文件读取 --read（带 $PRIMARY_OWNER/ 前缀）返回 README 正文" "\"$GTS\" -r \"$PRIMARY_OWNER/dsh-gitea-search\" --read 'README.md' 2>/dev/null | awk '/dsh-gitea-search/ { found = 1 } END { exit(found ? 0 : 1) }'"
 
 assert_ok "FTS5 中文 Jieba 检索 '镜像' 命中" "[ \$(ftstotal '镜像') -ge 1 ]"
 assert_ok "FTS5 连字符查询 'docker-compose' 命中 [Audit #1]" "[ \$(ftstotal 'docker-compose') -ge 1 ]"
@@ -197,7 +201,7 @@ if [ -d "$SESS_SRC" ]; then
   echo "  session 镜像索引: $(echo "$SB" | tail -1)"
   # shellcheck disable=SC2034 # referenced inside assert_ok eval
   SSTATS=$(GITEA_MIRROR_ROOT="$SMIRROR" GITQ_MIRROR_ROOT="$SMIRROR" "$GTS" --fts-stats 2>&1)
-  assert_ok "真实会话仓索引文档数 = $MD_N" "echo \"\$SSTATS\" | grep -qE \"共索引 1 个仓库, $MD_N 篇文档\""
+  assert_ok "真实会话仓索引文档数 = $MD_N" "grep -qE \"共索引 1 个仓库, $MD_N 篇文档\" <<< \"\$SSTATS\""
   assert_ok "真实会话 FTS 检索命中（session 分类）" "[ \$(GITEA_MIRROR_ROOT=\"$SMIRROR\" GITQ_MIRROR_ROOT=\"$SMIRROR\" \"$GTS\" -D --json --kind session 'DSH' 2>/dev/null | jcount) -ge 1 ]"
 else
   echo "  [SKIP] 未找到会话目录 $SESS_SRC"
@@ -245,7 +249,7 @@ process.exit(ok?0:1);
 EOF
 )
 echo "  $MCP_OUT"
-assert_ok "MCP 工具清单含 search_gitea_docs/read_gitea_file/list_gitea_repos" "echo \"\$MCP_OUT\" | grep -q 'MCP_REAL_OK'"
+assert_ok "MCP 工具清单含 search_gitea_docs/read_gitea_file/list_gitea_repos" "grep -q 'MCP_REAL_OK' <<< \"\$MCP_OUT\""
 
 # ── Phase 5: 真实环境耗时/磁盘 I/O 监测与宿主 DSH 会话健康诊断 ───────────────
 echo ""

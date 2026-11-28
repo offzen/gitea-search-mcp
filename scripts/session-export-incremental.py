@@ -63,30 +63,6 @@ _SECRET_KEYS = (r'(?:[A-Za-z0-9]+[_-]+)*'
 _EXACT_MARKER_RE = re.compile(r'^\[(?:REDACTED|SECRET_REDACTED:[A-Za-z0-9_]+)\]$', re.ASCII)
 
 
-def _replace_fallback_kv(m):
-    lead, prefix, dq, dq_val, sq, sq_val, bare_val = (
-        m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7)
-    )
-    quote = dq or sq or ''
-    val = dq_val if dq else (sq_val if sq else bare_val)
-    if val and _EXACT_MARKER_RE.match(val):
-        return m.group(0)
-    return f'{lead}{prefix}{quote}[REDACTED]{quote}' if quote else f'{lead}{prefix}[REDACTED]'
-
-
-def _replace_fallback_auth(m):
-    key_part = m.group(1)
-    if m.group(2):
-        quote, scheme, val = m.group(2), m.group(3), m.group(4)
-    elif m.group(5):
-        quote, scheme, val = m.group(5), m.group(6), m.group(7)
-    else:
-        quote, scheme, val = '', m.group(8), m.group(9)
-    if _EXACT_MARKER_RE.match(val):
-        return m.group(0)
-    return f'{key_part}{quote}{scheme}[REDACTED]{quote}' if quote else f'{key_part}{scheme}[REDACTED]'
-
-
 def _replace_fallback_url(m):
     prefix, val = m.group(1), m.group(2)
     if _EXACT_MARKER_RE.match(val):
@@ -94,26 +70,208 @@ def _replace_fallback_url(m):
     return f'{prefix}[REDACTED]@'
 
 
-# 锚定前导边界（禁止 O(n²) 子串回溯）并预编译，完整保留 Unicode 空白语义（含 NBSP）、短引号密码、未加引号含标点 Authorization 值（\S+）、带引号 JSON 头、路径形态密码与 URL 凭据覆盖面。
+_HWS_CHARS = r' \t\f\v\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff'
+_HWS_CLASS = f'[{_HWS_CHARS}]'
+_HWS_LEAD_RE = re.compile(rf'^{_HWS_CLASS}', re.ASCII)
+_KV_AFTER_DELIM = rf'(?:{_HWS_CLASS}*\r?\n{_HWS_CLASS}+|{_HWS_CLASS}*)'
+_CHILD_KEY_GUARD = rf'(?![A-Za-z0-9_.-]+{_HWS_CLASS}*:(?:{_HWS_CLASS}|\r|\n|$))'
+_FB_KV_PREFIX_RE = re.compile(
+    r'(?<![A-Za-z0-9_-])([_-]*["\']?)(' + _SECRET_KEYS + rf'(?:\\{{0,4}}["\'])?{_HWS_CLASS}*[=:]{_KV_AFTER_DELIM})',
+    re.I | re.ASCII,
+)
+_FB_KV_COLON_AFTER_RE = re.compile(rf'{_HWS_CLASS}*:', re.ASCII)
+_FB_KV_BARE_RE = re.compile(rf'{_CHILD_KEY_GUARD}([^\s\u2028\u2029"\'`,;<>}}{{()[\]\\{_HWS_CHARS}]{{8,}})', re.ASCII)
+_FB_AUTH_PREFIX_RE = re.compile(
+    rf'((?:Proxy-)?Authorization(?:\\{{0,4}}["\'])?{_HWS_CLASS}*[:=]{_KV_AFTER_DELIM})',
+    re.I | re.ASCII,
+)
+_FB_AUTH_QUOTED_INNER_RE = re.compile(rf'^((?:Bearer|token|Basic){_HWS_CLASS}+)([^\r\n]+)$', re.I | re.ASCII)
+_FB_AUTH_SCHEME_RE = re.compile(rf'(?:Bearer|token|Basic){_HWS_CLASS}+', re.I | re.ASCII)
+_FB_AUTH_BARE_RE = re.compile(rf'[^\s\u2028\u2029{_HWS_CHARS}]+', re.ASCII)
+_FB_HWS_SINGLE_RE = re.compile(rf'^{_HWS_CLASS}$', re.ASCII)
+_YAML_SECRET_HEADER_RE = re.compile(
+    rf'^([ \t]*)(-[ \t]+)?["\']?(?:{_SECRET_KEYS}|(?:Proxy-)?Authorization)["\']?{_HWS_CLASS}*:{_HWS_CLASS}*'
+    rf'(?:([|>](?:[-+][1-9]?|[1-9][-+]?)?){_HWS_CLASS}*(?:#.*)?|(#.*)?)$',
+    re.I | re.ASCII,
+)
+_YAML_PLAIN_INLINE_KEY_RE = re.compile(
+    rf'^([ \t]*)(-[ \t]+)?(["\']?(?:{_SECRET_KEYS}|(?:Proxy-)?Authorization)["\']?{_HWS_CLASS}*:{_HWS_CLASS}+)'
+    r'([^|>\'"\[{#\s][^\r\n]*)$',
+    re.I | re.ASCII,
+)
+_YAML_MAPPING_OR_SEQ_LINE_RE = re.compile(
+    rf'^(?:-[ \t]+|["\']?[A-Za-z0-9_.-]+["\']?{_HWS_CLASS}*:(?:{_HWS_CLASS}|$)|[{{\[#])',
+    re.ASCII,
+)
+
+
+def _strip_fb_yaml_inline_comment(raw_val):
+    for p in range(1, len(raw_val)):
+        if raw_val[p] == '#' and _FB_HWS_SINGLE_RE.match(raw_val[p - 1]):
+            return raw_val[:p].strip()
+    return raw_val.strip()
+
+
+_FB_DQ_STOP_RE = re.compile(r'[\\"\r\n]')
+_FB_SQ_STOP_RE = re.compile(r"[\\'\r\n]")
+_FB_BS_RUN_RE = re.compile(r'\\+')
+
+
+def _scan_quoted_fallback(src, pos, fail_until):
+    n = len(src)
+    if pos < 0 or pos >= n or (pos > 0 and src[pos - 1] == '\\'):
+        return None
+    k = 0
+    while k <= 8 and pos + k < n and src[pos + k] == '\\':
+        k += 1
+    if k > 8 or pos + k >= n:
+        return None
+    q = src[pos + k]
+    if q not in ('"', "'"):
+        return None
+    memo_key = (k, q)
+    if fail_until.get(memo_key, -1) > pos:
+        return None
+    open_quote = src[pos:pos + k + 1]
+    step = 2 * (k + 1)
+    stop_re = _FB_DQ_STOP_RE if q == '"' else _FB_SQ_STOP_RE
+    idx = pos + k + 1
+    while idx < n:
+        sm = stop_re.search(src, idx)
+        if not sm:
+            fail_until[memo_key] = n
+            return None
+        idx = sm.start()
+        ch = src[idx]
+        if ch in ('\r', '\n'):
+            fail_until[memo_key] = idx
+            return None
+        if ch == '\\':
+            bm = _FB_BS_RUN_RE.match(src, idx)
+            m = bm.end() if bm else idx + 1
+            run = m - idx
+            if m >= n or src[m] in ('\r', '\n'):
+                fail_until[memo_key] = m
+                return None
+            if src[m] == q:
+                if k == 0:
+                    if run % 2 == 0:
+                        return open_quote, src[pos + 1:m], m + 1
+                    idx = m + 1
+                    continue
+                rem = run % step
+                if rem == k:
+                    return open_quote, src[pos + k + 1:m - k], m + 1
+                if rem >= 2 * k:
+                    idx = m + 1
+                    continue
+                fail_until[memo_key] = m
+                return None
+            idx = m + 1
+            continue
+        if k == 0:
+            return q, src[pos + 1:idx], idx + 1
+        fail_until[memo_key] = idx
+        return None
+    fail_until[memo_key] = n
+    return None
+
+
+def _apply_fallback_kv(src):
+    fail_until = {}
+    parts = []
+    last_emit = 0
+    pos_search = 0
+    while True:
+        m = _FB_KV_PREFIX_RE.search(src, pos_search)
+        if not m:
+            break
+        match_start = m.start()
+        lead, prefix = m.group(1), m.group(2)
+        pos = m.end()
+        replacement = None
+        match_end = -1
+        q_tok = _scan_quoted_fallback(src, pos, fail_until)
+        if q_tok is not None:
+            q_str, q_val, q_end = q_tok
+            if not _FB_KV_COLON_AFTER_RE.match(src, q_end) and q_val and not _EXACT_MARKER_RE.match(q_val):
+                replacement = f'{lead}{prefix}{q_str}[REDACTED]{q_str}'
+                match_end = q_end
+        else:
+            bm = _FB_KV_BARE_RE.match(src, pos)
+            if bm and not _EXACT_MARKER_RE.match(bm.group(1)):
+                replacement = f'{lead}{prefix}[REDACTED]'
+                match_end = bm.end()
+        if replacement is not None and replacement != src[match_start:match_end]:
+            parts.append(src[last_emit:match_start])
+            parts.append(replacement)
+            last_emit = match_end
+            pos_search = match_end
+        else:
+            pos_search = pos if pos > match_start else match_start + 1
+    if last_emit == 0:
+        return src
+    parts.append(src[last_emit:])
+    return ''.join(parts)
+
+
+def _apply_fallback_auth(src):
+    if 'authorization' not in src.lower():
+        return src
+    fail_until = {}
+    parts = []
+    last_emit = 0
+    pos_search = 0
+    while True:
+        m = _FB_AUTH_PREFIX_RE.search(src, pos_search)
+        if not m:
+            break
+        match_start = m.start()
+        key_part = m.group(1)
+        pos = m.end()
+        replacement = None
+        match_end = -1
+        q_whole = _scan_quoted_fallback(src, pos, fail_until)
+        if q_whole is not None:
+            q_str, q_val, q_end = q_whole
+            im = _FB_AUTH_QUOTED_INNER_RE.match(q_val)
+            if im and not _HWS_LEAD_RE.match(im.group(2)) and not _EXACT_MARKER_RE.match(im.group(2)):
+                replacement = f'{key_part}{q_str}{im.group(1)}[REDACTED]{q_str}'
+                match_end = q_end
+        if replacement is None:
+            sm = _FB_AUTH_SCHEME_RE.match(src, pos)
+            if sm:
+                scheme = sm.group(0)
+                after_scheme = sm.end()
+                q_tok = _scan_quoted_fallback(src, after_scheme, fail_until)
+                if q_tok is not None:
+                    q_str, q_val, q_end = q_tok
+                    if not _HWS_LEAD_RE.match(q_val) and q_val and not _EXACT_MARKER_RE.match(q_val):
+                        replacement = f'{key_part}{scheme}{q_str}[REDACTED]{q_str}'
+                        match_end = q_end
+                else:
+                    bm = _FB_AUTH_BARE_RE.match(src, after_scheme)
+                    if bm and not _EXACT_MARKER_RE.match(bm.group(0)):
+                        replacement = f'{key_part}{scheme}[REDACTED]'
+                        match_end = bm.end()
+        if replacement is not None and replacement != src[match_start:match_end]:
+            parts.append(src[last_emit:match_start])
+            parts.append(replacement)
+            last_emit = match_end
+            pos_search = match_end
+        else:
+            pos_search = pos if pos > match_start else match_start + 1
+    if last_emit == 0:
+        return src
+    parts.append(src[last_emit:])
+    return ''.join(parts)
+
+
+# 锚定前导边界（确定性单遍前向扫描引号/转义引号，零反斜杠或 NBSP 回溯）并预编译，完整保留 Unicode 水平空白与缩进换行/块标量、
+# 禁止跨行吞噬 YAML 子键且不误伤 Base64 尾缀 '='、覆盖深层转义 JSON、短引号密码、路径密码与 URL 凭据。
 REDACT = [
-    (
-        re.compile(
-            r'(?<![A-Za-z0-9_-])([_-]*["\']?)(' + _SECRET_KEYS + r'["\']?\s*[=:]\s*)'
-            r'(?:(")((?:\\.|[^"\\\r\n])*)"|(\')((?:\\.|[^\'\\\r\n])*)\'|([^\s"\'`,;<>}{()[\]\\]{8,}))',
-            re.I,
-        ),
-        _replace_fallback_kv,
-    ),
-    (
-        re.compile(
-            r'((?:Proxy-)?Authorization["\']?\s*[:=]\s*)'
-            r'(?:(")((?:Bearer|token|Basic)\s+)((?:\\.|[^"\\\r\n])+)"'
-            r'|(\')((?:Bearer|token|Basic)\s+)((?:\\.|[^\'\\\r\n])+)\''
-            r'|((?:Bearer|token|Basic)\s+)(\S+))',
-            re.I,
-        ),
-        _replace_fallback_auth,
-    ),
+    (_apply_fallback_kv, None),
+    (_apply_fallback_auth, None),
     (re.compile(r'(?<![\w./-])([\w./-]*)\.admin-token', re.I), r'\1/[ADMIN_TOKEN]'),
     (re.compile(r'token=[A-Za-z0-9_-]{20,}'), 'token=[REDACTED]'),
     # 2.0.4 SA-02：多行/未闭合/PGP 私钥块统一先由 O(n) 状态机 _mask_private_key_blocks 遮蔽（消除 O(n²) 贪婪回溯与未闭合泄漏）；
@@ -197,6 +355,123 @@ def _mask_pem_linear_fallback(raw):
     return ''.join(out)
 
 
+def _mask_yaml_multiline_fallback(text):
+    if '\n' not in text:
+        return text
+    raw_lines = text.split('\n')
+    n = len(raw_lines)
+    crs = ['\r' if ln.endswith('\r') else '' for ln in raw_lines]
+    lines = [ln[:-1] if crs[k] else ln for k, ln in enumerate(raw_lines)]
+    i = 0
+    while i < n:
+        hm = _YAML_SECRET_HEADER_RE.match(lines[i])
+        if hm:
+            seq_base_ind = len(hm.group(1))
+            key_ind = seq_base_ind + (len(hm.group(2)) if hm.group(2) else 0)
+            block_ind = hm.group(3)
+            if block_ind:
+                j = i + 1
+                _dig_m = re.search(r'[1-9]', block_ind)
+                scalar_ind = (key_ind + int(_dig_m.group(0))) if _dig_m else -1
+                while j < n:
+                    lj = lines[j]
+                    tj = lj.strip()
+                    if not tj:
+                        j += 1
+                        continue
+                    ind_m = re.match(r'^[ \t]*', lj)
+                    ind_str = ind_m.group(0) if ind_m else ''
+                    ind_len = len(ind_str)
+                    if ind_len <= seq_base_ind:
+                        break
+                    if scalar_ind == -1:
+                        if ind_len < key_ind or (ind_len == key_ind and _YAML_MAPPING_OR_SEQ_LINE_RE.match(tj)):
+                            break
+                        scalar_ind = ind_len
+                    elif ind_len < scalar_ind:
+                        break
+                    if not _EXACT_MARKER_RE.match(tj):
+                        lines[j] = f'{ind_str}[REDACTED]'
+                    j += 1
+                i = j
+                continue
+            first_idx = i + 1
+            while first_idx < n and not lines[first_idx].strip():
+                first_idx += 1
+            if first_idx < n:
+                l1 = lines[first_idx]
+                t1 = l1.strip()
+                ind1_m = re.match(r'^[ \t]*', l1)
+                ind1 = ind1_m.group(0) if ind1_m else ''
+                if t1 and len(ind1) > key_ind and not _YAML_MAPPING_OR_SEQ_LINE_RE.match(t1):
+                    j = first_idx + 1
+                    redacted_cont = False
+                    had_leading_blank = first_idx > i + 1
+                    while j < n:
+                        lj = lines[j]
+                        tj = lj.strip()
+                        if not tj:
+                            j += 1
+                            continue
+                        indj_m = re.match(r'^[ \t]*', lj)
+                        indj = indj_m.group(0) if indj_m else ''
+                        if len(indj) <= key_ind or _YAML_MAPPING_OR_SEQ_LINE_RE.match(tj):
+                            break
+                        if not _EXACT_MARKER_RE.match(tj):
+                            lines[j] = f'{indj}[REDACTED]'
+                            redacted_cont = True
+                        j += 1
+                    if redacted_cont or had_leading_blank:
+                        counted_here = False
+                        if (had_leading_blank or len(t1) < 8) and not _EXACT_MARKER_RE.match(t1):
+                            lines[first_idx] = f'{ind1}[REDACTED]'
+                            counted_here = True
+                        if redacted_cont or counted_here:
+                            i = j
+                            continue
+            i += 1
+            continue
+        im = _YAML_PLAIN_INLINE_KEY_RE.match(lines[i])
+        if im and i + 1 < n:
+            seq_base_ind = len(im.group(1))
+            key_ind = seq_base_ind + (len(im.group(2)) if im.group(2) else 0)
+            first_val = _strip_fb_yaml_inline_comment(im.group(4))
+            first_cont = i + 1
+            while first_cont < n and not lines[first_cont].strip():
+                first_cont += 1
+            if first_val and first_cont < n:
+                l1 = lines[first_cont]
+                t1 = l1.strip()
+                ind1_m = re.match(r'^[ \t]*', l1)
+                ind1 = ind1_m.group(0) if ind1_m else ''
+                if t1 and len(ind1) > key_ind and not _YAML_MAPPING_OR_SEQ_LINE_RE.match(t1):
+                    j = first_cont
+                    redacted_cont = False
+                    while j < n:
+                        lj = lines[j]
+                        tj = lj.strip()
+                        if not tj:
+                            j += 1
+                            continue
+                        indj_m = re.match(r'^[ \t]*', lj)
+                        indj = indj_m.group(0) if indj_m else ''
+                        if len(indj) <= key_ind or _YAML_MAPPING_OR_SEQ_LINE_RE.match(tj):
+                            break
+                        if not _EXACT_MARKER_RE.match(tj):
+                            lines[j] = f'{indj}[REDACTED]'
+                            redacted_cont = True
+                        j += 1
+                    if redacted_cont:
+                        if not _EXACT_MARKER_RE.match(first_val):
+                            auth_sch = re.match(r'^((?:Bearer|token|Basic)\s+)', first_val, re.I)
+                            sch_txt = auth_sch.group(1) if auth_sch else ''
+                            lines[i] = f"{im.group(1)}{im.group(2) or ''}{im.group(3)}{sch_txt}[REDACTED]"
+                        i = j
+                        continue
+        i += 1
+    return '\n'.join(lines[k] + crs[k] for k in range(n))
+
+
 def redact(text):
     if _indexer and hasattr(_indexer, '_mask_private_key_blocks'):
         # 始终启用脱敏（导出落盘提交到 Git，不受检索侧 GITEA_REDACT_SECRETS=0 影响），
@@ -212,13 +487,18 @@ def redact(text):
                     text, _, _ = _indexer._redact_single_line_secrets(text)
             except Exception:
                 text = _mask_pem_linear_fallback(text)
+                text = _mask_yaml_multiline_fallback(text)
         finally:
             if forced:
                 os.environ['GITEA_REDACT_SECRETS'] = prev
     else:
         text = _mask_pem_linear_fallback(text)
+        text = _mask_yaml_multiline_fallback(text)
     for pat, repl in REDACT:
-        text = pat.sub(repl, text) if hasattr(pat, 'sub') else re.sub(pat, repl, text)
+        if repl is None and callable(pat):
+            text = pat(text)
+        else:
+            text = pat.sub(repl, text) if hasattr(pat, 'sub') else re.sub(pat, repl, text)
     return text
 
 

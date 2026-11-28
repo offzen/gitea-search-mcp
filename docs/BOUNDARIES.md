@@ -21,7 +21,7 @@
 ## 明确不提供
 
 - 不提供无 Python 降级模式（Zero-Python fallback）：Python 3.10+ 与 `jieba` 为明确必备依赖，缺失时 fail-closed 并返回明确安装指引。
-- 不内置 GitHub / GitLab 多源镜像同步器：`scripts/sync.sh` 仅面向 Gitea / Forgejo API；其他 Git 源可通过手工 `git clone --mirror` 到 `<root>/<owner>/<repo>.git` 接入检索。
+- 不内置 GitHub / GitLab 多源镜像同步器：`scripts/sync.sh` 仅面向 Gitea / Forgejo API；其他 Git 源可通过 `scripts/import-local.sh` 一键导入，或手工 `git clone --mirror` 到 `<root>/<owner>/<repo>.git` 后执行 `gts --reindex` 接入检索。
 - 不支持搜索未推送到镜像的本地工作区源码；请先推送并完成镜像同步。
 - 不承诺宿主侧工具名、前缀或 GUI 展示名固定；以当前宿主工具表为准。
 - Windows 原生 PowerShell 不直接运行 `scripts/sync.sh`；需要 Git Bash 或另行配置的镜像获取流程。

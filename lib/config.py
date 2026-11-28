@@ -4,6 +4,7 @@
 
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -261,3 +262,138 @@ def require_config(**kwargs):
     if not resolved["valid"]:
         raise ValueError("CONFIG_ERROR: " + "; ".join(resolved["errors"]))
     return resolved
+
+
+def is_trusted_venv_node(path_str, expect_dir=True):
+    """Verify a .venv path node is owned by root/current uid, non-symlink/non-reparse, and not group/world-writable."""
+    try:
+        st = os.lstat(path_str)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if os.name == "nt" and (getattr(st, "st_file_attributes", 0) & 0x400) != 0:
+        return False
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        return False
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        return False
+    if os.name != "nt":
+        if (st.st_mode & 0o022) != 0:
+            return False
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None and st.st_uid not in (0, getuid()):
+            return False
+    return True
+
+
+def is_trusted_venv_interpreter(exe_path):
+    """Validate a venv Python interpreter (allowing standard POSIX venv symlinks only to trusted root/self targets)."""
+    try:
+        lst = os.lstat(exe_path)
+    except OSError:
+        return False
+    if os.name == "nt":
+        return is_trusted_venv_node(exe_path, expect_dir=False)
+    getuid = getattr(os, "getuid", None)
+    uid = getuid() if getuid is not None else None
+    if uid is not None and lst.st_uid not in (0, uid):
+        return False
+    if not stat.S_ISLNK(lst.st_mode):
+        return stat.S_ISREG(lst.st_mode) and (lst.st_mode & 0o022) == 0 and os.access(exe_path, os.X_OK)
+    rp = os.path.realpath(exe_path)
+    if not is_trusted_venv_node(rp, expect_dir=False) or not os.access(rp, os.X_OK):
+        return False
+    parent_dir = os.path.dirname(rp)
+    return bool(parent_dir) and is_trusted_venv_node(parent_dir, expect_dir=True)
+
+
+def resolve_trusted_venv_details(venv_dir):
+    """Validate full .venv directory chain (including lib/python*/site-packages) matching lib/server.mjs 1:1."""
+    if not venv_dir or not is_trusted_venv_node(venv_dir, expect_dir=True):
+        return None
+    is_win = os.name == "nt"
+    sub_dir = os.path.join(venv_dir, "Scripts" if is_win else "bin")
+    has_sub = False
+    if os.path.lexists(sub_dir):
+        if not is_trusted_venv_node(sub_dir, expect_dir=True):
+            return None
+        has_sub = True
+    lib_dir = os.path.join(venv_dir, "Lib" if is_win else "lib")
+    has_lib = False
+    if os.path.lexists(lib_dir):
+        if not is_trusted_venv_node(lib_dir, expect_dir=True):
+            return None
+        has_lib = True
+        if is_win:
+            sp = os.path.join(lib_dir, "site-packages")
+            if os.path.lexists(sp) and not is_trusted_venv_node(sp, expect_dir=True):
+                return None
+        else:
+            try:
+                entries = os.listdir(lib_dir)
+            except OSError:
+                return None
+            for name in entries:
+                if not name.lower().startswith("python3"):
+                    continue
+                py_sub = os.path.join(lib_dir, name)
+                if not is_trusted_venv_node(py_sub, expect_dir=True):
+                    return None
+                sp = os.path.join(py_sub, "site-packages")
+                if os.path.lexists(sp) and not is_trusted_venv_node(sp, expect_dir=True):
+                    return None
+    if not has_sub and not has_lib:
+        return None
+    cli_path = ""
+    py_path = ""
+    if has_sub:
+        if not is_win:
+            sib_ok = True
+            for py_name in ("python3", "python"):
+                py_sib = os.path.join(sub_dir, py_name)
+                if os.path.lexists(py_sib) and not is_trusted_venv_interpreter(py_sib):
+                    sib_ok = False
+                    break
+        else:
+            py_win = os.path.join(sub_dir, "python.exe")
+            sib_ok = (not os.path.lexists(py_win)) or is_trusted_venv_node(py_win, expect_dir=False)
+        cli_cand = os.path.join(sub_dir, "gts.exe" if is_win else "gts")
+        if sib_ok and is_trusted_venv_node(cli_cand, expect_dir=False) and os.access(cli_cand, os.X_OK):
+            shebang_ok = True
+            if not is_win:
+                try:
+                    with open(cli_cand, "rb") as fh:
+                        head_buf = fh.read(256)
+                except OSError:
+                    shebang_ok = False
+                    head_buf = b""
+                if shebang_ok and head_buf.startswith(b"#!"):
+                    first_line = head_buf.decode("utf-8", errors="replace").splitlines()[0][2:].strip()
+                    parts = [p for p in first_line.split() if p]
+                    tok0 = parts[0] if parts else ""
+                    if not tok0 or not os.path.isabs(tok0) or not is_trusted_venv_interpreter(tok0):
+                        shebang_ok = False
+                    elif os.path.basename(tok0) == "env":
+                        arg_idx = 1
+                        while arg_idx < len(parts) and parts[arg_idx].startswith("-"):
+                            if parts[arg_idx].startswith("-S") or parts[arg_idx] == "--split-string":
+                                shebang_ok = False
+                                break
+                            arg_idx += 1
+                        if shebang_ok:
+                            env_cmd = parts[arg_idx] if arg_idx < len(parts) else ""
+                            if not env_cmd or "=" in env_cmd:
+                                shebang_ok = False
+                            elif "/" in env_cmd and (not os.path.isabs(env_cmd) or not is_trusted_venv_interpreter(env_cmd)):
+                                shebang_ok = False
+            if shebang_ok:
+                cli_path = os.path.abspath(cli_cand)
+        py_cand = os.path.join(sub_dir, "python.exe" if is_win else "python3")
+        if sib_ok and is_trusted_venv_interpreter(py_cand):
+            py_path = os.path.abspath(py_cand)
+    return {
+        "venv_dir": os.path.abspath(venv_dir),
+        "cli_path": cli_path,
+        "python_path": py_path,
+    }

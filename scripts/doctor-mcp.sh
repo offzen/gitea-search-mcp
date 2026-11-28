@@ -17,11 +17,48 @@ while (($#)); do
     *) usage >&2; exit 2 ;;
   esac
 done
-EXPLICIT_CLI="${GITEA_SEARCH_CLI:-${GTS_BIN:-}}"
-GTS="${EXPLICIT_CLI:-$(command -v gts || true)}"
-if [[ -z "$GTS" ]]; then GTS="$ROOT_DIR/bin/gts"; fi
+HAS_EXPLICIT_CLI=0
+if [[ -n "${GITEA_SEARCH_CLI:-${GTS_BIN:-${GITQ_BIN:-}}}" ]]; then HAS_EXPLICIT_CLI=1; fi
+HAS_EXPLICIT_VENV=0
+if [[ -n "${GITEA_VENV_PATH+x}" || -n "${GITQ_VENV_PATH+x}" ]]; then HAS_EXPLICIT_VENV=1; fi
+EXPLICIT_CLI="${GITEA_SEARCH_CLI:-${GTS_BIN:-${GITQ_BIN:-}}}"
+TRUSTED_VENV=""
+if [[ "$HAS_EXPLICIT_CLI" -eq 0 && "$HAS_EXPLICIT_VENV" -eq 0 && -d "$ROOT_DIR/.venv" && ! -L "$ROOT_DIR/.venv" ]]; then
+  TRUSTED_VENV="$(python3 - "$ROOT_DIR" <<'VENV_PROBE_EOF'
+import os, sys
+for _s in (sys.stdout, sys.stderr):
+    if _s is not None and hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+root = sys.argv[1]
+sys.path.insert(0, os.path.join(root, "lib"))
+try:
+    import config as _cfg
+except ImportError:
+    sys.exit(0)
+det = _cfg.resolve_trusted_venv_details(os.path.join(root, ".venv"))
+if det:
+    print(f"{det['venv_dir']}\t{det['cli_path']}")
+VENV_PROBE_EOF
+)"
+fi
+VENV_DIR_AUTO="${TRUSTED_VENV%%$'\t'*}"
+VENV_CLI_AUTO="${TRUSTED_VENV#*$'\t'}"
+if [[ -n "$EXPLICIT_CLI" ]]; then
+  GTS="$EXPLICIT_CLI"
+elif [[ -n "$VENV_CLI_AUTO" && "$VENV_CLI_AUTO" != "$TRUSTED_VENV" ]]; then
+  GTS="$VENV_CLI_AUTO"
+else
+  GTS="$(command -v gts || true)"
+  if [[ -z "$GTS" ]]; then GTS="$ROOT_DIR/bin/gts"; fi
+fi
 # shellcheck disable=SC2088
 if [[ "$GTS" == "~" ]]; then GTS="$HOME"; elif [[ "$GTS" == "~/"* ]]; then GTS="$HOME/${GTS:2}"; fi
+if [[ -n "$VENV_DIR_AUTO" ]]; then
+  export GITEA_VENV_PATH="$VENV_DIR_AUTO"
+fi
 if [[ -n "$EXPLICIT_CLI" ]] || [[ -x "$GTS" ]]; then
   export GITEA_SEARCH_CLI="$GTS"
   export GTS_BIN="$GTS"
@@ -53,16 +90,34 @@ for _s in (sys.stdout, sys.stderr):
             pass
 db_path = pathlib.Path(os.path.expanduser(sys.argv[1])).resolve()
 def _snap_sigs(db_p, wal_p):
-    st_db = os.stat(db_p)
-    db_sig = (st_db.st_ino, st_db.st_size, getattr(st_db, "st_mtime_ns", int(st_db.st_mtime * 1e9)))
+    import stat as _st
+    fl = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        st_w = os.stat(wal_p)
+        fd = os.open(str(db_p), fl)
+        try:
+            st_db = os.fstat(fd)
+            if not _st.S_ISREG(st_db.st_mode):
+                raise OSError("database path is not a regular file")
+            hdr_chg = os.read(fd, 40)[24:40]
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise sqlite3.OperationalError(f"unable to stat database file: {exc}") from exc
+    db_sig = (
+        st_db.st_ino,
+        st_db.st_size,
+        getattr(st_db, "st_mtime_ns", int(st_db.st_mtime * 1e9)),
+        getattr(st_db, "st_ctime_ns", int(st_db.st_ctime * 1e9)),
+        hdr_chg,
+    )
+    try:
+        st_w = os.lstat(wal_p)
     except FileNotFoundError:
         return db_sig, ("absent", 0, 0)
     except OSError as exc:
         raise sqlite3.OperationalError(f"FTS_WAL_UNCHECKPOINTED: unverifiable -wal ({exc})") from exc
-    if st_w.st_size != 0:
-        raise sqlite3.OperationalError("FTS_WAL_UNCHECKPOINTED: non-empty -wal on read-only mount without -shm")
+    if not _st.S_ISREG(st_w.st_mode) or st_w.st_size != 0:
+        raise sqlite3.OperationalError("FTS_WAL_UNCHECKPOINTED: non-empty or non-regular -wal on read-only mount without -shm")
     return db_sig, ("empty", st_w.st_ino, getattr(st_w, "st_mtime_ns", int(st_w.st_mtime * 1e9)))
 class _ImmCur:
     def __init__(self, cur, v):

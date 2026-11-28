@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout tag
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -44,7 +46,7 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} mismatches package.json (${PKG_VER}), package-lock.json (${LOCK_VER}), or pyproject.toml (${PY_VER})"
             exit 1
           fi
-          python3 scripts/check-public-hygiene.py
+          python3 scripts/check-public-hygiene.py --require-history
 
   ci:
     name: Linux + macOS + Packaging Gate
@@ -83,6 +85,8 @@ jobs:
     steps:
       - name: Checkout tag
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

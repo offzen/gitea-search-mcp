@@ -185,6 +185,13 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIn("FTS_DB_BUSY", usage)
         self.assertIn('以双引号 `"` 开头', upgrading)
         self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", operations)
+        self.assertNotIn("dsh-archive-viewer", operations)
+        self.assertIn("agent-archive-viewer", operations)
+        self.assertIn("archive-viewer mcp link", operations)
+        self.assertIn("scripts/import-local.sh", boundaries)
+        self.assertIn("state/last_ok", changelog)
+        self.assertIn("state/last_ok", handoff)
+        testing_doc = self.read("docs/dev/TESTING.md")
         ledger = self.read("docs/dev/SIBLING-AUDIT-LEDGER.md")
         self.assertIn("T-01..T-09", ledger)
         rmc_spec = importlib.util.spec_from_file_location("rmc_doc_chk", ROOT / "scripts/ci/run-mutation-check.py")
@@ -193,8 +200,12 @@ class DocumentationContractTest(unittest.TestCase):
         sys.modules["rmc_doc_chk"] = rmc_mod
         rmc_spec.loader.exec_module(rmc_mod)
         mutant_count = len(rmc_mod.MUTANTS)
+        mutant_targets = sorted({m.rel_path for m in rmc_mod.MUTANTS})
         self.assertIn(f"{mutant_count} 个靶向变异体", ledger)
         self.assertIn(f"{mutant_count} targeted mutants", changelog)
+        self.assertIn(f"共 {len(mutant_targets)} 个核心模块/脚本", testing_doc)
+        for target_rel in mutant_targets:
+            self.assertIn(f"`{target_rel}`", testing_doc)
 
     def test_package_python_suites_match_collect_test_counts_inventory(self) -> None:
         pkg = json.loads(self.read("package.json"))

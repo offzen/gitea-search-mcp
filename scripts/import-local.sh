@@ -752,11 +752,45 @@ NOW_ISO="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 printf '%s\n' "$NOW_ISO" > "${MIRROR_ROOT}/last_sync"
 
 INDEX_STATE="skipped"
-PY_RUNNER="python3"
-if [ -x "${PROJECT_DIR}/.venv/bin/python3" ]; then
-  PY_RUNNER="${PROJECT_DIR}/.venv/bin/python3"
-fi
 if [ "$RUN_INDEX" -eq 1 ]; then
+  PY_RUNNER="python3"
+  _IMP_EXP_CLI="${GITEA_SEARCH_CLI:-${GTS_BIN:-${GITQ_BIN:-}}}"
+  _IMP_HAS_EXP_VENV=0
+  _IMP_EXP_VENV=""
+  if [ -n "${GITEA_VENV_PATH+x}" ]; then
+    _IMP_HAS_EXP_VENV=1
+    _IMP_EXP_VENV="${GITEA_VENV_PATH}"
+  elif [ -n "${GITQ_VENV_PATH+x}" ]; then
+    _IMP_HAS_EXP_VENV=1
+    _IMP_EXP_VENV="${GITQ_VENV_PATH}"
+  fi
+  if [ -n "$_IMP_EXP_VENV" ] || { [ -z "$_IMP_EXP_CLI" ] && [ "$_IMP_HAS_EXP_VENV" -eq 0 ] && [ -d "${PROJECT_DIR}/.venv" ] && [ ! -L "${PROJECT_DIR}/.venv" ]; }; then
+    PY_RUNNER="$(python3 - "${PROJECT_DIR}" 9>&- <<'PY' || printf 'python3\n'
+import os, sys
+proj = sys.argv[1]
+sys.path.insert(0, os.path.join(proj, "lib"))
+try:
+    import config as _cfg
+except ImportError:
+    _cfg = None
+exp_cli = bool(os.environ.get("GITEA_SEARCH_CLI") or os.environ.get("GTS_BIN") or os.environ.get("GITQ_BIN"))
+has_exp_venv = ("GITEA_VENV_PATH" in os.environ) or ("GITQ_VENV_PATH" in os.environ)
+exp_venv = os.environ["GITEA_VENV_PATH"] if "GITEA_VENV_PATH" in os.environ else os.environ.get("GITQ_VENV_PATH", "")
+if _cfg is not None and exp_venv:
+    det = _cfg.resolve_trusted_venv_details(os.path.abspath(os.path.expanduser(exp_venv)))
+    if det and det["python_path"]:
+        print(det["python_path"])
+        sys.exit(0)
+elif _cfg is not None and not exp_cli and not has_exp_venv:
+    det = _cfg.resolve_trusted_venv_details(os.path.join(proj, ".venv"))
+    if det and det["python_path"]:
+        print(det["python_path"])
+        sys.exit(0)
+print("python3")
+PY
+)"
+    [ -n "$PY_RUNNER" ] || PY_RUNNER="python3"
+  fi
   echo "[index]  构建 SQLite FTS5 索引 (${MIRROR_ROOT}, owner=${OWNER}) ..."
   GITEA_MIRROR_ROOT="${MIRROR_ROOT}" GITEA_OWNERS="${OWNER}" \
     "$PY_RUNNER" "${PROJECT_DIR}/lib/indexer.py" --mirror-root "${MIRROR_ROOT}" -o "${OWNER}" --build --no-global-prune --only-repos "${IMPORTED_CSV}" 9>&-
@@ -782,15 +816,39 @@ for s in (sys.stdout, sys.stderr):
             pass
 
 project, mirror, owner = sys.argv[1:4]
+sys.path.insert(0, os.path.join(project, "lib"))
+try:
+    import config as _cfg
+except ImportError:
+    _cfg = None
+
+env_cfg = {
+    "GITEA_MIRROR_ROOT": mirror,
+    "GITEA_OWNERS": owner,
+}
+has_exp_venv = ("GITEA_VENV_PATH" in os.environ) or ("GITQ_VENV_PATH" in os.environ)
+explicit_venv = os.environ["GITEA_VENV_PATH"] if "GITEA_VENV_PATH" in os.environ else os.environ.get("GITQ_VENV_PATH", "")
+explicit_cli = os.environ.get("GITEA_SEARCH_CLI") or os.environ.get("GTS_BIN") or os.environ.get("GITQ_BIN")
+has_exp_cli = bool(explicit_cli)
+if explicit_venv:
+    env_cfg["GITEA_VENV_PATH"] = os.path.abspath(os.path.expanduser(explicit_venv))
+elif has_exp_venv:
+    env_cfg["GITEA_VENV_PATH"] = ""
+if explicit_cli:
+    env_cfg["GITEA_SEARCH_CLI"] = os.path.abspath(os.path.expanduser(explicit_cli))
+if _cfg is not None and not has_exp_venv and not has_exp_cli:
+    det = _cfg.resolve_trusted_venv_details(os.path.join(project, ".venv"))
+    if det:
+        env_cfg["GITEA_VENV_PATH"] = det["venv_dir"]
+        if det["cli_path"]:
+            env_cfg["GITEA_SEARCH_CLI"] = det["cli_path"]
+
 print(json.dumps({
     "mcpServers": {
         "gitea-search": {
             "command": "node",
             "args": [os.path.join(project, "bin", "mcp-server")],
-            "env": {
-                "GITEA_MIRROR_ROOT": mirror,
-                "GITEA_OWNERS": owner,
-            },
+            "env": env_cfg,
         }
     }
 }, ensure_ascii=False, indent=2))

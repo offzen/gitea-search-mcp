@@ -16,9 +16,47 @@ case "${1:-}" in
   *) usage >&2; exit 2 ;;
 esac
 
-GTS="${GITEA_SEARCH_CLI:-${GTS_BIN:-}}"
+HAS_EXPLICIT_CLI=0
+if [[ -n "${GITEA_SEARCH_CLI:-${GTS_BIN:-${GITQ_BIN:-}}}" ]]; then HAS_EXPLICIT_CLI=1; fi
+HAS_EXPLICIT_VENV=0
+if [[ -n "${GITEA_VENV_PATH+x}" || -n "${GITQ_VENV_PATH+x}" ]]; then HAS_EXPLICIT_VENV=1; fi
+EXPLICIT_CLI="${GITEA_SEARCH_CLI:-${GTS_BIN:-${GITQ_BIN:-}}}"
+TRUSTED_VENV=""
+if [[ "$HAS_EXPLICIT_CLI" -eq 0 && "$HAS_EXPLICIT_VENV" -eq 0 && -d "$ROOT_DIR/.venv" && ! -L "$ROOT_DIR/.venv" ]]; then
+  TRUSTED_VENV="$(python3 - "$ROOT_DIR" <<'VENV_PROBE_EOF'
+import os, sys
+for _s in (sys.stdout, sys.stderr):
+    if _s is not None and hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+root = sys.argv[1]
+sys.path.insert(0, os.path.join(root, "lib"))
+try:
+    import config as _cfg
+except ImportError:
+    sys.exit(0)
+det = _cfg.resolve_trusted_venv_details(os.path.join(root, ".venv"))
+if det:
+    print(f"{det['venv_dir']}\t{det['cli_path']}")
+VENV_PROBE_EOF
+)"
+fi
+VENV_DIR_AUTO="${TRUSTED_VENV%%$'\t'*}"
+VENV_CLI_AUTO="${TRUSTED_VENV#*$'\t'}"
+GTS="$EXPLICIT_CLI"
 if [[ -z "$GTS" ]]; then
-  if command -v gts >/dev/null 2>&1; then GTS="$(command -v gts)"; else GTS="$ROOT_DIR/bin/gts"; fi
+  if [[ -n "$VENV_CLI_AUTO" && "$VENV_CLI_AUTO" != "$TRUSTED_VENV" ]]; then
+    GTS="$VENV_CLI_AUTO"
+  elif command -v gts >/dev/null 2>&1; then
+    GTS="$(command -v gts)"
+  else
+    GTS="$ROOT_DIR/bin/gts"
+  fi
+fi
+if [[ -n "$VENV_DIR_AUTO" ]]; then
+  export GITEA_VENV_PATH="$VENV_DIR_AUTO"
 fi
 if [[ ! -x "$GTS" ]]; then
   echo "FAIL: gts CLI is not executable: $GTS" >&2

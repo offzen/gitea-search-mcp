@@ -141,19 +141,48 @@ def _env_with_legacy(primary, legacy):
     return None
 
 
+def _is_trusted_venv_path(p):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    import stat as _stat
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+        return False
+    if os.name == "nt":
+        if (getattr(st, "st_file_attributes", 0) & 0x400) != 0:
+            return False
+    else:
+        if (st.st_mode & 0o022) != 0:
+            return False
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None:
+            uid = getuid()
+            if st.st_uid not in (0, uid):
+                return False
+    return True
+
+
 def _get_jieba():
     global _JIEBA, _JIEBA_TRIED
     if _JIEBA_TRIED:
         return _JIEBA
     _JIEBA_TRIED = True
-    # 如果指定了虚拟环境路径，优先将其 site-packages 加入 sys.path
-    venv_cand = _env_with_legacy("GITEA_VENV_PATH", "GITQ_VENV_PATH")
-    if venv_cand and os.path.isdir(venv_cand):
+    # 如果指定了可信虚拟环境路径，优先将其 site-packages 加入 sys.path（拒绝符号链接/重解析点与组/全局可写目录）
+    venv_cand = os.environ["GITEA_VENV_PATH"] if "GITEA_VENV_PATH" in os.environ else _env_with_legacy("GITEA_VENV_PATH", "GITQ_VENV_PATH")
+    if venv_cand and _is_trusted_venv_path(venv_cand):
         import glob as _glob
-        for _pat in ('lib/python*/site-packages', 'Lib/site-packages'):
-            for sp in _glob.glob(os.path.join(venv_cand, _pat)):
-                if sp not in sys.path:
+        posix_lib = os.path.join(venv_cand, "lib")
+        win_lib = os.path.join(venv_cand, "Lib")
+        if os.path.lexists(posix_lib) and _is_trusted_venv_path(posix_lib):
+            for sp in _glob.glob(os.path.join(posix_lib, "python*", "site-packages")):
+                parent_py = os.path.dirname(sp)
+                if _is_trusted_venv_path(parent_py) and _is_trusted_venv_path(sp) and sp not in sys.path:
                     sys.path.append(sp)
+        if os.path.lexists(win_lib) and _is_trusted_venv_path(win_lib):
+            win_sp = os.path.join(win_lib, "site-packages")
+            if os.path.lexists(win_sp) and _is_trusted_venv_path(win_sp) and win_sp not in sys.path:
+                sys.path.append(win_sp)
     try:
         import warnings
         with warnings.catch_warnings():
@@ -356,20 +385,46 @@ def _perf_log_enabled():
 
 
 def _snapshot_immutable_sigs(db_str, wal_path):
-    """Capture (db_sig, wal_sig) and fail closed if -wal is non-empty or unverifiable."""
+    """Capture (db_sig, wal_sig) from a single verified regular-file descriptor and fail closed if -wal is non-empty."""
+    import stat as _stat
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
-        db_st = os.stat(db_str)
+        if os.name == "nt" and (getattr(os.lstat(db_str), "st_file_attributes", 0) & 0x400):
+            raise OSError("database path is a reparse point")
+        fd = os.open(db_str, flags)
+        try:
+            db_st = os.fstat(fd)
+            if not _stat.S_ISREG(db_st.st_mode):
+                raise OSError("database path is not a regular file")
+            hdr_chg = os.read(fd, 40)[24:40]
+        finally:
+            os.close(fd)
     except OSError as exc:
         raise sqlite3.OperationalError(f"unable to stat database file: {exc}") from exc
-    db_sig = (db_st.st_ino, db_st.st_size, getattr(db_st, "st_mtime_ns", int(db_st.st_mtime * 1e9)))
+    db_sig = (
+        db_st.st_ino,
+        db_st.st_size,
+        getattr(db_st, "st_mtime_ns", int(db_st.st_mtime * 1e9)),
+        getattr(db_st, "st_ctime_ns", int(db_st.st_ctime * 1e9)),
+        hdr_chg,
+    )
     try:
-        wal_st = os.stat(wal_path)
+        wal_st = os.lstat(wal_path)
     except FileNotFoundError:
         return db_sig, ("absent", 0, 0)
     except OSError as exc:
         raise sqlite3.OperationalError(
             f"FTS_WAL_UNCHECKPOINTED: 检测到状态未知的 -wal ({exc}) 且只读环境无法挂载共享内存，拒绝返回可能过期的 ?immutable=1 主库快照"
         ) from exc
+    if not _stat.S_ISREG(wal_st.st_mode) or (os.name == "nt" and (getattr(wal_st, "st_file_attributes", 0) & 0x400)):
+        raise sqlite3.OperationalError(
+            "FTS_WAL_UNCHECKPOINTED: 检测到非常规 -wal 节点且只读环境无法挂载共享内存，拒绝返回可能过期的 ?immutable=1 主库快照"
+        )
     if wal_st.st_size != 0:
         raise sqlite3.OperationalError(
             "FTS_WAL_UNCHECKPOINTED: 检测到非空 -wal 且只读环境无法挂载共享内存，拒绝返回可能过期的 ?immutable=1 主库快照；"
@@ -460,7 +515,7 @@ def _connect_readonly_db(db_path, timeout=2.0):
     until the first statement runs. Probing PRAGMA schema_version eagerly forces any read-only mount /
     0555 directory OperationalError to surface here so we can fall back cleanly to ?immutable=1.
     """
-    resolved_db = Path(db_path).resolve()
+    resolved_db = Path(os.path.expanduser(str(db_path))).resolve()
     uri_base = resolved_db.as_uri()
     busy_ms = max(1, int(float(timeout) * 1000))
     resolved_str = str(resolved_db)
@@ -2294,7 +2349,7 @@ def _looks_like_fs_path(trimmed, allow_root_mount):
             and re.search(r"[A-Z]", seg)
             and re.search(r"[a-z]", seg)
             and re.search(r"[0-9]", seg)
-            and not re.match(r"^[A-Z][a-z]+[A-Za-z]*[0-9]{1,4}$", seg, flags=re.ASCII)
+            and not re.match(r"^[A-Z][a-z][A-Za-z]*[0-9]{1,4}$", seg, flags=re.ASCII)
         ):
             return False
     return True
@@ -2317,13 +2372,6 @@ def _looks_like_placeholder_or_path(val, allow_root_mount=False):
     return False
 
 
-def _replace_auth_header(m):
-    prefix, secret = m.group(1), m.group(2)
-    if _looks_like_placeholder_or_path(secret, False):
-        return None
-    return f"{prefix}[SECRET_REDACTED:auth_header]"
-
-
 def _replace_url_creds(m):
     prefix, secret, suffix = m.group(1), m.group(2), m.group(3)
     if _looks_like_placeholder_or_path(secret, False):
@@ -2331,35 +2379,226 @@ def _replace_url_creds(m):
     return f"{prefix}[SECRET_REDACTED:url_password]{suffix}"
 
 
-def _replace_kv_secret(m):
-    lead = m.group(1)
-    prefix = m.group(2)
-    dq = m.group(4)
-    dq_val = m.group(5)
-    sq = m.group(6)
-    sq_val = m.group(7)
-    bare_val = m.group(8)
-    quote = dq or sq or ""
-    secret = dq_val if dq else (sq_val if sq else bare_val)
-    if _looks_like_placeholder_or_path(secret, True):
+_HWS_CHARS = r" \t\f\v\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\ufeff"
+_HWS_CLASS = f"[{_HWS_CHARS}]"
+_HWS_LEAD_RE = re.compile(rf"^{_HWS_CLASS}", re.ASCII)
+_KV_AFTER_DELIM = rf"(?:{_HWS_CLASS}*\r?\n{_HWS_CLASS}+|{_HWS_CLASS}*)"
+_CHILD_KEY_GUARD = rf"(?![A-Za-z0-9_.-]+{_HWS_CLASS}*:(?:{_HWS_CLASS}|\r|\n|$))"
+_SECRET_KEY_UNION = r"api[_-]?key|secret[_-]?access[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|passphrase|passwd|password|pass|pwd|token|secret"
+_AUTH_PREFIX_RE = re.compile(
+    rf"((?:Proxy-)?Authorization(?:\\{{0,4}}[\"'])?{_HWS_CLASS}*[:=]{_KV_AFTER_DELIM})",
+    re.I | re.ASCII,
+)
+_AUTH_QUOTED_INNER_RE = re.compile(rf"^((?:Bearer|token|Basic){_HWS_CLASS}+)([^\r\n]+)$", re.I | re.ASCII)
+_AUTH_SCHEME_AT_RE = re.compile(rf"(?:Bearer|token|Basic){_HWS_CLASS}+", re.I | re.ASCII)
+_AUTH_BARE_AT_RE = re.compile(rf"[^\s\u2028\u2029'\"`<>\\}},;{_HWS_CHARS}]{{8,}}", re.ASCII)
+_KV_PREFIX_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-])([_-]*)((?:[A-Za-z0-9]+[_-]+)*({_SECRET_KEY_UNION})(?:\\{{0,4}}[\"'])?{_HWS_CLASS}*[=:]{_KV_AFTER_DELIM})",
+    re.I | re.ASCII,
+)
+_KV_COLON_AFTER_AT_RE = re.compile(rf"{_HWS_CLASS}*:", re.ASCII)
+_KV_BARE_AT_RE = re.compile(rf"{_CHILD_KEY_GUARD}([^\s\u2028\u2029\"'`,;<>}}{{()[\]\\{_HWS_CHARS}]{{8,}})", re.ASCII)
+_AMBIGUOUS_BARE_PREFIX_RE = re.compile(
+    rf"^(?:token|pass|pwd|secret)(?:\\{{0,4}}[\"'])?{_HWS_CLASS}*[=:]{_KV_AFTER_DELIM}$",
+    re.I | re.ASCII,
+)
+_YAML_SECRET_HEADER_RE = re.compile(
+    rf"^([ \t]*)(-[ \t]+)?[\"']?(?:[A-Za-z0-9]+[_-]+)*({_SECRET_KEY_UNION}|(?:Proxy-)?Authorization)[\"']?{_HWS_CLASS}*:{_HWS_CLASS}*(?:([|>](?:[-+][1-9]?|[1-9][-+]?)?){_HWS_CLASS}*(?:#.*)?|(#.*)?)$",
+    re.I | re.ASCII,
+)
+_HWS_SINGLE_RE = re.compile(rf"^{_HWS_CLASS}$", re.ASCII)
+_YAML_PLAIN_INLINE_KEY_RE = re.compile(
+    rf"^([ \t]*)(-[ \t]+)?([\"']?(?:[A-Za-z0-9]+[_-]+)*({_SECRET_KEY_UNION}|(?:Proxy-)?Authorization)[\"']?{_HWS_CLASS}*:{_HWS_CLASS}+)([^|>'\"" + r"\[{#\s][^\r\n]*)$",
+    re.I | re.ASCII,
+)
+
+
+def _strip_yaml_inline_comment(raw_val):
+    for p in range(1, len(raw_val)):
+        if raw_val[p] == "#" and _HWS_SINGLE_RE.match(raw_val[p - 1]):
+            return raw_val[:p].strip(_PEM_WHITESPACE)
+    return raw_val.strip(_PEM_WHITESPACE)
+_YAML_MAPPING_OR_SEQ_LINE_RE = re.compile(
+    rf"^(?:-[ \t]+|[\"']?[A-Za-z0-9_.-]+[\"']?{_HWS_CLASS}*:(?:{_HWS_CLASS}|$)|[{{\[#])",
+    re.ASCII,
+)
+
+
+_DQ_STOP_RE = re.compile(r'[\\"\r\n]')
+_SQ_STOP_RE = re.compile(r"[\\'\r\n]")
+_BS_RUN_RE = re.compile(r"\\+")
+
+
+def _scan_quoted_value(src, pos, fail_until):
+    n = len(src)
+    if pos < 0 or pos >= n or (pos > 0 and src[pos - 1] == "\\"):
         return None
-    if not quote:
-        src = m.string
-        end_pos = m.end()
-        next_ch = src[end_pos] if end_pos < len(src) else ""
-        if next_ch in ("(", "["):
+    k = 0
+    while k <= 8 and pos + k < n and src[pos + k] == "\\":
+        k += 1
+    if k > 8 or pos + k >= n:
+        return None
+    q = src[pos + k]
+    if q not in ('"', "'"):
+        return None
+    memo_key = (k, q)
+    if fail_until.get(memo_key, -1) > pos:
+        return None
+    open_quote = src[pos:pos + k + 1]
+    step = 2 * (k + 1)
+    stop_re = _DQ_STOP_RE if q == '"' else _SQ_STOP_RE
+    idx = pos + k + 1
+    while idx < n:
+        sm = stop_re.search(src, idx)
+        if not sm:
+            fail_until[memo_key] = n
             return None
-        if re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$", secret, flags=re.ASCII) and not re.search(r"\d", secret):
+        idx = sm.start()
+        ch = src[idx]
+        if ch in ("\r", "\n"):
+            fail_until[memo_key] = idx
             return None
-        if re.match(r"^[a-z]+(?:_[a-z]+)+$", secret, flags=re.ASCII):
-            return None
-        if (
-            re.match(r"^(?:token|pass|pwd|secret)[\"']?\s*[=:]\s*$", prefix, flags=re.I | re.ASCII)
-            and re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", secret, flags=re.ASCII)
-            and not re.search(r"\d", secret)
-        ):
-            return None
-    return f"{lead}{prefix}{quote}[SECRET_REDACTED:kv_secret]{quote}" if quote else f"{lead}{prefix}[SECRET_REDACTED:kv_secret]"
+        if ch == "\\":
+            bm = _BS_RUN_RE.match(src, idx)
+            m = bm.end() if bm else idx + 1
+            run = m - idx
+            if m >= n or src[m] in ("\r", "\n"):
+                fail_until[memo_key] = m
+                return None
+            if src[m] == q:
+                if k == 0:
+                    if run % 2 == 0:
+                        return open_quote, src[pos + 1:m], m + 1
+                    idx = m + 1
+                    continue
+                rem = run % step
+                if rem == k:
+                    return open_quote, src[pos + k + 1:m - k], m + 1
+                if rem >= 2 * k:
+                    idx = m + 1
+                    continue
+                fail_until[memo_key] = m
+                return None
+            idx = m + 1
+            continue
+        if k == 0:
+            return q, src[pos + 1:idx], idx + 1
+        fail_until[memo_key] = idx
+        return None
+    fail_until[memo_key] = n
+    return None
+
+
+def _apply_auth_header_rule(src):
+    if "authorization" not in src.lower():
+        return src, 0
+    fail_until = {}
+    parts = []
+    last_emit = 0
+    hits = 0
+    pos_search = 0
+    while True:
+        m = _AUTH_PREFIX_RE.search(src, pos_search)
+        if not m:
+            break
+        match_start = m.start()
+        key_part = m.group(1)
+        pos = m.end()
+        replacement = None
+        match_end = -1
+
+        q_whole = _scan_quoted_value(src, pos, fail_until)
+        if q_whole is not None:
+            q_str, q_val, q_end = q_whole
+            im = _AUTH_QUOTED_INNER_RE.match(q_val)
+            if im and not _HWS_LEAD_RE.match(im.group(2)) and len(im.group(2)) >= 8 and not _looks_like_placeholder_or_path(im.group(2), False):
+                replacement = f"{key_part}{q_str}{im.group(1)}[SECRET_REDACTED:auth_header]{q_str}"
+                match_end = q_end
+        if replacement is None:
+            sm = _AUTH_SCHEME_AT_RE.match(src, pos)
+            if sm:
+                scheme = sm.group(0)
+                after_scheme = sm.end()
+                q_tok = _scan_quoted_value(src, after_scheme, fail_until)
+                if q_tok is not None:
+                    q_str, q_val, q_end = q_tok
+                    if not _HWS_LEAD_RE.match(q_val) and len(q_val) >= 8 and not _looks_like_placeholder_or_path(q_val, False):
+                        replacement = f"{key_part}{scheme}{q_str}[SECRET_REDACTED:auth_header]{q_str}"
+                        match_end = q_end
+                else:
+                    bm = _AUTH_BARE_AT_RE.match(src, after_scheme)
+                    if bm and not _looks_like_placeholder_or_path(bm.group(0), False):
+                        replacement = f"{key_part}{scheme}[SECRET_REDACTED:auth_header]"
+                        match_end = bm.end()
+        if replacement is not None and replacement != src[match_start:match_end]:
+            parts.append(src[last_emit:match_start])
+            parts.append(replacement)
+            last_emit = match_end
+            pos_search = match_end
+            hits += 1
+        else:
+            pos_search = pos if pos > match_start else match_start + 1
+    if hits == 0:
+        return src, 0
+    parts.append(src[last_emit:])
+    return "".join(parts), hits
+
+
+def _apply_kv_secret_rule(src):
+    fail_until = {}
+    parts = []
+    last_emit = 0
+    hits = 0
+    pos_search = 0
+    n = len(src)
+    while True:
+        m = _KV_PREFIX_RE.search(src, pos_search)
+        if not m:
+            break
+        match_start = m.start()
+        lead = m.group(1)
+        prefix = m.group(2)
+        pos = m.end()
+        replacement = None
+        match_end = -1
+
+        q_tok = _scan_quoted_value(src, pos, fail_until)
+        if q_tok is not None:
+            q_str, q_val, q_end = q_tok
+            if not _KV_COLON_AFTER_AT_RE.match(src, q_end) and len(q_val) >= 6 and not _looks_like_placeholder_or_path(q_val, True):
+                replacement = f"{lead}{prefix}{q_str}[SECRET_REDACTED:kv_secret]{q_str}"
+                match_end = q_end
+        else:
+            bm = _KV_BARE_AT_RE.match(src, pos)
+            if bm:
+                secret = bm.group(1)
+                cand_end = bm.end()
+                next_ch = src[cand_end] if cand_end < n else ""
+                is_code_expr = (
+                    next_ch in ("(", "[")
+                    or (bool(re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$", secret, flags=re.ASCII)) and not bool(re.search(r"\d", secret)))
+                    or bool(re.match(r"^[a-z]+(?:_[a-z]+)+$", secret, flags=re.ASCII))
+                    or (
+                        bool(_AMBIGUOUS_BARE_PREFIX_RE.match(prefix))
+                        and bool(re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", secret, flags=re.ASCII))
+                        and not bool(re.search(r"\d", secret))
+                    )
+                )
+                if not is_code_expr and not _looks_like_placeholder_or_path(secret, True):
+                    replacement = f"{lead}{prefix}[SECRET_REDACTED:kv_secret]"
+                    match_end = cand_end
+        if replacement is not None and replacement != src[match_start:match_end]:
+            parts.append(src[last_emit:match_start])
+            parts.append(replacement)
+            last_emit = match_end
+            pos_search = match_end
+            hits += 1
+        else:
+            pos_search = pos if pos > match_start else match_start + 1
+    if hits == 0:
+        return src, 0
+    parts.append(src[last_emit:])
+    return "".join(parts), hits
 
 
 _SINGLE_LINE_REDACT_RULES = (
@@ -2372,23 +2611,163 @@ _SINGLE_LINE_REDACT_RULES = (
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:slack_token]"),
     ("telegram_bot_token", re.compile(r"\b\d{8,11}:AA[0-9A-Za-z_-]{33}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:telegram_bot_token]"),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", re.ASCII), lambda _m: "[SECRET_REDACTED:jwt]"),
-    ("auth_header", re.compile(r"""((?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|token|Basic)\s+)([^\s'"`<>\\},;]{8,})""", re.I), _replace_auth_header),
-    ("url_credentials", re.compile(r"""((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ftp)://[^/\s:@]{1,64}:)([^/\s@]{6,})(@)""", re.I), _replace_url_creds),
-    (
-        "kv_secret",
-        re.compile(
-            r"""(?<![A-Za-z0-9_-])([_-]*)((?:[A-Za-z0-9]+[_-]+)*(api[_-]?key|secret[_-]?access[_-]?key|(?:access|auth|refresh|bearer)[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|passphrase|passwd|password|pass|pwd|token|secret)["']?\s*[=:]\s*)(?:(")((?:\\.|[^"\\\r\n]){6,})"|(')((?:\\.|[^'\\\r\n]){6,})'|([^\s"'`,;<>}{()[\]\\]{8,}))""",
-            re.I,
-        ),
-        _replace_kv_secret,
-    ),
+    ("auth_header", None, _apply_auth_header_rule),
+    ("url_credentials", re.compile(r"""((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp|ftp)://[^/\s:@]{1,64}:)([^/\s@]{6,})(@)""", re.I | re.ASCII), _replace_url_creds),
+    ("kv_secret", None, _apply_kv_secret_rule),
 )
 
 
-def _redact_single_line_secrets(out):
+def _mask_yaml_multiline_secrets(text):
+    if "\n" not in text:
+        return text, 0, []
+    raw_lines = text.split("\n")
+    n = len(raw_lines)
+    crs = ["\r" if ln.endswith("\r") else "" for ln in raw_lines]
+    lines = [ln[:-1] if crs[k] else ln for k, ln in enumerate(raw_lines)]
     count = 0
     rules = []
+    i = 0
+    while i < n:
+        hm = _YAML_SECRET_HEADER_RE.match(lines[i])
+        if hm:
+            seq_base_ind = len(hm.group(1))
+            key_ind = seq_base_ind + (len(hm.group(2)) if hm.group(2) else 0)
+            is_auth = hm.group(3).lower().endswith("authorization")
+            rid = "auth_header" if is_auth else "kv_secret"
+            marker = f"[SECRET_REDACTED:{rid}]"
+            block_ind = hm.group(4)
+            if block_ind:
+                j = i + 1
+                redacted_any = False
+                _dig_m = re.search(r"[1-9]", block_ind)
+                scalar_ind = (key_ind + int(_dig_m.group(0))) if _dig_m else -1
+                while j < n:
+                    lj = lines[j]
+                    tj = lj.strip(_PEM_WHITESPACE)
+                    if not tj:
+                        j += 1
+                        continue
+                    ind_m = re.match(r"^[ \t]*", lj)
+                    ind_str = ind_m.group(0) if ind_m else ""
+                    ind_len = len(ind_str)
+                    if ind_len <= seq_base_ind:
+                        break
+                    if scalar_ind == -1:
+                        if ind_len < key_ind or (ind_len == key_ind and _YAML_MAPPING_OR_SEQ_LINE_RE.match(tj)):
+                            break
+                        scalar_ind = ind_len
+                    elif ind_len < scalar_ind:
+                        break
+                    if not _looks_like_placeholder_or_path(tj, not is_auth):
+                        lines[j] = f"{ind_str}{marker}"
+                        redacted_any = True
+                    j += 1
+                if redacted_any:
+                    count += 1
+                    if rid not in rules:
+                        rules.append(rid)
+                i = j
+                continue
+            first_idx = i + 1
+            while first_idx < n and not lines[first_idx].strip(_PEM_WHITESPACE):
+                first_idx += 1
+            if first_idx < n:
+                l1 = lines[first_idx]
+                t1 = l1.strip(_PEM_WHITESPACE)
+                ind1_m = re.match(r"^[ \t]*", l1)
+                ind1 = ind1_m.group(0) if ind1_m else ""
+                if t1 and len(ind1) > key_ind and not _YAML_MAPPING_OR_SEQ_LINE_RE.match(t1):
+                    j = first_idx + 1
+                    redacted_cont = False
+                    had_leading_blank = first_idx > i + 1
+                    while j < n:
+                        lj = lines[j]
+                        tj = lj.strip(_PEM_WHITESPACE)
+                        if not tj:
+                            j += 1
+                            continue
+                        indj_m = re.match(r"^[ \t]*", lj)
+                        indj = indj_m.group(0) if indj_m else ""
+                        if len(indj) <= key_ind or _YAML_MAPPING_OR_SEQ_LINE_RE.match(tj):
+                            break
+                        if not _looks_like_placeholder_or_path(tj, not is_auth):
+                            lines[j] = f"{indj}{marker}"
+                            redacted_cont = True
+                        j += 1
+                    if redacted_cont or had_leading_blank:
+                        counted_here = False
+                        if (had_leading_blank or len(t1) < 8) and not _looks_like_placeholder_or_path(t1, not is_auth):
+                            lines[first_idx] = f"{ind1}{marker}"
+                            count += 1
+                            counted_here = True
+                        if redacted_cont or counted_here:
+                            if rid not in rules:
+                                rules.append(rid)
+                            i = j
+                            continue
+            i += 1
+            continue
+        im = _YAML_PLAIN_INLINE_KEY_RE.match(lines[i])
+        if im and i + 1 < n:
+            seq_base_ind = len(im.group(1))
+            key_ind = seq_base_ind + (len(im.group(2)) if im.group(2) else 0)
+            is_auth = im.group(4).lower().endswith("authorization")
+            rid = "auth_header" if is_auth else "kv_secret"
+            marker = f"[SECRET_REDACTED:{rid}]"
+            first_val = _strip_yaml_inline_comment(im.group(5))
+            first_cont = i + 1
+            while first_cont < n and not lines[first_cont].strip(_PEM_WHITESPACE):
+                first_cont += 1
+            if first_val and first_cont < n:
+                l1 = lines[first_cont]
+                t1 = l1.strip(_PEM_WHITESPACE)
+                ind1_m = re.match(r"^[ \t]*", l1)
+                ind1 = ind1_m.group(0) if ind1_m else ""
+                if t1 and len(ind1) > key_ind and not _YAML_MAPPING_OR_SEQ_LINE_RE.match(t1):
+                    j = first_cont
+                    redacted_cont = False
+                    while j < n:
+                        lj = lines[j]
+                        tj = lj.strip(_PEM_WHITESPACE)
+                        if not tj:
+                            j += 1
+                            continue
+                        indj_m = re.match(r"^[ \t]*", lj)
+                        indj = indj_m.group(0) if indj_m else ""
+                        if len(indj) <= key_ind or _YAML_MAPPING_OR_SEQ_LINE_RE.match(tj):
+                            break
+                        if not _looks_like_placeholder_or_path(tj, not is_auth):
+                            lines[j] = f"{indj}{marker}"
+                            redacted_cont = True
+                        j += 1
+                    if redacted_cont:
+                        if not _looks_like_placeholder_or_path(first_val, not is_auth):
+                            auth_sch = re.match(r"^((?:Bearer|token|Basic)\s+)", first_val, re.I) if is_auth else None
+                            sch_txt = auth_sch.group(1) if auth_sch else ""
+                            lines[i] = f"{im.group(1)}{im.group(2) or ''}{im.group(3)}{sch_txt}{marker}"
+                            count += 1
+                        if rid not in rules:
+                            rules.append(rid)
+                        i = j
+                        continue
+        i += 1
+    if count == 0 and not rules and all(lines[k] + crs[k] == raw_lines[k] for k in range(n)):
+        return text, 0, []
+    return "\n".join(lines[k] + crs[k] for k in range(n)), count, rules
+
+
+def _redact_single_line_secrets(out):
+    out, ym_count, ym_rules = _mask_yaml_multiline_secrets(out)
+    count = ym_count
+    rules = list(ym_rules)
     for rule_id, rx, repl_fn in _SINGLE_LINE_REDACT_RULES:
+        if rx is None:
+            out, hit_this = repl_fn(out)
+            if hit_this > 0:
+                count += hit_this
+                if rule_id not in rules:
+                    rules.append(rule_id)
+            continue
         hit_this = 0
 
         def _sub(m, _fn=repl_fn):

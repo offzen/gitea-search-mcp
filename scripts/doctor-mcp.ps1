@@ -22,9 +22,48 @@ function Expand-HomePath([string]$Raw) {
   if ($Raw.StartsWith('~\') -or $Raw.StartsWith('~/')) { return Join-Path $h $Raw.Substring(2) }
   return $Raw
 }
+function Test-TrustedRepoVenv([string]$Root) {
+  $v = Join-Path $Root '.venv'
+  $it = Get-Item -LiteralPath $v -Force -ErrorAction SilentlyContinue
+  if (-not $it -or (-not $it.PSIsContainer) -or ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return '' }
+  try {
+    $hasSub = $false
+    foreach ($sub in @('Scripts', 'Lib')) {
+      $sp = Join-Path $v $sub
+      $sIt = Get-Item -LiteralPath $sp -Force -ErrorAction SilentlyContinue
+      if ($null -ne $sIt) {
+        if (($sIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $sIt.PSIsContainer)) { return '' }
+        $hasSub = $true
+        if ($sub -eq 'Lib') {
+          $sitePkg = Join-Path $sp 'site-packages'
+          $spIt = Get-Item -LiteralPath $sitePkg -Force -ErrorAction SilentlyContinue
+          if ($null -ne $spIt -and (($spIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $spIt.PSIsContainer))) { return '' }
+        }
+      }
+    }
+    if (-not $hasSub) { return '' }
+    return $v
+  } catch { return '' }
+}
 function Resolve-GtsCli([string]$Root) {
   if ($env:GITEA_SEARCH_CLI) { return (Expand-HomePath $env:GITEA_SEARCH_CLI) }
   if ($env:GTS_BIN) { return (Expand-HomePath $env:GTS_BIN) }
+  if ($env:GITQ_BIN) { return (Expand-HomePath $env:GITQ_BIN) }
+  $hasExpCli = [bool]($env:GITEA_SEARCH_CLI -or $env:GTS_BIN -or $env:GITQ_BIN)
+  $hasExpVenv = (Test-Path Env:GITEA_VENV_PATH) -or (Test-Path Env:GITQ_VENV_PATH)
+  if (-not $hasExpCli -and -not $hasExpVenv) {
+    $venv = Test-TrustedRepoVenv $Root
+    if ($venv) {
+      $venvGts = Join-Path $venv 'Scripts\gts.exe'
+      $venvPy = Join-Path $venv 'Scripts\python.exe'
+      $pyIt = Get-Item -LiteralPath $venvPy -Force -ErrorAction SilentlyContinue
+      $pyOk = ($null -eq $pyIt) -or ((-not ($pyIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) -and (-not $pyIt.PSIsContainer))
+      if ($pyOk -and (Test-Path -LiteralPath $venvGts -PathType Leaf)) {
+        $gIt = Get-Item -LiteralPath $venvGts -Force
+        if (-not ($gIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $venvGts }
+      }
+    }
+  }
   $cmd = Get-Command gts -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source -and ($cmd.Source -match '\.(exe|com|cmd|bat)$')) { return $cmd.Source }
   $cands = @(
@@ -50,7 +89,13 @@ function Resolve-GtsCli([string]$Root) {
   }
   return ''
 }
+$hasExpCli = [bool]($env:GITEA_SEARCH_CLI -or $env:GTS_BIN -or $env:GITQ_BIN)
+$hasExpVenv = (Test-Path Env:GITEA_VENV_PATH) -or (Test-Path Env:GITQ_VENV_PATH)
 $gts = Resolve-GtsCli $RootDir
+$autoVenv = Test-TrustedRepoVenv $RootDir
+if (-not $hasExpCli -and -not $hasExpVenv -and $autoVenv) {
+  $env:GITEA_VENV_PATH = $autoVenv
+}
 if ($gts) {
   $env:GITEA_SEARCH_CLI = $gts
   $env:GTS_BIN = $gts
@@ -87,16 +132,36 @@ for _s in (sys.stdout, sys.stderr):
             pass
 db_path = pathlib.Path(os.path.expanduser(sys.argv[1])).resolve()
 def _snap_sigs(db_p, wal_p):
-    st_db = os.stat(db_p)
-    db_sig = (st_db.st_ino, st_db.st_size, getattr(st_db, 'st_mtime_ns', int(st_db.st_mtime * 1e9)))
+    import stat as _st
+    fl = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
     try:
-        st_w = os.stat(wal_p)
+        if os.name == 'nt' and (getattr(os.lstat(str(db_p)), 'st_file_attributes', 0) & 0x400):
+            raise OSError('database path is a reparse point')
+        fd = os.open(str(db_p), fl)
+        try:
+            st_db = os.fstat(fd)
+            if not _st.S_ISREG(st_db.st_mode):
+                raise OSError('database path is not a regular file')
+            hdr_chg = os.read(fd, 40)[24:40]
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise sqlite3.OperationalError(f'unable to stat database file: {exc}') from exc
+    db_sig = (
+        st_db.st_ino,
+        st_db.st_size,
+        getattr(st_db, 'st_mtime_ns', int(st_db.st_mtime * 1e9)),
+        getattr(st_db, 'st_ctime_ns', int(st_db.st_ctime * 1e9)),
+        hdr_chg,
+    )
+    try:
+        st_w = os.lstat(wal_p)
     except FileNotFoundError:
         return db_sig, ('absent', 0, 0)
     except OSError as exc:
         raise sqlite3.OperationalError(f'FTS_WAL_UNCHECKPOINTED: unverifiable -wal ({exc})') from exc
-    if st_w.st_size != 0:
-        raise sqlite3.OperationalError('FTS_WAL_UNCHECKPOINTED: non-empty -wal on read-only mount without -shm')
+    if not _st.S_ISREG(st_w.st_mode) or (os.name == 'nt' and (getattr(st_w, 'st_file_attributes', 0) & 0x400)) or st_w.st_size != 0:
+        raise sqlite3.OperationalError('FTS_WAL_UNCHECKPOINTED: non-empty or non-regular -wal on read-only mount without -shm')
     return db_sig, ('empty', st_w.st_ino, getattr(st_w, 'st_mtime_ns', int(st_w.st_mtime * 1e9)))
 class _ImmCur:
     def __init__(self, cur, v):

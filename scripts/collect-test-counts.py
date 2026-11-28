@@ -125,8 +125,24 @@ def node_counts() -> tuple[dict[str, int], str, bool]:
             print(line.strip())
     if result.returncode != 0:
         print("NODE_FAILED_SUMMARY:", file=sys.stderr)
-        not_ok = [line for line in output.splitlines() if "not ok " in line or "error:" in line or "location:" in line]
-        for line in (not_ok[:30] or output.splitlines()[-25:]):
+        all_lines = output.splitlines()
+        not_ok: list[str] = []
+        idx = 0
+        while idx < len(all_lines) and len(not_ok) < 60:
+            line = all_lines[idx]
+            if line.lstrip().startswith("not ok "):
+                not_ok.append(line)
+                sub = idx + 1
+                while sub < len(all_lines) and (all_lines[sub].startswith("  ") or not all_lines[sub].strip()):
+                    not_ok.append(all_lines[sub])
+                    if all_lines[sub].strip() == "...":
+                        sub += 1
+                        break
+                    sub += 1
+                idx = sub
+                continue
+            idx += 1
+        for line in (not_ok[:60] or all_lines[-25:]):
             print("  " + line[:300], file=sys.stderr)
     return counts, reporter, result.returncode == 0 and counts["fail"] == 0
 

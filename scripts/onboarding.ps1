@@ -30,9 +30,48 @@ function Invoke-NativeStdout([string]$Exe, [string[]]$CliArgs) {
     $ErrorActionPreference = $prevEap
   }
 }
+function Test-TrustedRepoVenv([string]$Root) {
+  $v = Join-Path $Root '.venv'
+  $it = Get-Item -LiteralPath $v -Force -ErrorAction SilentlyContinue
+  if (-not $it -or (-not $it.PSIsContainer) -or ($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return '' }
+  try {
+    $hasSub = $false
+    foreach ($sub in @('Scripts', 'Lib')) {
+      $sp = Join-Path $v $sub
+      $sIt = Get-Item -LiteralPath $sp -Force -ErrorAction SilentlyContinue
+      if ($null -ne $sIt) {
+        if (($sIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $sIt.PSIsContainer)) { return '' }
+        $hasSub = $true
+        if ($sub -eq 'Lib') {
+          $sitePkg = Join-Path $sp 'site-packages'
+          $spIt = Get-Item -LiteralPath $sitePkg -Force -ErrorAction SilentlyContinue
+          if ($null -ne $spIt -and (($spIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or (-not $spIt.PSIsContainer))) { return '' }
+        }
+      }
+    }
+    if (-not $hasSub) { return '' }
+    return $v
+  } catch { return '' }
+}
 function Resolve-GtsCli([string]$Root) {
   if ($env:GITEA_SEARCH_CLI) { return (Expand-HomePath $env:GITEA_SEARCH_CLI) }
   if ($env:GTS_BIN) { return (Expand-HomePath $env:GTS_BIN) }
+  if ($env:GITQ_BIN) { return (Expand-HomePath $env:GITQ_BIN) }
+  $hasExpCli = [bool]($env:GITEA_SEARCH_CLI -or $env:GTS_BIN -or $env:GITQ_BIN)
+  $hasExpVenv = (Test-Path Env:GITEA_VENV_PATH) -or (Test-Path Env:GITQ_VENV_PATH)
+  if (-not $hasExpCli -and -not $hasExpVenv) {
+    $venv = Test-TrustedRepoVenv $Root
+    if ($venv) {
+      $venvGts = Join-Path $venv 'Scripts\gts.exe'
+      $venvPy = Join-Path $venv 'Scripts\python.exe'
+      $pyIt = Get-Item -LiteralPath $venvPy -Force -ErrorAction SilentlyContinue
+      $pyOk = ($null -eq $pyIt) -or ((-not ($pyIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) -and (-not $pyIt.PSIsContainer))
+      if ($pyOk -and (Test-Path -LiteralPath $venvGts -PathType Leaf)) {
+        $gIt = Get-Item -LiteralPath $venvGts -Force
+        if (-not ($gIt.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return $venvGts }
+      }
+    }
+  }
   $cmd = Get-Command gts -ErrorAction SilentlyContinue
   if ($cmd -and $cmd.Source -and ($cmd.Source -match '\.(exe|com|cmd|bat)$')) { return $cmd.Source }
   $cands = @(
@@ -58,7 +97,13 @@ function Resolve-GtsCli([string]$Root) {
   }
   return ''
 }
+$hasExpCli = [bool]($env:GITEA_SEARCH_CLI -or $env:GTS_BIN -or $env:GITQ_BIN)
+$hasExpVenv = (Test-Path Env:GITEA_VENV_PATH) -or (Test-Path Env:GITQ_VENV_PATH)
 $gts = Resolve-GtsCli $RootDir
+$autoVenv = Test-TrustedRepoVenv $RootDir
+if (-not $hasExpCli -and -not $hasExpVenv -and $autoVenv) {
+  $env:GITEA_VENV_PATH = $autoVenv
+}
 if (-not $gts -or -not (Test-Path -LiteralPath $gts -PathType Leaf) -or ($gts -notmatch '\.(exe|com|cmd|bat)$')) {
   Write-Error "FAIL: Windows executable gts.exe was not found (resolved='$gts'). Run scripts\setup-windows.ps1 first or set GITEA_SEARCH_CLI to gts.exe."
   exit 1

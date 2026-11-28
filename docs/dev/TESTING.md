@@ -6,7 +6,7 @@
 
 | 层级 | 触发时机 | 标准入口 | 核心目标 |
 |---|---|---|---|
-| **L1 静态分析与卫生** | 每次提交 / PR | `npm run test:shellcheck`、`npm run test:invariants`、`npm run test:hygiene` | 拦截 Bash 引号/未定义变量/`SC2034`、22 项全仓同类结构不变量（`INV-01..INV-22`）、公开树敏感串与脏文件 |
+| **L1 静态分析与卫生** | 每次提交 / PR | `npm run test:shellcheck`、`npm run test:invariants`、`npm run test:hygiene` | 拦截 Bash 引号/未定义变量/`SC2034`、23 项全仓同类结构不变量（`INV-01..INV-23`）、公开树与未发布提交历史敏感串及脏文件 |
 | **L2 单元、契约、属性与故障注入** | 每次提交 / PR | `python3 scripts/collect-test-counts.py`（自动含 `test/property-*.test.*`） | 验证核心逻辑、MCP 契约、脱敏双端一致性、SQLite/Git/API 故障矩阵与 4 表不变式 |
 | **L3 最低依赖与多平台隔离 CI** | PR / 发版前 | U2 `gate2`（[linux-gate.sh](../../scripts/ci/linux-gate.sh)）+ GitHub `ci.yml`（含 `ubuntu:20.04` 原生 Git 2.25.1 / `jq 1.6` + `macos-latest`）+ `windows-ci.yml` | 验证真实最低依赖、跨 OS 路径/CRLF/文件锁与四格打包（`wheel` / `sdist` / `npm .tgz`） |
 | **L4 实机与隔离冒烟** | 改动涉及安装器/同步/索引/MCP 入口或发版前 | Linux 隔离冒烟（`probe-stdio.mjs` + `doctor-mcp.sh --verify`）+ Windows 实机全套与隔离桌面冒烟 | 验证真实 PE `gts.exe`、MCP stdio 握手、诊断脚本与现役数据零破坏 |
@@ -53,5 +53,5 @@ npm run test:mutate
 
 ## 变异测试与外部模型对抗审计准则
 
-- **变异测试（`npm run test:mutate`）**：针对 `lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs` 的关键守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。
+- **变异测试（`npm run test:mutate`）**：针对 `lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs` 与 `scripts/session-export-incremental.py` 共 10 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。
 - **对抗审计闭环规则**：使用不同模型做发版前审计时，不接受纯口头推断；每条高/中危结论都必须附带**最小可执行复现用例（红测）**，修复后直接合入 L2 测试套成为永久防线。

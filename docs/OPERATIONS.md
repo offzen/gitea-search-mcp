@@ -256,14 +256,19 @@ node scripts/audit-usage.mjs --dsh-home ~/.dsh --t3-dir ~/.t3/userdata/providers
 node scripts/audit-usage.mjs --audit-log ~/.local/state/gitea-search-mcp --json
 ```
 
-3. **在线可视化检索调试（独立伴生客户端）**：`gitea-search-mcp` 坚持纯 stdio MCP Server 边界，不内置 Web 面板或 HTTP 端口；如需在浏览器中做实时 `tools/call` JSON-RPC 报文调试、耗时观察或与向量栈做多路排名对比，可使用独立的零依赖只读 MCP 客户端伴生工具（如 `dsh-archive-viewer`）通过标准 stdio 挂载本服务：
+3. **在线可视化检索调试（独立伴生客户端）**：`gitea-search-mcp` 坚持纯 stdio MCP Server 边界，不内置 Web 面板或 HTTP 端口；如需在浏览器中做实时 `tools/call` JSON-RPC 报文调试、耗时观察或与向量栈做多路排名对比，可使用独立的零依赖只读 MCP 客户端伴生工具（如 `agent-archive-viewer`）通过标准 stdio 挂载本服务：
 
 ```bash
-HOST=127.0.0.1 PORT=3082 \
+# 方式 A：一键探测本地仓库（自动识别项目 .venv 与 gitea-search-v2 协议配置）并启动
+archive-viewer mcp link /path/to/gitea-search-mcp --mirror-root /path/to/git-mirror --owners my-org
+archive-viewer
+
+# 方式 B：纯环境变量零落盘启动
+HOST=127.0.0.1 PORT=3080 \
   MCP_CMD=node \
   MCP_ARGS_JSON='["/path/to/gitea-search-mcp/bin/mcp-server"]' \
-  MCP_PROFILE=gitea-search \
-  dsh-archive-viewer
+  MCP_PROFILE=gitea-search-v2 \
+  archive-viewer
 ```
 
 > 分工建议：**`gts-audit`** 负责离线历史维度的调用覆盖率、阶段分布与净省时估算；独立 Web Inspector 负责在线交互式的单次召回质量与原始 JSON-RPC 报文调试。

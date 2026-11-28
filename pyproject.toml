@@ -38,7 +38,7 @@ py-modules = ["gts_cli"]
 # bin/gts、lib/indexer.py 与 lib/config.py 随 wheel 一起发布，但**不能**装到 <prefix>/bin/gts ——
 # 那里是 [project.scripts] 生成的 gts 启动器，两者会互相覆盖。
 #
-# 实测踩坑（2026-10-28，Windows CI W5 与 ams2 复现）：
+# 实测踩坑（2026-10-28，Windows CI W5 与 Linux CI 复现）：
 #   旧写法 `"bin" = ["bin/gts"]` 的 data-files 基准是 sys.prefix，安装后写
 #   <venv>/bin/gts，正好盖掉 console_scripts 的启动器。后果是 gts --help 无限递归
 #   （启动器被替换成只有 8 行的 launcher，里面 `from gts_cli import main` 又回到

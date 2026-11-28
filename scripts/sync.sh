@@ -89,7 +89,7 @@ _parse_http_url_origin() {
   auth="${auth%%\?*}"
   auth="${auth%%#*}"
   hostport="${auth##*@}"
-  hostport=$(printf '%s' "$hostport" | tr 'A-Z' 'a-z')
+  hostport=$(printf '%s' "$hostport" | tr 'A-Z' 'a-z') || return 1
   [ -n "$hostport" ] || return 1
   if [ "$scheme" = "https" ]; then
     hostport="${hostport%:443}"
@@ -298,9 +298,9 @@ say() {
   fi
 }
 log() {
-  local _lf="${GITQ_LOG:-$ROOT/sync.log}" _ld
-  _ld=$(dirname "$_lf")
-  [ -d "$_ld" ] && [ -w "$_ld" ] || return 0
+  local _lf="${GITQ_LOG:-$ROOT/sync.log}" _ld=""
+  _ld=$(dirname "$_lf") || return 0
+  [ -n "$_ld" ] && [ -d "$_ld" ] && [ -w "$_ld" ] || return 0
   echo "$(date '+%F %T') [$HOST] $*" >> "$_lf"
 }
 export -f log
@@ -432,10 +432,12 @@ try_enum() {
   _fill_repos <<< "$got"
   ENUM_SOURCE=$label
   if [ "$label" = api ] || [ "$label" = ssh ]; then
-    local cache_dir tmp_cache
-    cache_dir=$(dirname "$CACHE_FILE")
-    mkdir -p "$cache_dir" 2>/dev/null || true
-    tmp_cache=$(mktemp "$cache_dir/.repos.cache.XXXXXX" 2>/dev/null || true)
+    local cache_dir="" tmp_cache=""
+    cache_dir=$(dirname "$CACHE_FILE") || cache_dir=""
+    if [ -n "$cache_dir" ]; then
+      mkdir -p "$cache_dir" 2>/dev/null || true
+      tmp_cache=$(mktemp "$cache_dir/.repos.cache.XXXXXX" 2>/dev/null || true)
+    fi
     if [ -n "$tmp_cache" ]; then
       if { echo "# gitea repos cache; owner=${OWNER}; api=${CACHE_SCOPE_API}; source=$label; at=$(date '+%F %T')"; printf '%s\n' "$got"; } \
         > "$tmp_cache" 2>/dev/null; then
@@ -464,11 +466,17 @@ resolve_repos() {
   done
   # 两路都不可达 → 先试缓存（救急），再退本地磁盘
   if try_enum list_from_cache cache; then
-    local age_h c_mtime
-    c_mtime=$(stat -c %Y "$CACHE_FILE" 2>/dev/null || stat -f %m "$CACHE_FILE" 2>/dev/null || echo 0)
-    age_h=$(awk -v m="$c_mtime" -v now="$(date +%s)" 'BEGIN{printf "%d",(now-m)/3600}' 2>/dev/null)
-    age_h=${age_h:-0}
-    if [ "$age_h" -gt "$CACHE_MAXAGE_H" ]; then
+    local age_h="" c_mtime="" now_s=""
+    c_mtime=$(stat -c %Y "$CACHE_FILE" 2>/dev/null || stat -f %m "$CACHE_FILE" 2>/dev/null) || c_mtime=""
+    now_s=$(date +%s 2>/dev/null) || now_s=""
+    if [[ "$c_mtime" =~ ^[0-9]+$ ]] && [[ "$now_s" =~ ^[0-9]+$ ]] && [ "$c_mtime" -gt 0 ]; then
+      age_h=$(awk -v m="$c_mtime" -v now="$now_s" 'BEGIN{printf "%d",(now-m)/3600}' 2>/dev/null) || age_h=""
+    fi
+    if [[ ! "$age_h" =~ ^-?[0-9]+$ ]]; then
+      CACHE_STALE=1
+      age_h="unknown"
+      say "!! 枚举源不可达，用的是年龄未知的缓存（按过期处理，可能漏新仓）"
+    elif [ "$age_h" -gt "$CACHE_MAXAGE_H" ]; then
       CACHE_STALE=1
       say "!! 枚举源不可达，用的是 ${age_h}h 前的缓存（超 ${CACHE_MAXAGE_H}h，可能漏新仓）"
     else
@@ -1101,8 +1109,12 @@ converge_default_head() {
     echo "HEAD_UNVERIFIED_LOCAL_REF"
     return 1
   }
-  remote_oid_lc=$(printf '%s' "$remote_oid" | tr 'ABCDEF' 'abcdef')
-  local_oid_lc=$(printf '%s' "$local_oid" | tr 'ABCDEF' 'abcdef')
+  if ! remote_oid_lc=$(printf '%s' "$remote_oid" | tr 'ABCDEF' 'abcdef') \
+    || ! local_oid_lc=$(printf '%s' "$local_oid" | tr 'ABCDEF' 'abcdef') \
+    || [ -z "$remote_oid_lc" ] || [ -z "$local_oid_lc" ]; then
+    echo "HEAD_UNVERIFIED_LOCAL_REF"
+    return 1
+  fi
   [ "$local_oid_lc" = "$remote_oid_lc" ] || {
     echo "HEAD_UNVERIFIED_LOCAL_REF"
     return 1
@@ -1447,10 +1459,12 @@ sync_one() {
   if [ ! -e "$d" ] && [ ! -L "$d" ]; then
     # 2026-10-14：历史镜像目录可能是大小写变体（API 给规范名，磁盘是早期按别的方式建的，
     # 如 ha-s3-env vs HA-s3-ENV）。大小写不敏感找现有目录并**原地更新**，避免每轮克隆出重复目录。
-    lc=$(printf '%s' "$r" | tr 'A-Z' 'a-z')
+    lc=$(printf '%s' "$r" | tr 'A-Z' 'a-z') || return 1
+    [ -n "$lc" ] || return 1
     for cand in "$ROOT/$OWNER"/*.git; do
       [ -e "$cand" ] || [ -L "$cand" ] || continue
-      low=$(basename "$cand" .git | tr 'A-Z' 'a-z')
+      low=$(basename "$cand" .git | tr 'A-Z' 'a-z') || continue
+      [ -n "$low" ] || continue
       if [ "$low" = "$lc" ]; then d="$cand"; break; fi
     done
   fi
@@ -1929,8 +1943,74 @@ if [ -f "$INDEXER" ]; then
   # 2.0.3：索引输出落盘到 state/index-last.log（原先整体丢进 /dev/null，失败时无从诊断）。
   mkdir -p "$ROOT/state" 2>/dev/null || true
   INDEX_LOG="$ROOT/state/index-last.log"
+  SYNC_PY="${GITQ_PYTHON:-}"
+  if [ -z "$SYNC_PY" ]; then
+    _SYNC_EXP_CLI="${GITEA_SEARCH_CLI:-${GTS_BIN:-${GITQ_BIN:-}}}"
+    _SYNC_HAS_EXP_VENV=0
+    _SYNC_EXP_VENV=""
+    if [ -n "${GITEA_VENV_PATH+x}" ]; then
+      _SYNC_HAS_EXP_VENV=1
+      _SYNC_EXP_VENV="$GITEA_VENV_PATH"
+    elif [ -n "${GITQ_VENV_PATH+x}" ]; then
+      _SYNC_HAS_EXP_VENV=1
+      _SYNC_EXP_VENV="$GITQ_VENV_PATH"
+    fi
+    if [ -n "$_SYNC_EXP_VENV" ] || { [ -z "$_SYNC_EXP_CLI" ] && [ "$_SYNC_HAS_EXP_VENV" -eq 0 ] && [ -d "$SCRIPT_DIR/../.venv" ] && [ ! -L "$SCRIPT_DIR/../.venv" ]; }; then
+      SYNC_PY="$(python3 - "$SCRIPT_DIR/.." 2>/dev/null 9>&- <<'VENV_PROBE_EOF' || printf 'python3\n'
+import os, stat, sys
+proj = sys.argv[1]
+lib_cfg = os.path.join(proj, "lib")
+if os.path.isfile(os.path.join(lib_cfg, "config.py")):
+    sys.path.insert(0, lib_cfg)
+    import config as _cfg
+    resolve_venv = _cfg.resolve_trusted_venv_details
+else:
+    def _ok(p, is_dir=True):
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return False
+        if is_dir and not stat.S_ISDIR(st.st_mode):
+            return False
+        if not is_dir and not stat.S_ISREG(st.st_mode):
+            return False
+        if os.name != "nt" and ((st.st_mode & 0o022) != 0 or st.st_uid not in (0, os.getuid())):
+            return False
+        return True
+    def resolve_venv(vd):
+        if not vd or not _ok(vd, True):
+            return None
+        sub = os.path.join(vd, "Scripts" if os.name == "nt" else "bin")
+        if not _ok(sub, True):
+            return None
+        exe = os.path.join(sub, "python.exe" if os.name == "nt" else "python3")
+        rp = os.path.realpath(exe)
+        if not _ok(rp, False) or not os.access(rp, os.X_OK) or not _ok(os.path.dirname(rp), True):
+            return None
+        return {"python_path": os.path.abspath(exe)}
+exp_cli = bool(os.environ.get("GITEA_SEARCH_CLI") or os.environ.get("GTS_BIN") or os.environ.get("GITQ_BIN"))
+has_exp_venv = ("GITEA_VENV_PATH" in os.environ) or ("GITQ_VENV_PATH" in os.environ)
+exp_venv = os.environ["GITEA_VENV_PATH"] if "GITEA_VENV_PATH" in os.environ else os.environ.get("GITQ_VENV_PATH", "")
+if exp_venv:
+    det = resolve_venv(os.path.abspath(os.path.expanduser(exp_venv)))
+    if det and det.get("python_path"):
+        print(det["python_path"])
+        sys.exit(0)
+elif not exp_cli and not has_exp_venv:
+    det = resolve_venv(os.path.join(proj, ".venv"))
+    if det and det.get("python_path"):
+        print(det["python_path"])
+        sys.exit(0)
+print("python3")
+VENV_PROBE_EOF
+)"
+    fi
+  fi
+  [ -n "$SYNC_PY" ] || SYNC_PY="python3"
   GITEA_MIRROR_ROOT="$ROOT" GITQ_MIRROR_ROOT="$ROOT" GITEA_OWNERS="$RAW_OWNER" GITQ_OWNER="$RAW_OWNER" \
-    "${GITQ_PYTHON:-python3}" "$INDEXER" "${INDEX_ARGS[@]}" >"$INDEX_LOG" 2>&1 9>&-
+    "$SYNC_PY" "$INDEXER" "${INDEX_ARGS[@]}" >"$INDEX_LOG" 2>&1 9>&-
   index_rc=$?
   if [ "$index_rc" -ne 0 ]; then
     index_status=failed

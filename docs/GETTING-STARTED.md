@@ -61,7 +61,7 @@ python3 -m pip install '.[fts]'
 > source .venv/bin/activate
 > python -m pip install '.[fts]'
 > ```
-> 采用虚拟环境时：`quickstart-local.sh` 与 `import-local.sh` 会自动优先使用项目内的 `.venv/bin/python3`；后续在 MCP 客户端 `env` 中同时配置 `"GITEA_SEARCH_CLI": "/绝对路径/gitea-search-mcp/.venv/bin/gts"` 与 `"GITEA_VENV_PATH": "/绝对路径/gitea-search-mcp/.venv"`（`v2.0.4` 起 `.venv/bin/gts` 调用 `sync_mirror` 时也会自动向 `sync.sh` 透传当前虚拟环境）。macOS 用户也可直接运行 `GITEA_OWNERS=你的组织名 bash scripts/setup-macos.sh` 自动完成虚拟环境配置。
+> 采用项目根目录 `.venv` 时：在未显式设置 CLI 或虚拟环境覆盖变量的前提下，`lib/server.mjs`、`quickstart-local.sh`、`import-local.sh`、`extras/clients/render-configs.sh`、`doctor-mcp` 与 `onboarding` 均会自动优先识别项目内的可信 `.venv`（并在生成/打印的 MCP 客户端 `env` 中自动填入 `GITEA_VENV_PATH` 与当前平台的 `GITEA_SEARCH_CLI`；直接运行 `sync.sh` 时也会自动优先选用 `.venv` 解释器，而 `.venv/bin/gts` 调用 `sync_mirror` 时会自动透传当前虚拟环境）。仅当你把虚拟环境建在仓库外的其他自定义目录时，才需在客户端 `env` 中手工指定 `"GITEA_SEARCH_CLI"` 与 `"GITEA_VENV_PATH"`。macOS 用户也可直接运行 `GITEA_OWNERS=你的组织名 bash scripts/setup-macos.sh` 自动完成虚拟环境配置。
 
 #### Windows（原生 PowerShell）
 

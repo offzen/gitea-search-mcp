@@ -121,7 +121,7 @@ if [ -e "$OUT_DIR" ] && [ -L "$OUT_DIR" ]; then
 fi
 mkdir -p "$OUT_DIR"
 
-python3 - "$NODE_BIN" "$MCP_SERVER_BIN" "$MIRROR_ROOT" "$OWNERS" "$OUT_DIR" <<'PY'
+python3 - "$NODE_BIN" "$MCP_SERVER_BIN" "$MIRROR_ROOT" "$OWNERS" "$OUT_DIR" "$PROJECT_DIR" <<'PY'
 import json
 import os
 import pathlib
@@ -135,7 +135,7 @@ for s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-node_bin, server_bin, mirror_root, owners, out_dir_raw = sys.argv[1:6]
+node_bin, server_bin, mirror_root, owners, out_dir_raw, project_dir = sys.argv[1:7]
 mirror_abs = os.path.abspath(os.path.expanduser(mirror_root))
 out_dir_exp = os.path.expanduser(out_dir_raw)
 if os.path.islink(out_dir_exp):
@@ -160,10 +160,98 @@ def _write_safe_0600(target: pathlib.Path, content: str) -> None:
             pass
         fh.write(content)
 
+def _trusted_node(p: str, expect_dir: bool = True) -> bool:
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    if os.name == "nt" and (getattr(st, "st_file_attributes", 0) & 0x400) != 0:
+        return False
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        return False
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        return False
+    if os.name != "nt":
+        if (st.st_mode & 0o022) != 0 or st.st_uid not in (0, os.getuid()):
+            return False
+    return True
+
+def _probe_trusted_venv(proj_root: str):
+    lib_cfg = os.path.join(proj_root, "lib")
+    if os.path.isfile(os.path.join(lib_cfg, "config.py")):
+        if lib_cfg not in sys.path:
+            sys.path.insert(0, lib_cfg)
+        import config as _cfg
+        return _cfg.resolve_trusted_venv_details(os.path.join(proj_root, ".venv"))
+    venv_dir = os.path.join(proj_root, ".venv")
+    if not _trusted_node(venv_dir, True):
+        return None
+    is_win = os.name == "nt"
+    sub_dir = os.path.join(venv_dir, "Scripts" if is_win else "bin")
+    lib_dir = os.path.join(venv_dir, "Lib" if is_win else "lib")
+    has_sub = False
+    if os.path.lexists(sub_dir):
+        if not _trusted_node(sub_dir, True):
+            return None
+        has_sub = True
+    has_lib = False
+    if os.path.lexists(lib_dir):
+        if not _trusted_node(lib_dir, True):
+            return None
+        has_lib = True
+        if is_win:
+            sp = os.path.join(lib_dir, "site-packages")
+            if os.path.lexists(sp) and not _trusted_node(sp, True):
+                return None
+        else:
+            try:
+                names = os.listdir(lib_dir)
+            except OSError:
+                return None
+            for nm in names:
+                if not nm.lower().startswith("python3"):
+                    continue
+                py_sub = os.path.join(lib_dir, nm)
+                if not _trusted_node(py_sub, True):
+                    return None
+                sp = os.path.join(py_sub, "site-packages")
+                if os.path.lexists(sp) and not _trusted_node(sp, True):
+                    return None
+    if not has_sub and not has_lib:
+        return None
+    cli_path = ""
+    if has_sub:
+        cli_cand = os.path.join(sub_dir, "gts.exe" if is_win else "gts")
+        if _trusted_node(cli_cand, False) and os.access(cli_cand, os.X_OK):
+            cli_path = os.path.abspath(cli_cand)
+    return {"venv_dir": os.path.abspath(venv_dir), "cli_path": cli_path}
+
 base_env = {
     "GITEA_MIRROR_ROOT": mirror_abs,
     "GITEA_OWNERS": owners,
 }
+has_exp_venv = ("GITEA_VENV_PATH" in os.environ) or ("GITQ_VENV_PATH" in os.environ)
+explicit_venv = os.environ["GITEA_VENV_PATH"] if "GITEA_VENV_PATH" in os.environ else os.environ.get("GITQ_VENV_PATH", "")
+explicit_cli = (
+    os.environ["GITEA_SEARCH_CLI"]
+    if "GITEA_SEARCH_CLI" in os.environ and os.environ["GITEA_SEARCH_CLI"]
+    else (os.environ.get("GTS_BIN") or os.environ.get("GITQ_BIN"))
+)
+has_exp_cli = bool(explicit_cli)
+if explicit_venv:
+    base_env["GITEA_VENV_PATH"] = os.path.abspath(os.path.expanduser(explicit_venv))
+elif has_exp_venv:
+    base_env["GITEA_VENV_PATH"] = ""
+if explicit_cli:
+    base_env["GITEA_SEARCH_CLI"] = os.path.abspath(os.path.expanduser(explicit_cli))
+if not has_exp_venv and not has_exp_cli:
+    det = _probe_trusted_venv(project_dir)
+    if det:
+        base_env["GITEA_VENV_PATH"] = det["venv_dir"]
+        if det["cli_path"]:
+            base_env["GITEA_SEARCH_CLI"] = det["cli_path"]
 
 configs = {
     "01-claude-desktop.json": {

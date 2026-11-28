@@ -1031,7 +1031,7 @@ def _force_utf8_stdio():
             continue
         try:
             # 关键：即使 PYTHONIOENCODING 被设成 ascii/cp1252，也必须覆盖它。
-            # 实测（ams2 模拟 CPython + ascii）：仅靠「检测到 PYTHONIOENCODING 就跳过」，
+            # 实测（Linux CI 模拟 CPython + ascii）：仅靠「检测到 PYTHONIOENCODING 就跳过」，
             # gts --help 依旧在 argparse 打印中文 help 时抛 UnicodeEncodeError / 退出码 120。
             # errors 再用 backslashreplace 兜底，保证任何残余不可编码字符只是显示为转义，
             # 而不是把整个 CLI 崩掉。
@@ -1142,8 +1142,13 @@ def main():
             sync_env = dict(os.environ, GITEA_MIRROR_ROOT=ROOT, GITEA_OWNERS=OWNER)
             if sys.executable:
                 sync_env.setdefault("GITQ_PYTHON", sys.executable)
-            if sys.prefix and sys.prefix != getattr(sys, "base_prefix", sys.prefix):
-                sync_env.setdefault("GITEA_VENV_PATH", sys.prefix)
+            if (
+                sys.prefix
+                and sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+                and "GITEA_VENV_PATH" not in sync_env
+                and "GITQ_VENV_PATH" not in sync_env
+            ):
+                sync_env["GITEA_VENV_PATH"] = sys.prefix
             capture_status = a.sync_only and a.json
             sync_env["GITQ_SYNC_STATUS_STDOUT"] = "1" if capture_status else "0"
             sync_rc, sync_stderr, sync_stdout = run_sync(

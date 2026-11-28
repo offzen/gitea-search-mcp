@@ -209,7 +209,23 @@ function loadResolver({ env, moduleDir, home }) {
   const body = [
     "const WIN_EXEC_EXTS = ['.exe', '.com']; const WIN_SHELL_EXTS = ['.cmd', '.bat'];",
     "const GTS_IDENTITY_RE = /gitea|gitq|dsh-search/i;",
-    ...['expandHome', 'classifyWinExecutable', 'probeExecutable', 'looksLikeGtsCli', 'safePathDirs', 'explainUnusable', 'resolveSearchCli'].map(sliceFn),
+    ...[
+      'expandHome',
+      'classifyWinExecutable',
+      'probeExecutable',
+      'looksLikeGtsCli',
+      'safePathDirs',
+      'explainUnusable',
+      'isTrustedOwnedNode',
+      'hasExplicitCliEnv',
+      'hasExplicitVenvEnv',
+      'resolveTrustedVenvDir',
+      'resolveTrustedRepoVenv',
+      'findEnclosingVenvRoot',
+      'isTrustedVenvInterpreterPosix',
+      'probeTrustedVenvCli',
+      'resolveSearchCli',
+    ].map(sliceFn),
     'return { resolveSearchCli, safePathDirs };',
   ].join('\n');
   // eslint-disable-next-line no-new-func

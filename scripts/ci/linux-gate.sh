@@ -68,7 +68,7 @@ else
 fi
 python3 scripts/test-python-package.py "$BUILD_ROOT/dist"
 node scripts/test-npm-package.mjs
-python3 scripts/check-public-hygiene.py
+python3 scripts/check-public-hygiene.py --require-history
 
 git_safe diff --no-ext-diff --no-textconv --check
 git_safe diff --no-ext-diff --no-textconv --quiet

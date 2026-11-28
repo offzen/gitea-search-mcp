@@ -227,15 +227,15 @@ echo ""
 echo "[Phase 2] 测试 FTS5 索引构建与增量 head_commit 门控 ..."
 IDX_OUT1=$("$GTS_BIN" --reindex)
 echo "  首次索引输出: $(echo "$IDX_OUT1" | tail -n 1)"
-assert_ok "首次 --reindex 成功建立索引库 (state/gitea-fts.sqlite)" "[ -f \"$MIRROR_ROOT/state/gitea-fts.sqlite\" ] && echo \"\$IDX_OUT1\" | grep -q '更新/新增 9 篇'"
+assert_ok "首次 --reindex 成功建立索引库 (state/gitea-fts.sqlite)" "[ -f \"$MIRROR_ROOT/state/gitea-fts.sqlite\" ] && grep -q '更新/新增 9 篇' <<< \"\$IDX_OUT1\""
 
 IDX_OUT2=$("$GTS_BIN" --reindex)
 echo "  二次增量输出: $(echo "$IDX_OUT2" | tail -n 1)"
-assert_ok "仓库未变更时二次 --reindex 0 篇更新（head_commit 快速跳过生效）" "echo \"\$IDX_OUT2\" | grep -q '更新/新增 0 篇'"
+assert_ok "仓库未变更时二次 --reindex 0 篇更新（head_commit 快速跳过生效）" "grep -q '更新/新增 0 篇' <<< \"\$IDX_OUT2\""
 
 STATS_OUT=$("$GTS_BIN" --fts-stats)
 echo "  $STATS_OUT"
-assert_ok "--fts-stats 正常报告仓库与文档总数" "echo \"\$STATS_OUT\" | grep -q '索引库状态:'"
+assert_ok "--fts-stats 正常报告仓库与文档总数" "grep -q '索引库状态:' <<< \"\$STATS_OUT\""
 
 # 回归验证：删光某仓最后一篇可索引文档时，必须清理 docs_fts/doc_rowid/file_blobs，不留幽灵行
 DEL_TEST_WORK="$MIRROR_ROOT/_del_test_work"
@@ -250,7 +250,7 @@ git -C "$DEL_TEST_WORK" commit -qm "test: remove last md"
 git -C "$DEL_TEST_WORK" push -q origin HEAD:main
 # shellcheck disable=SC2034 # referenced inside assert_ok eval
 DEL_OUT=$("$GTS_BIN" --reindex)
-assert_ok "删光单仓最后一篇可索引文档时精确触发删除 1 篇（无早期返回漏删）" "echo \"\$DEL_OUT\" | grep -q '删除 1 篇'"
+assert_ok "删光单仓最后一篇可索引文档时精确触发删除 1 篇（无早期返回漏删）" "grep -q '删除 1 篇' <<< \"\$DEL_OUT\""
 git -C "$DEL_TEST_WORK" push -qf origin "$ORIG_HEAD:main"
 rm -rf "$DEL_TEST_WORK"
 "$GTS_BIN" --reindex >/dev/null
@@ -267,7 +267,7 @@ assert_ok "带 owner 前缀与通配符过滤 (--repos -r 'test-owner/cpm*')" "[
 assert_ok "代码字面量检索 (gts 'gitea')" "[ \$(\"$GTS_BIN\" --json 'gitea' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"total\"])') -ge 1 ]"
 assert_ok "文件路径检索 (gts -p 'docker-compose')" "[ \$(\"$GTS_BIN\" --json -p 'docker-compose' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"total\"])') -ge 1 ]"
 assert_ok "提交信息检索 (gts -m '初始化')" "[ \$(\"$GTS_BIN\" --json -m '初始化' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"total\"])') -ge 1 ]"
-assert_ok "单文件读取 (--read 支持带 test-owner/ 前缀)" "\"$GTS_BIN\" -r 'test-owner/cpm-deploy-guide' --read 'deploy/docker-compose.yml' | grep -q 'cpm-panel'"
+assert_ok "单文件读取 (--read 支持带 test-owner/ 前缀)" "\"$GTS_BIN\" -r 'test-owner/cpm-deploy-guide' --read 'deploy/docker-compose.yml' | awk '/cpm-panel/ { found = 1 } END { exit(found ? 0 : 1) }'"
 
 # FTS5 专项断言（含审计修复回归验证）
 assert_ok "FTS5 中文 Jieba 分词检索 (gts -D '沙盒隔离')" "[ \$(\"$GTS_BIN\" -D --json '沙盒隔离' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"total\"])') -ge 1 ]"

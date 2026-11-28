@@ -2,9 +2,12 @@
 """Targeted mutation testing harness for core security & correctness modules.
 
 Copies the repository into an isolated temporary directory (never touching the
-live checkout), applies curated security/correctness mutants one by one to
-lib/security.mjs, lib/indexer.py, and lib/server.mjs, and verifies that the
-targeted test suite kills every mutant.
+live checkout), applies curated security/correctness mutants one by one across
+core JS/Python/Shell/PowerShell modules (`lib/security.mjs`, `lib/indexer.py`,
+`lib/server.mjs`, `bin/gts`, `scripts/sync.sh`, `scripts/import-local.sh`,
+`scripts/dsh-session-health.mjs`, `scripts/doctor-mcp.ps1`,
+`scripts/audit-usage.mjs`, and `scripts/session-export-incremental.py`), and
+verifies that the targeted test suite kills every mutant via assertion failure.
 """
 from __future__ import annotations
 
@@ -297,8 +300,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         id="GS204-M04",
         rel_path="lib/server.mjs",
-        target="    const fullLineRed = firstCandidateRed || redactSecrets(maskedAllLines[start], { enabled: sec.redactSecrets });\n    redCount += fullLineRed.count;\n    for (const id of fullLineRed.rules) allRules.add(id);\n    const lineBudget = Math.max(1, MAX_READ_BYTES - prefixBytes);\n    body = truncateUtf8(fullLineRed.text, lineBudget).toString('utf8');",
-        replacement="    const lineBudget = Math.max(1, MAX_READ_BYTES - prefixBytes);\n    const rawPrefix = truncateUtf8(maskedAllLines[start], lineBudget).toString('utf8');\n    const lateRed = redactSecrets(rawPrefix, { enabled: sec.redactSecrets });\n    body = lateRed.text;",
+        target="    const hitMeta = blobRed.lineHits.get(start);\n    if (hitMeta) {\n      redCount += hitMeta.count;\n      for (const id of hitMeta.rules) allRules.add(id);\n    }\n    const lineBudget = Math.max(1, MAX_READ_BYTES - prefixBytes);\n    body = truncateUtf8(redactedAllLines[start], lineBudget).toString('utf8');",
+        replacement="    const lineBudget = Math.max(1, MAX_READ_BYTES - prefixBytes);\n    const rawPrefix = truncateUtf8(allLines[start], lineBudget).toString('utf8');\n    const lateRed = redactSecrets(rawPrefix, { enabled: sec.redactSecrets });\n    body = lateRed.text;",
         test_cmd=("node", "--test", "--test-name-pattern=GS204 #4", "test/gs204-audit.test.mjs"),
         description="Truncate oversized single line before redactSecrets in read_file",
     ),
@@ -485,6 +488,38 @@ MUTANTS: tuple[Mutant, ...] = (
         replacement='ok = ok or (libc.rename(s, d) == 0)\nsys.stdout.write("EXCL_OK\\n" if ok else "EXCL_ERR\\n")',
         test_cmd=("node", "--test", "--test-name-pattern=Post-RC3 tail sign-off", "test/gs204-audit.test.mjs"),
         description="Fall back to non-exclusive `libc.rename` on EOPNOTSUPP in import-local.sh, replacing a competing empty directory",
+    ),
+    Mutant(
+        id="RC24-M01",
+        rel_path="lib/server.mjs",
+        target="      if (!hasExplicitCli && !hasExplicitVenv) {",
+        replacement="      if (false && !hasExplicitCli && !hasExplicitVenv) {",
+        test_cmd=("node", "--test", "--test-name-pattern=PEP-668 & YAML v2.0.4 RC24", "test/gs204-audit.test.mjs"),
+        description="Disable automatic GITEA_VENV_PATH wiring for trusted repo-local .venv in lib/server.mjs",
+    ),
+    Mutant(
+        id="RC24-M02",
+        rel_path="lib/security.mjs",
+        target="const CHILD_KEY_GUARD = `(?![A-Za-z0-9_.-]+${HWS_CLASS}*:(?:${HWS_CLASS}|\\\\r|\\\\n|$))`;",
+        replacement="const CHILD_KEY_GUARD = '';",
+        test_cmd=("node", "--test", "--test-name-pattern=PEP-668 & YAML v2.0.4 RC24", "test/gs204-audit.test.mjs"),
+        description="Remove child-key negative lookahead in kv_secret, allowing multiline YAML parent keys to swallow child keys (P1-4)",
+    ),
+    Mutant(
+        id="RC25-M01",
+        rel_path="lib/server.mjs",
+        target="  const blobRed = redactSecretsByLine(allLines, { enabled: sec.redactSecrets });",
+        replacement="  const blobRed = redactSecretsByLine(allLines, { enabled: false });",
+        test_cmd=("node", "--test", "--test-name-pattern=PEP-668 & YAML v2.0.4 RC24", "test/gs204-audit.test.mjs"),
+        description="Bypass full-blob line-preserving secret redaction in MCP read_file, exposing cross-line YAML scalars on paginated reads (F02)",
+    ),
+    Mutant(
+        id="RC25-M02",
+        rel_path="scripts/session-export-incremental.py",
+        target="                rem = run % step\n                if rem == k:\n                    return open_quote, src[pos + k + 1:m - k], m + 1",
+        replacement="                rem = run % step\n                if False and rem == k:\n                    return open_quote, src[pos + k + 1:m - k], m + 1",
+        test_cmd=("node", "--test", "--test-name-pattern=PEP-668 & YAML v2.0.4 RC24", "test/gs204-audit.test.mjs"),
+        description="Disable escaped-JSON quote closing in forward fallback scanner, leaking stringified JSON secrets (F03)",
     ),
 )
 
