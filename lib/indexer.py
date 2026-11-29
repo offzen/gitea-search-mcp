@@ -187,16 +187,18 @@ def _get_jieba():
         import warnings
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=SyntaxWarning)
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            warnings.filterwarnings("ignore", message=".*pkg_resources.*", category=UserWarning)
             import jieba  # noqa: F401
-        jieba.setLogLevel(60)
-        # 补充运维术语，避免切碎
-        for w in ("沙盒", "镜像", "索引", "分词", "凭据", "证书", "反向代理",
-                  "容器", "部署", "配置", "日志", "备份", "恢复", "集群",
-                  "防火墙", "负载均衡", "会话", "检索", "文档", "脚本"):
-            try:
-                jieba.add_word(w)
-            except Exception:
-                pass
+            jieba.setLogLevel(60)
+            # 补充运维术语，避免切碎
+            for w in ("沙盒", "镜像", "索引", "分词", "凭据", "证书", "反向代理",
+                      "容器", "部署", "配置", "日志", "备份", "恢复", "集群",
+                      "防火墙", "负载均衡", "会话", "检索", "文档", "脚本"):
+                try:
+                    jieba.add_word(w)
+                except Exception:
+                    pass
         _JIEBA = jieba
     except ImportError:
         _JIEBA = None

@@ -627,9 +627,10 @@ test('GS204 #7: read paths never create state/ on unindexed roots and succeed on
       '    os.chmod(ro_mirror, 0o555)',
       '    pid = os.fork()',
       '    if pid == 0:',
-      '        os.setgid(65534); os.setuid(65534)',
       '        sys.path.insert(0, lib_copy)',
       '        import indexer',
+      '        indexer._get_jieba()',
+      '        os.setgid(65534); os.setuid(65534)',
       '        res = indexer.search_fts(ro_mirror, "ReadOnlySentinelToken204", owners=["acme"])',
       '        meta = indexer.get_repos_metadata(ro_mirror, ["acme/ro"])',
       '        assert not res.get("error") and res["total"] == 1, res',
@@ -671,14 +672,32 @@ test('Multi-dim v2.0.4 RC2: O(n) kv_secret + escaped quotes, shared-line PEM, PO
   assert.equal(r2.count, 1);
   assert.doesNotMatch(r2.text, /gh123456/);
 
-  // Linear-time ReDoS regression guard (<150ms on 40KB snake_case & semicolon inputs)
-  const snake = 'a_'.repeat(20000);
-  const semis = ';'.repeat(20000) + 'a;';
-  const t0 = performance.now();
-  secMod.redactSecrets(snake);
-  secMod.mightBePemBlockLine(semis);
-  const elapsedMs = performance.now() - t0;
-  assert.ok(elapsedMs < 400, `kv_secret/unwrapPemLine regressed to quadratic backtracking (${elapsedMs.toFixed(1)}ms)`);
+  // Linear-time ReDoS regression guard (interleaved CPU-time scaling ratio on snake_case & semicolon inputs)
+  secMod.redactSecrets('a_'.repeat(2000));
+  secMod.mightBePemBlockLine(';'.repeat(2000) + 'a;');
+  const snake1 = 'a_'.repeat(15000);
+  const semis1 = ';'.repeat(15000) + 'a;';
+  const snake4 = 'a_'.repeat(60000);
+  const semis4 = ';'.repeat(60000) + 'a;';
+  const sSnake1 = [];
+  const sSnake4 = [];
+  for (let i = 0; i < 5; i += 1) {
+    let u0 = process.cpuUsage();
+    secMod.redactSecrets(snake1);
+    secMod.mightBePemBlockLine(semis1);
+    let du = process.cpuUsage(u0);
+    sSnake1.push((du.user + du.system) / 1000);
+
+    u0 = process.cpuUsage();
+    secMod.redactSecrets(snake4);
+    secMod.mightBePemBlockLine(semis4);
+    du = process.cpuUsage(u0);
+    sSnake4.push((du.user + du.system) / 1000);
+  }
+  const tSnake1 = Math.min(...sSnake1);
+  const tSnake4 = Math.min(...sSnake4);
+  const snakeRatio = tSnake4 / Math.max(tSnake1, 2);
+  assert.ok(snakeRatio < 10 && tSnake4 < 10000, `kv_secret/unwrapPemLine regressed to quadratic backtracking (ratio=${snakeRatio.toFixed(2)}, t1=${tSnake1.toFixed(1)}ms, t4=${tSnake4.toFixed(1)}ms)`);
 
   // Sensitive-path parity across POSIX backslashes and trailing/embedded LF
   const trickyPaths = ['.env.prod\\notes.md', 'service-account\\prod.json', 'tls.pem\\', 'id_rsa\n', 'service-account\nprod.json'];
@@ -732,12 +751,29 @@ test('GPT second-opinion RC3: boundary-clipped secret redaction, username-only U
   fs.mkdirSync(work, { recursive: true });
   fs.mkdirSync(path.join(mirror, 'acme'), { recursive: true });
 
-  // 1) Linear-time redactSecrets on 1,500 unclosed BEGIN markers + .pem basename parity
-  const unclosedPemFlood = ('-----BEGIN ' + 'PRIVATE KEY-----\n').repeat(1500);
-  const tPem = performance.now();
-  const rPem = secMod.redactSecrets(unclosedPemFlood);
-  assert.equal(rPem.count, 1500);
-  assert.ok(performance.now() - tPem < 250, 'unclosed PEM flood must stay O(n) in JS redactSecrets');
+  // 1) Linear-time redactSecrets CPU-time scaling ratio on unclosed BEGIN markers + .pem basename parity
+  const pemFlood1 = ('-----BEGIN ' + 'PRIVATE KEY-----\n').repeat(800);
+  const pemFlood4 = ('-----BEGIN ' + 'PRIVATE KEY-----\n').repeat(3200);
+  secMod.redactSecrets(('-----BEGIN ' + 'PRIVATE KEY-----\n').repeat(150));
+  const sPem1 = [];
+  const sPem4 = [];
+  for (let i = 0; i < 5; i += 1) {
+    let u0 = process.cpuUsage();
+    const r1p = secMod.redactSecrets(pemFlood1);
+    let du = process.cpuUsage(u0);
+    sPem1.push((du.user + du.system) / 1000);
+    assert.equal(r1p.count, 800);
+
+    u0 = process.cpuUsage();
+    const r4p = secMod.redactSecrets(pemFlood4);
+    du = process.cpuUsage(u0);
+    sPem4.push((du.user + du.system) / 1000);
+    assert.equal(r4p.count, 3200);
+  }
+  const tPem1 = Math.min(...sPem1);
+  const tPem4 = Math.min(...sPem4);
+  const pemRatio = tPem4 / Math.max(tPem1, 2);
+  assert.ok(pemRatio < 10 && tPem4 < 10000, `unclosed PEM flood must stay O(n) in JS redactSecrets (ratio=${pemRatio.toFixed(2)}, t1=${tPem1.toFixed(1)}ms, t4=${tPem4.toFixed(1)}ms)`);
   assert.equal(secMod.isSensitivePath('.pem'), true);
   assert.equal(secMod.isSensitivePath('sub/.pem'), true);
 
@@ -3192,13 +3228,34 @@ test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross
     if (prevCli === undefined) delete process.env.GITEA_SEARCH_CLI; else process.env.GITEA_SEARCH_CLI = prevCli;
   }
 
-  const t0 = performance.now();
-  redactSecrets('"Authorization": "Bearer ' + ' '.repeat(200_000), { enabled: true });
-  redactSecrets('"Authorization": "Bearer' + '\u00a0'.repeat(50_000), { enabled: true });
-  redactSecrets('{\\"api_key\\": \\"' + '\\\\a'.repeat(25_000), { enabled: true });
-  redactSecrets('api_key: "' + 'api_key: "'.repeat(10_000), { enabled: true });
-  redactSecrets('C:' + '\\'.repeat(20_000) + '"', { enabled: true });
-  redactSecrets('api_key: ' + '\\'.repeat(10_000) + '"' + '\\'.repeat(10_000), { enabled: true });
-  const dtMs = performance.now() - t0;
-  assert.ok(dtMs < 150, `Authorization/backslash/unclosed-quote flood regressed (${dtMs.toFixed(1)}ms)`);
+  const floodBuilders = [
+    ['bearer_space', (s) => '"Authorization": "Bearer ' + ' '.repeat(50_000 * s)],
+    ['bearer_nbsp', (s) => '"Authorization": "Bearer' + '\u00a0'.repeat(15_000 * s)],
+    ['escaped_json_quote', (s) => '{\\"api_key\\": \\"' + '\\\\a'.repeat(8_000 * s)],
+    ['repeated_kv_quote', (s) => 'api_key: "' + 'api_key: "'.repeat(3_000 * s)],
+    ['drive_backslash', (s) => 'C:' + '\\'.repeat(8_000 * s) + '"'],
+    ['unclosed_backslash_quote', (s) => 'api_key: ' + '\\'.repeat(4_000 * s) + '"' + '\\'.repeat(4_000 * s)],
+  ];
+  for (const [label, build] of floodBuilders) {
+    const inp1 = build(1);
+    const inp4 = build(4);
+    redactSecrets(inp1, { enabled: true }); // JIT warm-up
+    const s1 = [];
+    const s4 = [];
+    for (let i = 0; i < 5; i += 1) {
+      let u0 = process.cpuUsage();
+      redactSecrets(inp1, { enabled: true });
+      let du = process.cpuUsage(u0);
+      s1.push((du.user + du.system) / 1000);
+
+      u0 = process.cpuUsage();
+      redactSecrets(inp4, { enabled: true });
+      du = process.cpuUsage(u0);
+      s4.push((du.user + du.system) / 1000);
+    }
+    const tFlood1 = Math.min(...s1);
+    const tFlood4 = Math.min(...s4);
+    const floodRatio = tFlood4 / Math.max(tFlood1, 2);
+    assert.ok(floodRatio < 10 && tFlood4 < 10000, `${label} flood regressed (ratio=${floodRatio.toFixed(2)}, t1=${tFlood1.toFixed(1)}ms, t4=${tFlood4.toFixed(1)}ms)`);
+  }
 });

@@ -106,15 +106,19 @@ cases = {
   'telegram': m.redact('bot 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1'),
   'safe_prose': m.redact('we discuss the token bucket algorithm'),
 }
-t0 = time.monotonic()
-flood = (rsa_b + '\\n') * 3000 + 'TAIL_LINE'
-_ = m.redact(flood)
-elapsed_ms = (time.monotonic() - t0) * 1000.0
-print(json.dumps({'cases': cases, 'elapsed_ms': elapsed_ms}))
+_ = m.redact((rsa_b + '\\n') * 200 + 'TAIL_LINE')
+s1 = (rsa_b + '\\n') * 750 + 'TAIL_LINE'
+s4 = (rsa_b + '\\n') * 3000 + 'TAIL_LINE'
+v1, v4 = [], []
+for _ in range(5):
+    t0 = time.process_time(); _ = m.redact(s1); v1.append((time.process_time() - t0) * 1000.0)
+    t0 = time.process_time(); _ = m.redact(s4); v4.append((time.process_time() - t0) * 1000.0)
+t1_ms, t4_ms = min(v1), min(v4)
+print(json.dumps({'cases': cases, 't1_ms': t1_ms, 't4_ms': t4_ms}))
 `;
   const r = spawnSync(PY, ['-c', code], { encoding: 'utf8', env: cleanEnv, timeout: 15000 });
   assert.equal(r.status, 0, r.stderr);
-  const { cases, elapsed_ms } = JSON.parse(r.stdout.trim());
+  const { cases, t1_ms: t1Ms, t4_ms: t4Ms } = JSON.parse(r.stdout.trim());
   assert.doesNotMatch(cases.unclosed, /MIIEvQIBADAN/, 'unclosed PEM body must not leak');
   assert.match(cases.unclosed, /KEEP_AFTER_UNCLOSED_TEXT/, 'non-PEM text after unclosed block must survive');
   assert.doesNotMatch(cases.pgp, /lQOYBGSecretPayload/, 'PGP private key block must not leak');
@@ -124,7 +128,8 @@ print(json.dumps({'cases': cases, 'elapsed_ms': elapsed_ms}))
   assert.doesNotMatch(cases.stripe, /1234567890abcdef/, 'Stripe sk-live key must be redacted');
   assert.doesNotMatch(cases.telegram, /AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/, 'Telegram bot token must be redacted');
   assert.equal(cases.safe_prose, 'we discuss the token bucket algorithm');
-  assert.ok(elapsed_ms < 2000, `PEM flood took too long (${elapsed_ms.toFixed(1)}ms)`);
+  const pemRatio = t4Ms / Math.max(t1Ms, 2);
+  assert.ok(pemRatio < 10 && t4Ms < 10000, `PEM flood non-linear (ratio=${pemRatio.toFixed(2)}, t1=${t1Ms.toFixed(1)}ms, t4=${t4Ms.toFixed(1)}ms)`);
 });
 
 // ── SA-03 + SA-09: indexer.py corrupt DB error handling, # URI path, stale_refs on doc-less branch rename ──

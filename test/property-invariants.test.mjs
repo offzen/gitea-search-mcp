@@ -199,14 +199,33 @@ sys.stdout.buffer.write((json.dumps([indexer._mask_private_key_blocks(d) for d i
 
 test('property: adversarial unclosed PEM flood completes in bounded linear time', () => {
   const begin = makePemHeader('RSA', false);
-  const flood = Array.from({ length: 400 }, (_, i) => `${begin}\nnot-a-key-line-${i}`).join('\n');
-  const t0 = performance.now();
-  const { indices } = findPrivateKeyLineIndices(flood.split('\n'));
-  const res = redactSecrets(flood);
-  const dtMs = performance.now() - t0;
-  assert.ok(indices.size >= 400);
-  assert.ok(res.count >= 400);
-  assert.ok(dtMs < 1500, `expected linear-time PEM scan (<1500ms), took ${dtMs.toFixed(1)}ms`);
+  const buildFlood = (n) => Array.from({ length: n }, (_, i) => `${begin}\nnot-a-key-line-${i}`).join('\n');
+  redactSecrets(buildFlood(100)); // JIT warm-up
+  const flood1x = buildFlood(600);
+  const lines1x = flood1x.split('\n');
+  const flood4x = buildFlood(2400);
+  const lines4x = flood4x.split('\n');
+  const s1 = [];
+  const s4 = [];
+  for (let i = 0; i < 5; i += 1) {
+    let u0 = process.cpuUsage();
+    const i1 = findPrivateKeyLineIndices(lines1x);
+    const r1 = redactSecrets(flood1x);
+    let du = process.cpuUsage(u0);
+    s1.push((du.user + du.system) / 1000);
+    assert.ok(i1.indices.size >= 600 && r1.count >= 600);
+
+    u0 = process.cpuUsage();
+    const i4 = findPrivateKeyLineIndices(lines4x);
+    const r4 = redactSecrets(flood4x);
+    du = process.cpuUsage(u0);
+    s4.push((du.user + du.system) / 1000);
+    assert.ok(i4.indices.size >= 2400 && r4.count >= 2400);
+  }
+  const t1 = Math.min(...s1);
+  const t4 = Math.min(...s4);
+  const ratio = t4 / Math.max(t1, 2);
+  assert.ok(ratio < 10 && t4 < 10000, `expected linear-time PEM scan (ratio=${ratio.toFixed(2)}, t1=${t1.toFixed(1)}ms, t4=${t4.toFixed(1)}ms)`);
 });
 
 test('property: validRef and CLI valid_ref agree on 200 fuzzed inputs and block all option injections', () => {

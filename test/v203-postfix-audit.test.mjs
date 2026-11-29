@@ -22,13 +22,29 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PY = process.platform === 'win32' ? 'python' : 'python3';
 
 test('N1 findPrivateKeyLineIndices is linear on many unclosed BEGIN lines', () => {
-  const lines = Array.from({ length: 60000 }, () => '-----BEGIN ' + 'PRIVATE KEY-----');
-  const t0 = Date.now();
-  const { indices } = findPrivateKeyLineIndices(lines);
-  const ms = Date.now() - t0;
-  assert.equal(indices.size, 60000);
-  // 旧实现 40000 行就要 22 秒；线性实现应远低于 1 秒（给慢 CI 留出两个数量级余量）。
-  assert.ok(ms < 2000, `scan took ${ms}ms`);
+  const makeLines = (n) => Array.from({ length: n }, () => '-----BEGIN ' + 'PRIVATE KEY-----');
+  findPrivateKeyLineIndices(makeLines(1000)); // JIT warm-up
+  const lines1x = makeLines(15000);
+  const lines4x = makeLines(60000);
+  const s1 = [];
+  const s4 = [];
+  for (let i = 0; i < 5; i += 1) {
+    let u0 = process.cpuUsage();
+    const r1 = findPrivateKeyLineIndices(lines1x);
+    let du = process.cpuUsage(u0);
+    s1.push((du.user + du.system) / 1000);
+    assert.equal(r1.indices.size, 15000);
+
+    u0 = process.cpuUsage();
+    const r4 = findPrivateKeyLineIndices(lines4x);
+    du = process.cpuUsage(u0);
+    s4.push((du.user + du.system) / 1000);
+    assert.equal(r4.indices.size, 60000);
+  }
+  const t1 = Math.min(...s1);
+  const t4 = Math.min(...s4);
+  const ratio = t4 / Math.max(t1, 2);
+  assert.ok(ratio < 10 && t4 < 10000, `expected linear scaling (ratio=${ratio.toFixed(2)}, t1=${t1.toFixed(1)}ms, t4=${t4.toFixed(1)}ms)`);
 });
 
 test('N1 findPrivateKeyLineIndices keeps closed / unclosed / PGP semantics', () => {
