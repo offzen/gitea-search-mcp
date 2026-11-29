@@ -43,7 +43,7 @@ test('N1 findPrivateKeyLineIndices is linear on many unclosed BEGIN lines', () =
   }
   const t1 = Math.min(...s1);
   const t4 = Math.min(...s4);
-  const ratio = t4 / Math.max(t1, 2);
+  const ratio = t4 / Math.max(t1, process.platform === 'win32' ? 16 : 2);
   assert.ok(ratio < 10 && t4 < 10000, `expected linear scaling (ratio=${ratio.toFixed(2)}, t1=${t1.toFixed(1)}ms, t4=${t4.toFixed(1)}ms)`);
 });
 

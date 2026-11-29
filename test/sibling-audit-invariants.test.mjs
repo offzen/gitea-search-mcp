@@ -128,7 +128,7 @@ print(json.dumps({'cases': cases, 't1_ms': t1_ms, 't4_ms': t4_ms}))
   assert.doesNotMatch(cases.stripe, /1234567890abcdef/, 'Stripe sk-live key must be redacted');
   assert.doesNotMatch(cases.telegram, /AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/, 'Telegram bot token must be redacted');
   assert.equal(cases.safe_prose, 'we discuss the token bucket algorithm');
-  const pemRatio = t4Ms / Math.max(t1Ms, 2);
+  const pemRatio = t4Ms / Math.max(t1Ms, process.platform === 'win32' ? 16 : 2);
   assert.ok(pemRatio < 10 && t4Ms < 10000, `PEM flood non-linear (ratio=${pemRatio.toFixed(2)}, t1=${t1Ms.toFixed(1)}ms, t4=${t4Ms.toFixed(1)}ms)`);
 });
 

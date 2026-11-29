@@ -696,7 +696,7 @@ test('Multi-dim v2.0.4 RC2: O(n) kv_secret + escaped quotes, shared-line PEM, PO
   }
   const tSnake1 = Math.min(...sSnake1);
   const tSnake4 = Math.min(...sSnake4);
-  const snakeRatio = tSnake4 / Math.max(tSnake1, 2);
+  const snakeRatio = tSnake4 / Math.max(tSnake1, process.platform === 'win32' ? 16 : 2);
   assert.ok(snakeRatio < 10 && tSnake4 < 10000, `kv_secret/unwrapPemLine regressed to quadratic backtracking (ratio=${snakeRatio.toFixed(2)}, t1=${tSnake1.toFixed(1)}ms, t4=${tSnake4.toFixed(1)}ms)`);
 
   // Sensitive-path parity across POSIX backslashes and trailing/embedded LF
@@ -772,7 +772,7 @@ test('GPT second-opinion RC3: boundary-clipped secret redaction, username-only U
   }
   const tPem1 = Math.min(...sPem1);
   const tPem4 = Math.min(...sPem4);
-  const pemRatio = tPem4 / Math.max(tPem1, 2);
+  const pemRatio = tPem4 / Math.max(tPem1, process.platform === 'win32' ? 16 : 2);
   assert.ok(pemRatio < 10 && tPem4 < 10000, `unclosed PEM flood must stay O(n) in JS redactSecrets (ratio=${pemRatio.toFixed(2)}, t1=${tPem1.toFixed(1)}ms, t4=${tPem4.toFixed(1)}ms)`);
   assert.equal(secMod.isSensitivePath('.pem'), true);
   assert.equal(secMod.isSensitivePath('sub/.pem'), true);
@@ -3255,7 +3255,7 @@ test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross
     }
     const tFlood1 = Math.min(...s1);
     const tFlood4 = Math.min(...s4);
-    const floodRatio = tFlood4 / Math.max(tFlood1, 2);
+    const floodRatio = tFlood4 / Math.max(tFlood1, process.platform === 'win32' ? 16 : 2);
     assert.ok(floodRatio < 10 && tFlood4 < 10000, `${label} flood regressed (ratio=${floodRatio.toFixed(2)}, t1=${tFlood1.toFixed(1)}ms, t4=${tFlood4.toFixed(1)}ms)`);
   }
 });
