@@ -31,9 +31,14 @@ test('dumpSchema() returns consistent gitea-search-mcp metadata and 5 neutral to
 
   const fnNames = schema.functions.map((f) => f.name).sort();
   assert.deepEqual(fnNames, EXPECTED_NAMES);
-  for (const legacy of ['search_gitea', 'search_gitea_docs', 'read_gitea_file', 'list_gitea_repos', 'search_gitorca']) {
+  for (const legacy of ['search_gitea', 'search_gitea_docs', 'read_gitea_file', 'list_gitea_repos', 'search_gitorca', 'search_gitorca_semantic', 'search_gitorca_hybrid']) {
     assert.ok(!fnNames.includes(legacy), `legacy name ${legacy} must not appear in dumpSchema()`);
   }
+  const docsFn = schema.functions.find((f) => f.name === 'search_docs');
+  assert.deepEqual(docsFn.parameters.properties.mode.enum, ['lexical', 'semantic', 'hybrid']);
+  assert.equal(docsFn.parameters.properties.score_threshold.type, 'number');
+  assert.ok(!docsFn.parameters.required.includes('mode'));
+  assert.ok(!docsFn.parameters.required.includes('score_threshold'));
 });
 
 test('dumpSchema() matches TOOLS inputSchema and valid JSON-Schema contract', () => {

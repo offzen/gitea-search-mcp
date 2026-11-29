@@ -357,6 +357,10 @@ function parseAuditLogs(pathsOrDirs, sinceMs = null) {
         tsMs,
         elapsedMs: typeof rec.elapsed_ms === 'number' ? rec.elapsed_ms : null,
         internalMs: typeof rec.internal_ms === 'number' ? rec.internal_ms : null,
+        searchMode: typeof rec.search_mode === 'string' ? rec.search_mode : (typeof argsMeta.mode === 'string' && tool === 'search_docs' ? argsMeta.mode : null),
+        vectorDegraded: rec.vector_degraded === true,
+        embedMs: typeof rec.embed_ms === 'number' ? rec.embed_ms : null,
+        vectorMs: typeof rec.vector_ms === 'number' ? rec.vector_ms : null,
         hits: typeof rec.hits === 'number' ? rec.hits : null,
         isZeroHit: tool !== 'read_file' && tool !== 'sync_mirror' && rec.hits === 0,
         isError: Boolean(rec.is_error),
@@ -931,6 +935,12 @@ function analyzeSessions(sessions, opts = {}) {
 
   const elapsedMsArr = [];
   const internalMsArr = [];
+  const embedMsArr = [];
+  const vectorMsArr = [];
+  const vectorModes = { lexical: 0, semantic: 0, hybrid: 0 };
+  let vectorDegradedCalls = 0;
+  let vectorObservedCalls = 0;
+  let vectorAttemptedCalls = 0;
 
   for (const sess of scopedSessions) {
     if (!sess.calls.length) {
@@ -956,6 +966,18 @@ function analyzeSessions(sessions, opts = {}) {
       if (c.truncated) truncatedCalls += 1;
       if (typeof c.elapsedMs === 'number') elapsedMsArr.push(c.elapsedMs);
       if (typeof c.internalMs === 'number') internalMsArr.push(c.internalMs);
+      if (typeof c.embedMs === 'number') embedMsArr.push(c.embedMs);
+      if (typeof c.vectorMs === 'number') vectorMsArr.push(c.vectorMs);
+      const effMode = c.searchMode
+        || (c.tool === 'search_hybrid' ? 'hybrid' : (c.tool === 'search_semantic' ? 'semantic' : null));
+      if (effMode && Object.prototype.hasOwnProperty.call(vectorModes, effMode)) {
+        vectorModes[effMode] += 1;
+        vectorObservedCalls += 1;
+        if (effMode === 'semantic' || effMode === 'hybrid') {
+          vectorAttemptedCalls += 1;
+        }
+      }
+      if (c.vectorDegraded) vectorDegradedCalls += 1;
       if (c.turn !== null && c.turn >= 2) turn2PlusCalls += 1;
 
       if (c.turn === null || !sess.totalTools) {
@@ -1005,6 +1027,27 @@ function analyzeSessions(sessions, opts = {}) {
         p50: Number(median(internalMsArr).toFixed(2)),
         mean: Number(mean(internalMsArr).toFixed(2)),
       } : null,
+      ...(vectorObservedCalls > 0 || embedMsArr.length > 0 || vectorMsArr.length > 0 || vectorDegradedCalls > 0 ? {
+        vector: {
+          by_mode: vectorModes,
+          degraded_calls: vectorDegradedCalls,
+          degraded_rate_pct: vectorAttemptedCalls > 0
+            ? Number(((vectorDegradedCalls * 100) / vectorAttemptedCalls).toFixed(1))
+            : 0,
+          embed_ms: embedMsArr.length ? {
+            samples: embedMsArr.length,
+            p50: Math.round(median(embedMsArr)),
+            p95: Math.round(percentile(embedMsArr, 0.95)),
+            mean: Math.round(mean(embedMsArr)),
+          } : null,
+          vector_ms: vectorMsArr.length ? {
+            samples: vectorMsArr.length,
+            p50: Math.round(median(vectorMsArr)),
+            p95: Math.round(percentile(vectorMsArr, 0.95)),
+            mean: Math.round(mean(vectorMsArr)),
+          } : null,
+        },
+      } : {}),
     },
     savings,
   };

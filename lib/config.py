@@ -2,15 +2,60 @@
 # -*- coding: utf-8 -*-
 """Shared effective-configuration resolver for Python entry points."""
 
+import ipaddress
 import json
+import math
 import os
+import re
 import stat
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 PLACEHOLDER_OWNERS = {"myorg", "example-org", "your-org", "your-owner"}
-_SUPPORTED_TOP_LEVEL_KEYS = {"gitea", "storage", "mirror_root", "owners"}
-_SUPPORTED_SECTION_KEYS = {"gitea": {"owners"}, "storage": {"mirror_root"}}
+_SUPPORTED_TOP_LEVEL_KEYS = {"gitea", "storage", "mirror_root", "owners", "vector"}
+_SUPPORTED_KEY_TREE = {
+    "gitea": {"owners": None},
+    "storage": {"mirror_root": None},
+    "vector": {
+        "enabled": None,
+        "default_mode": None,
+        "rrf_k": None,
+        "embedding": {
+            "provider": None,
+            "query_url": None,
+            "model": None,
+            "dimension": None,
+            "query_prefix": None,
+            "max_input_chars": None,
+            "timeout_ms": None,
+        },
+        "store": {
+            "provider": None,
+            "url": None,
+            "collection": None,
+            "repo_filter_mode": None,
+            "timeout_ms": None,
+        },
+    },
+}
+
+_FORBIDDEN_VECTOR_SECRET_KEYS = {
+    "api_key", "apikey", "token", "secret", "password", "passwd",
+    "authorization", "bearer", "access_key", "private_key",
+}
+_VECTOR_MODES = {"lexical", "semantic", "hybrid"}
+_EMBED_PROVIDERS = {"tei", "openai"}
+_STORE_PROVIDERS = {"qdrant", "http"}
+_REPO_FILTER_MODES = {"auto", "qualified", "bare"}
+_COLLECTION_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):\/\/")
+_WS_OR_CTRL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_INT_ENV_RE = re.compile(r"^-?[0-9]+$")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_MAX_SAFE_INT = 9007199254740991
+_MAX_TIMEOUT_MS = 600000
+
 _WARNED_LEGACY_ENV = set()
 _WARNED_MIGRATIONS = set()
 
@@ -41,6 +86,17 @@ def _safe_config_key(path):
     return path if path and all(ch.isalnum() or ch in "_.-" for ch in path) else "<invalid-key-name>"
 
 
+def _collect_unknown_paths(obj, schema, prefix, out):
+    for key, value in obj.items():
+        full_key = f"{prefix}.{key}" if prefix else str(key)
+        if key not in schema:
+            out.append(full_key)
+            continue
+        child_schema = schema[key]
+        if child_schema and isinstance(value, dict):
+            _collect_unknown_paths(value, child_schema, full_key, out)
+
+
 def _config_warnings(data):
     """Report ignored config key paths without ever echoing their values."""
     if not isinstance(data, dict):
@@ -50,10 +106,9 @@ def _config_warnings(data):
         if key not in _SUPPORTED_TOP_LEVEL_KEYS:
             paths.append(str(key))
             continue
-        if key in _SUPPORTED_SECTION_KEYS and isinstance(value, dict):
-            for child in value:
-                if child not in _SUPPORTED_SECTION_KEYS[key]:
-                    paths.append(f"{key}.{child}")
+        section_schema = _SUPPORTED_KEY_TREE.get(key)
+        if section_schema and isinstance(value, dict):
+            _collect_unknown_paths(value, section_schema, key, paths)
     return [
         f'config: key "{_safe_config_key(path)}" is not supported and is ignored'
         for path in sorted(paths)
@@ -112,6 +167,180 @@ def _json_type(value):
     return "object"
 
 
+def _is_strict_int(value):
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return abs(value) <= _MAX_SAFE_INT
+    if isinstance(value, float):
+        return math.isfinite(value) and value.is_integer() and abs(int(value)) <= _MAX_SAFE_INT
+    return False
+
+
+def _as_int(value):
+    return int(value)
+
+
+def _validate_http_url(raw, label, prefix):
+    s = str(raw).strip()
+    if not s:
+        return None
+    if _WS_OR_CTRL_RE.search(s):
+        return f'{prefix}"{label}" must be a valid http(s) URL without whitespace'
+    m = _SCHEME_RE.match(s)
+    if not m or m.group(1).lower() not in ("http", "https"):
+        return f'{prefix}"{label}" must use http:// or https://'
+    after_scheme = s[len(m.group(0)):]
+    authority = re.split(r"[/?#]", after_scheme, maxsplit=1)[0]
+    if not authority:
+        return f'{prefix}"{label}" must include a hostname'
+    if "@" in authority:
+        return f'{prefix}"{label}" must not contain embedded credentials (userinfo@)'
+    try:
+        parsed = urlsplit(s)
+        _ = parsed.port
+    except ValueError:
+        return f'{prefix}"{label}" is not a valid http(s) URL'
+    if not parsed.hostname:
+        return f'{prefix}"{label}" must include a hostname'
+    if parsed.username or parsed.password:
+        return f'{prefix}"{label}" must not contain embedded credentials (userinfo@)'
+    host = parsed.hostname
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return f'{prefix}"{label}" is not a valid http(s) URL'
+    else:
+        labels = host.rstrip(".").split(".")
+        if labels and _ASCII_DIGITS_RE.fullmatch(labels[-1]):
+            try:
+                if len(labels) != 4 or any(not _ASCII_DIGITS_RE.fullmatch(p) for p in labels):
+                    return f'{prefix}"{label}" is not a valid http(s) URL'
+                ipaddress.IPv4Address(host.rstrip("."))
+            except ValueError:
+                return f'{prefix}"{label}" is not a valid http(s) URL'
+    return None
+
+
+def _collect_forbidden_secret_keys(node, prefix_path, out):
+    if isinstance(node, list):
+        for idx, item in enumerate(node):
+            if isinstance(item, (dict, list)):
+                _collect_forbidden_secret_keys(item, f"{prefix_path}.{idx}", out)
+        return
+    if not isinstance(node, dict):
+        return
+    for key in sorted(node.keys()):
+        value = node[key]
+        full_key = f"{prefix_path}.{key}"
+        if str(key).lower() in _FORBIDDEN_VECTOR_SECRET_KEYS:
+            out.append(full_key)
+            continue
+        if isinstance(value, (dict, list)):
+            _collect_forbidden_secret_keys(value, full_key, out)
+
+
+def _validate_vector_section(vector, prefix, errors):
+    secret_keys = []
+    _collect_forbidden_secret_keys(vector, "vector", secret_keys)
+    for key_path in secret_keys:
+        errors.append(
+            f'{prefix}"{_safe_config_key(key_path)}" is not allowed in config.json; '
+            "inject secrets via environment variables (GITEA_EMBED_API_KEY / GITEA_VECTOR_API_KEY)"
+        )
+
+    enabled = vector.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        errors.append(f'{prefix}"vector.enabled" must be a boolean, got {_json_type(enabled)}')
+
+    default_mode = vector.get("default_mode")
+    if default_mode is not None:
+        if not isinstance(default_mode, str):
+            errors.append(f'{prefix}"vector.default_mode" must be a string, got {_json_type(default_mode)}')
+        elif default_mode not in _VECTOR_MODES:
+            errors.append(f'{prefix}"vector.default_mode" must be one of lexical, semantic, hybrid')
+
+    rrf_k = vector.get("rrf_k")
+    if rrf_k is not None:
+        if not _is_strict_int(rrf_k) or _as_int(rrf_k) < 1:
+            errors.append(f'{prefix}"vector.rrf_k" must be an integer >= 1')
+
+    for sub in ("embedding", "store"):
+        val = vector.get(sub)
+        if val is not None and not isinstance(val, dict):
+            errors.append(f'{prefix}"vector.{sub}" must be an object, got {_json_type(val)}')
+
+    emb = vector.get("embedding") if isinstance(vector.get("embedding"), dict) else {}
+    provider = emb.get("provider")
+    if provider is not None:
+        if not isinstance(provider, str):
+            errors.append(f'{prefix}"vector.embedding.provider" must be a string, got {_json_type(provider)}')
+        elif provider not in _EMBED_PROVIDERS:
+            errors.append(f'{prefix}"vector.embedding.provider" must be one of tei, openai')
+
+    query_url = emb.get("query_url")
+    if query_url is not None:
+        if not isinstance(query_url, str):
+            errors.append(f'{prefix}"vector.embedding.query_url" must be a string, got {_json_type(query_url)}')
+        else:
+            url_err = _validate_http_url(query_url, "vector.embedding.query_url", prefix)
+            if url_err:
+                errors.append(url_err)
+
+    for field, val in (
+        ("vector.embedding.model", emb.get("model")),
+        ("vector.embedding.query_prefix", emb.get("query_prefix")),
+    ):
+        if val is not None and not isinstance(val, str):
+            errors.append(f'{prefix}"{field}" must be a string, got {_json_type(val)}')
+
+    for field, val, min_v in (
+        ("vector.embedding.dimension", emb.get("dimension"), 1),
+        ("vector.embedding.max_input_chars", emb.get("max_input_chars"), 1),
+    ):
+        if val is not None and (not _is_strict_int(val) or _as_int(val) < min_v):
+            errors.append(f'{prefix}"{field}" must be an integer >= {min_v}')
+    emb_timeout = emb.get("timeout_ms")
+    if emb_timeout is not None and (not _is_strict_int(emb_timeout) or _as_int(emb_timeout) < 100 or _as_int(emb_timeout) > _MAX_TIMEOUT_MS):
+        errors.append(f'{prefix}"vector.embedding.timeout_ms" must be an integer between 100 and {_MAX_TIMEOUT_MS}')
+
+    store = vector.get("store") if isinstance(vector.get("store"), dict) else {}
+    store_provider = store.get("provider")
+    if store_provider is not None:
+        if not isinstance(store_provider, str):
+            errors.append(f'{prefix}"vector.store.provider" must be a string, got {_json_type(store_provider)}')
+        elif store_provider not in _STORE_PROVIDERS:
+            errors.append(f'{prefix}"vector.store.provider" must be one of qdrant, http')
+
+    store_url = store.get("url")
+    if store_url is not None:
+        if not isinstance(store_url, str):
+            errors.append(f'{prefix}"vector.store.url" must be a string, got {_json_type(store_url)}')
+        else:
+            url_err = _validate_http_url(store_url, "vector.store.url", prefix)
+            if url_err:
+                errors.append(url_err)
+
+    collection = store.get("collection")
+    if collection is not None:
+        if not isinstance(collection, str):
+            errors.append(f'{prefix}"vector.store.collection" must be a string, got {_json_type(collection)}')
+        elif collection.strip() and not _COLLECTION_RE.fullmatch(collection.strip()):
+            errors.append(f'{prefix}"vector.store.collection" must match ^[A-Za-z0-9._-]+$')
+
+    repo_filter_mode = store.get("repo_filter_mode")
+    if repo_filter_mode is not None:
+        if not isinstance(repo_filter_mode, str):
+            errors.append(f'{prefix}"vector.store.repo_filter_mode" must be a string, got {_json_type(repo_filter_mode)}')
+        elif repo_filter_mode not in _REPO_FILTER_MODES:
+            errors.append(f'{prefix}"vector.store.repo_filter_mode" must be one of auto, qualified, bare')
+
+    store_timeout = store.get("timeout_ms")
+    if store_timeout is not None and (not _is_strict_int(store_timeout) or _as_int(store_timeout) < 100 or _as_int(store_timeout) > _MAX_TIMEOUT_MS):
+        errors.append(f'{prefix}"vector.store.timeout_ms" must be an integer between 100 and {_MAX_TIMEOUT_MS}')
+
+
 def _read_config(explicit_config=None, project_dir=None):
     """Return (data, path, source, errors, migration_warning); never raises for a bad/missing config file.
 
@@ -155,7 +384,7 @@ def _validate_config(data, full):
     if not isinstance(data, dict):
         return [prefix + f"top-level value must be a JSON object, got {_json_type(data)}"]
     errors = []
-    for section in ("storage", "gitea"):
+    for section in ("storage", "gitea", "vector"):
         value = data.get(section)
         if value is not None and not isinstance(value, dict):
             errors.append(prefix + f'"{section}" must be an object, got {_json_type(value)}')
@@ -174,10 +403,12 @@ def _validate_config(data, full):
             if not isinstance(item, str):
                 errors.append(prefix + f'"{label}" items must be strings, item {index} is {_json_type(item)}')
                 break
+    if isinstance(data.get("vector"), dict):
+        _validate_vector_section(data["vector"], prefix, errors)
     return errors
 
 
-def _owners(raw):
+def _split_csv(raw):
     if isinstance(raw, list):
         values = raw
     else:
@@ -192,10 +423,240 @@ def _pick_owners(layers):
     equivalent to "not set", so the next layer is consulted (lib/config.mjs does the same).
     """
     for raw, source in layers:
-        names = _owners(raw)
+        names = _split_csv(raw)
         if names:
             return names, source
     return [], "missing"
+
+
+def _parse_bool_env(name, errors):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    norm = str(raw).strip().lower()
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    errors.append(f"invalid env {name}: must be a boolean (1/true/0/false)")
+    return None
+
+
+def _parse_int_env(name, min_v, errors):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    trimmed = str(raw).strip()
+    if not _INT_ENV_RE.fullmatch(trimmed):
+        errors.append(f"invalid env {name}: must be an integer >= {min_v}")
+        return None
+    num = int(trimmed, 10)
+    if abs(num) > _MAX_SAFE_INT or num < min_v:
+        errors.append(f"invalid env {name}: must be an integer >= {min_v}")
+        return None
+    return num
+
+
+def _resolve_vector_config(loaded_data, file_source, errors):
+    file_vec = loaded_data.get("vector") if isinstance(loaded_data.get("vector"), dict) else {}
+    file_emb = file_vec.get("embedding") if isinstance(file_vec.get("embedding"), dict) else {}
+    file_store = file_vec.get("store") if isinstance(file_vec.get("store"), dict) else {}
+    sources = {}
+
+    env_enabled = _parse_bool_env("GITEA_VECTOR_ENABLED", errors)
+    if env_enabled is not None:
+        enabled = env_enabled
+        sources["enabled"] = "env"
+    elif isinstance(file_vec.get("enabled"), bool):
+        enabled = file_vec["enabled"]
+        sources["enabled"] = file_source
+    else:
+        enabled = False
+        sources["enabled"] = "default"
+
+    env_mode_raw = (os.environ.get("GITEA_VECTOR_DEFAULT_MODE") or "").strip()
+    if env_mode_raw:
+        if env_mode_raw not in _VECTOR_MODES:
+            errors.append("invalid env GITEA_VECTOR_DEFAULT_MODE: must be one of lexical, semantic, hybrid")
+            default_mode = "hybrid" if enabled else "lexical"
+        else:
+            default_mode = env_mode_raw
+        sources["default_mode"] = "env"
+    elif isinstance(file_vec.get("default_mode"), str) and file_vec.get("default_mode"):
+        default_mode = file_vec["default_mode"]
+        sources["default_mode"] = file_source
+    else:
+        default_mode = "hybrid" if enabled else "lexical"
+        sources["default_mode"] = "default"
+
+    if _is_strict_int(file_vec.get("rrf_k")):
+        rrf_k = _as_int(file_vec["rrf_k"])
+        sources["rrf_k"] = file_source
+    else:
+        rrf_k = 60
+        sources["rrf_k"] = "default"
+
+    env_emb_provider = (os.environ.get("GITEA_EMBED_PROVIDER") or "").strip()
+    if env_emb_provider:
+        if env_emb_provider not in _EMBED_PROVIDERS:
+            errors.append("invalid env GITEA_EMBED_PROVIDER: must be one of tei, openai")
+            emb_provider = "tei"
+        else:
+            emb_provider = env_emb_provider
+        sources["embedding.provider"] = "env"
+    elif isinstance(file_emb.get("provider"), str) and file_emb.get("provider"):
+        emb_provider = file_emb["provider"]
+        sources["embedding.provider"] = file_source
+    else:
+        emb_provider = "tei"
+        sources["embedding.provider"] = "default"
+
+    env_query_url = (os.environ.get("GITEA_EMBED_QUERY_URL") or "").strip()
+    had_query_url_err = False
+    if env_query_url:
+        err = _validate_http_url(env_query_url, "GITEA_EMBED_QUERY_URL", "invalid env: ")
+        if err:
+            errors.append(err)
+            had_query_url_err = True
+            query_url = ""
+        else:
+            query_url = env_query_url
+        sources["embedding.query_url"] = "env"
+    elif isinstance(file_emb.get("query_url"), str) and file_emb.get("query_url").strip():
+        query_url = file_emb["query_url"].strip()
+        sources["embedding.query_url"] = file_source
+    else:
+        query_url = ""
+        sources["embedding.query_url"] = "default"
+
+    env_model = (os.environ.get("GITEA_EMBED_MODEL") or "").strip()
+    if env_model:
+        model = env_model
+        sources["embedding.model"] = "env"
+    elif isinstance(file_emb.get("model"), str) and file_emb.get("model").strip():
+        model = file_emb["model"].strip()
+        sources["embedding.model"] = file_source
+    else:
+        model = "bge-small-zh-v1.5"
+        sources["embedding.model"] = "default"
+
+    env_dim = _parse_int_env("GITEA_EMBED_DIMENSION", 1, errors)
+    if env_dim is not None:
+        dimension = env_dim
+        sources["embedding.dimension"] = "env"
+    elif _is_strict_int(file_emb.get("dimension")):
+        dimension = _as_int(file_emb["dimension"])
+        sources["embedding.dimension"] = file_source
+    else:
+        dimension = 512
+        sources["embedding.dimension"] = "default"
+
+    if "GITEA_EMBED_QUERY_PREFIX" in os.environ:
+        query_prefix = str(os.environ["GITEA_EMBED_QUERY_PREFIX"])
+        sources["embedding.query_prefix"] = "env"
+    elif isinstance(file_emb.get("query_prefix"), str):
+        query_prefix = file_emb["query_prefix"]
+        sources["embedding.query_prefix"] = file_source
+    else:
+        query_prefix = ""
+        sources["embedding.query_prefix"] = "default"
+
+    max_input_chars = _as_int(file_emb["max_input_chars"]) if _is_strict_int(file_emb.get("max_input_chars")) else 1200
+    emb_timeout_ms = _as_int(file_emb["timeout_ms"]) if _is_strict_int(file_emb.get("timeout_ms")) else 15000
+
+    env_store_provider = (os.environ.get("GITEA_VECTOR_STORE") or "").strip()
+    if env_store_provider:
+        if env_store_provider not in _STORE_PROVIDERS:
+            errors.append("invalid env GITEA_VECTOR_STORE: must be one of qdrant, http")
+            store_provider = "qdrant"
+        else:
+            store_provider = env_store_provider
+        sources["store.provider"] = "env"
+    elif isinstance(file_store.get("provider"), str) and file_store.get("provider"):
+        store_provider = file_store["provider"]
+        sources["store.provider"] = file_source
+    else:
+        store_provider = "qdrant"
+        sources["store.provider"] = "default"
+
+    env_store_url = (os.environ.get("GITEA_VECTOR_URL") or "").strip()
+    had_store_url_err = False
+    if env_store_url:
+        err = _validate_http_url(env_store_url, "GITEA_VECTOR_URL", "invalid env: ")
+        if err:
+            errors.append(err)
+            had_store_url_err = True
+            store_url = ""
+        else:
+            store_url = env_store_url
+        sources["store.url"] = "env"
+    elif isinstance(file_store.get("url"), str) and file_store.get("url").strip():
+        store_url = file_store["url"].strip()
+        sources["store.url"] = file_source
+    else:
+        store_url = ""
+        sources["store.url"] = "default"
+
+    env_collection = (os.environ.get("GITEA_VECTOR_COLLECTION") or "").strip()
+    if env_collection:
+        if not _COLLECTION_RE.fullmatch(env_collection):
+            errors.append("invalid env GITEA_VECTOR_COLLECTION: must match ^[A-Za-z0-9._-]+$")
+        collection = env_collection
+        sources["store.collection"] = "env"
+    elif isinstance(file_store.get("collection"), str) and file_store.get("collection").strip():
+        collection = file_store["collection"].strip()
+        sources["store.collection"] = file_source
+    else:
+        collection = "gitea_docs_v2"
+        sources["store.collection"] = "default"
+
+    env_repo_filter_mode = (os.environ.get("GITEA_VECTOR_REPO_FILTER_MODE") or "").strip()
+    if env_repo_filter_mode:
+        if env_repo_filter_mode not in _REPO_FILTER_MODES:
+            errors.append("invalid env GITEA_VECTOR_REPO_FILTER_MODE: must be one of auto, qualified, bare")
+            repo_filter_mode = "auto"
+        else:
+            repo_filter_mode = env_repo_filter_mode
+        sources["store.repo_filter_mode"] = "env"
+    elif isinstance(file_store.get("repo_filter_mode"), str) and file_store.get("repo_filter_mode"):
+        repo_filter_mode = file_store["repo_filter_mode"]
+        sources["store.repo_filter_mode"] = file_source
+    else:
+        repo_filter_mode = "auto"
+        sources["store.repo_filter_mode"] = "default"
+
+    store_timeout_ms = _as_int(file_store["timeout_ms"]) if _is_strict_int(file_store.get("timeout_ms")) else 15000
+
+    if enabled:
+        if not query_url and not had_query_url_err:
+            errors.append("vector.embedding.query_url is required when vector.enabled is true")
+        if not store_url and not had_store_url_err:
+            errors.append("vector.store.url is required when vector.enabled is true")
+
+    return {
+        "enabled": enabled,
+        "default_mode": default_mode,
+        "rrf_k": rrf_k,
+        "embedding": {
+            "provider": emb_provider,
+            "query_url": query_url,
+            "model": model,
+            "dimension": dimension,
+            "query_prefix": query_prefix,
+            "max_input_chars": max_input_chars,
+            "timeout_ms": emb_timeout_ms,
+            "api_key_configured": bool((os.environ.get("GITEA_EMBED_API_KEY") or "").strip()),
+        },
+        "store": {
+            "provider": store_provider,
+            "url": store_url,
+            "collection": collection,
+            "repo_filter_mode": repo_filter_mode,
+            "timeout_ms": store_timeout_ms,
+            "api_key_configured": bool((os.environ.get("GITEA_VECTOR_API_KEY") or "").strip()),
+        },
+        "sources": sources,
+    }
 
 
 def resolve_config(cli_root=None, cli_owners=None, config_path=None, project_dir=None):
@@ -246,6 +707,8 @@ def resolve_config(cli_root=None, cli_owners=None, config_path=None, project_dir
     elif any(owner.lower() in PLACEHOLDER_OWNERS for owner in owners):
         errors.append("owners contain a placeholder value")
 
+    vector = _resolve_vector_config(cfg, file_source, errors)
+
     return {
         "mirror_root": os.path.abspath(os.path.expanduser(str(root))),
         "owners": owners,
@@ -254,6 +717,7 @@ def resolve_config(cli_root=None, cli_owners=None, config_path=None, project_dir
         "valid": not errors,
         "errors": errors,
         "warnings": warnings,
+        "vector": vector,
     }
 
 

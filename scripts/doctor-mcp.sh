@@ -209,4 +209,90 @@ else
 fi
 
 node "$ROOT_DIR/scripts/probe-stdio.mjs" "$ROOT_DIR/bin/mcp-server" "$QUERY"
+
+# Read-only vector health probe when vector.enabled=true (zero output when disabled; secrets read only from os.environ).
+python3 - "$ROOT_DIR/lib" <<'PY' || true
+import json, os, sys, urllib.error, urllib.parse, urllib.request
+for _s in (sys.stdout, sys.stderr):
+    if _s is not None and hasattr(_s, "reconfigure"):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+sys.path.insert(0, sys.argv[1])
+try:
+    from config import resolve_config
+except Exception:
+    sys.exit(0)
+cfg = resolve_config(project_dir=os.path.dirname(sys.argv[1]))
+vec = cfg.get("vector") or {}
+if not vec.get("enabled"):
+    sys.exit(0)
+print("Vector query adapter (opt-in) read-only health check:")
+if not cfg.get("valid"):
+    print("  WARN: config invalid: " + "; ".join(cfg.get("errors") or []))
+    sys.exit(0)
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirects disabled", headers, fp)
+def _safe_err(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"URLError ({type(exc.reason).__name__})"
+    return type(exc).__name__
+opener = urllib.request.build_opener(_NoRedirect)
+emb = vec["embedding"]
+store = vec["store"]
+ping_vec = None
+try:
+    headers = {"Content-Type": "application/json"}
+    ekey = (os.environ.get("GITEA_EMBED_API_KEY") or "").strip()
+    if any(ch in ekey for ch in ("\r", "\n", "\x00")):
+        print(f"  WARN: Embedding ({emb['provider']}) probe failed: invalid GITEA_EMBED_API_KEY header characters")
+    else:
+        if ekey:
+            headers["Authorization"] = f"Bearer {ekey}"
+        body = {"model": emb["model"], "input": ["ping"]} if emb["provider"] == "openai" else {"inputs": ["ping"], "truncate": True}
+        req = urllib.request.Request(emb["query_url"], data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+        with opener.open(req, timeout=min(10.0, emb.get("timeout_ms", 15000) / 1000.0)) as r:
+            data = json.loads(r.read(8 * 1024 * 1024).decode("utf-8", errors="replace"))
+        v = data["data"][0]["embedding"] if emb["provider"] == "openai" else (data[0] if isinstance(data, list) and data and isinstance(data[0], list) else data)
+        dim_ok = isinstance(v, list) and len(v) == int(emb["dimension"])
+        if dim_ok:
+            ping_vec = v
+        print(f"  Embedding ({emb['provider']}): {'OK' if dim_ok else 'WARN'} (dim={len(v) if isinstance(v, list) else '?'}, expected={emb['dimension']})")
+except Exception as exc:
+    print(f"  WARN: Embedding ({emb['provider']}) probe failed: {_safe_err(exc)}")
+try:
+    skey = (os.environ.get("GITEA_VECTOR_API_KEY") or "").strip()
+    if any(ch in skey for ch in ("\r", "\n", "\x00")):
+        print(f"  WARN: VectorStore ({store.get('provider')}) probe failed: invalid GITEA_VECTOR_API_KEY header characters")
+    elif store.get("provider") == "http":
+        headers = {"Content-Type": "application/json"}
+        if skey:
+            headers["Authorization"] = f"Bearer {skey}"
+        payload = {"query": "ping", "vector": ping_vec or [0.0] * int(emb["dimension"]), "limit": 1, "repos": [], "kinds": []}
+        req = urllib.request.Request(store["url"], data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with opener.open(req, timeout=min(10.0, store.get("timeout_ms", 15000) / 1000.0)) as r:
+            info = json.loads(r.read(8 * 1024 * 1024).decode("utf-8", errors="replace"))
+        ok_shape = isinstance(info, (dict, list))
+        print(f"  VectorStore (http): {'OK' if ok_shape else 'WARN'}")
+    else:
+        headers = {}
+        if skey:
+            headers["api-key"] = skey
+        col = urllib.parse.quote(store["collection"], safe="")
+        req = urllib.request.Request(f"{store['url'].rstrip('/')}/collections/{col}", headers=headers, method="GET")
+        with opener.open(req, timeout=min(10.0, store.get("timeout_ms", 15000) / 1000.0)) as r:
+            info = json.loads(r.read(8 * 1024 * 1024).decode("utf-8", errors="replace")).get("result") or {}
+        vecs_cfg = ((info.get("config") or {}).get("params") or {}).get("vectors")
+        size = vecs_cfg.get("size") if isinstance(vecs_cfg, dict) and "size" in vecs_cfg else None
+        pts = info.get("points_count")
+        dim_ok = size is None or int(size) == int(emb["dimension"])
+        print(f"  Qdrant ({store['collection']}): {'OK' if dim_ok else 'WARN'} (points={pts}, size={size}, expected={emb['dimension']})")
+except Exception as exc:
+    print(f"  WARN: VectorStore ({store.get('provider')}) probe failed: {_safe_err(exc)}")
+PY
+
 printf '\nIf the probe passes, reload your MCP host (Claude Desktop / Cursor / Cline / DSH) and verify its actual tool table.\n'

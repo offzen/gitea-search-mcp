@@ -1,0 +1,507 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: Apache-2.0
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { canonicalDocKey, fuseRrf } from '../lib/vector-rrf.mjs';
+import { createVectorStore, matchLocalMirrorRepos } from '../lib/vector-store.mjs';
+import { embedQuery } from '../lib/vector-embed.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PY = process.platform === 'win32' ? 'python' : 'python3';
+const POSIX = process.platform !== 'win32';
+
+function git(args, options = {}) {
+  const r = spawnSync('git', args, { encoding: 'utf8', ...options });
+  assert.equal(r.status, 0, `git ${args.join(' ')}\n${r.stderr}`);
+  return r;
+}
+
+async function startMockServers(t, state) {
+  const embedServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(Buffer.from(c)));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      state.embedCalls.push({ url: req.url, auth: req.headers.authorization || '', body });
+      if (state.embedMode === 'redirect_302') {
+        res.writeHead(302, { Location: 'http://127.0.0.1:9/steal-token' });
+        res.end();
+        return;
+      }
+      if (state.embedMode === 'http_500') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'boom' }));
+        return;
+      }
+      if (state.expectedEmbedKey && req.headers.authorization !== `Bearer ${state.expectedEmbedKey}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      const vec = state.embedMode === 'wrong_dim' ? [0.1, 0.2] : [0.5, 0.5, 0.5, 0.5];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/v1/embeddings') {
+        res.end(JSON.stringify({ object: 'list', data: [{ index: 0, embedding: vec }] }));
+      } else {
+        res.end(JSON.stringify([vec]));
+      }
+    });
+  });
+
+  const qdrantServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(Buffer.from(c)));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const parsed = body ? JSON.parse(body) : {};
+      state.qdrantCalls.push({
+        url: req.url,
+        apiKey: req.headers['api-key'] || '',
+        auth: req.headers.authorization || '',
+        body: parsed,
+      });
+      if (state.qdrantMode === 'redirect_302') {
+        res.writeHead(302, { Location: 'http://127.0.0.1:9/ssrf' });
+        res.end();
+        return;
+      }
+      if (state.qdrantMode === 'http_500') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: { error: 'qdrant down' } }));
+        return;
+      }
+      if (req.url === '/generic-http-search') {
+        if (state.expectedQdrantKey && req.headers.authorization !== `Bearer ${state.expectedQdrantKey}`) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ results: state.genericHttpResults || [] }));
+        return;
+      }
+      if (state.expectedQdrantKey && req.headers['api-key'] !== state.expectedQdrantKey) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: { error: 'unauthorized' } }));
+        return;
+      }
+      const hits = state.qdrantHits.filter((h) => {
+        if (typeof parsed.score_threshold === 'number' && h.score < parsed.score_threshold) return false;
+        const must = parsed.filter?.must || [];
+        for (const cond of must) {
+          const val = h.payload?.[cond.key];
+          if (cond.match?.any && !cond.match.any.includes(val)) return false;
+        }
+        return true;
+      });
+      if (req.url.endsWith('/points/search/groups')) {
+        if (state.qdrantMode === 'no_groups') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: { error: 'not supported' } }));
+          return;
+        }
+        const groups = [];
+        const seen = new Set();
+        for (const h of hits) {
+          const dk = h.payload.doc_key;
+          if (!dk) continue; // Real Qdrant ignores points missing group_by field
+          if (seen.has(dk)) continue;
+          seen.add(dk);
+          groups.push({ id: dk, hits: [h] });
+          if (groups.length >= (parsed.limit || 20)) break;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ result: { groups } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ result: hits.slice(0, parsed.limit || 20) }));
+    });
+  });
+
+  await new Promise((resolve) => embedServer.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => qdrantServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    embedServer.close();
+    qdrantServer.close();
+  });
+  return {
+    embedPort: embedServer.address().port,
+    qdrantPort: qdrantServer.address().port,
+  };
+}
+
+function makeFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-vec-search-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mirror = path.join(dir, 'mirror');
+
+  function addRepo(owner, name, files) {
+    const work = path.join(dir, `w-${owner}-${name}`);
+    git(['init', '-q', '-b', 'main', work]);
+    git(['-C', work, 'config', 'user.name', 'Test']);
+    git(['-C', work, 'config', 'user.email', 'test@example.invalid']);
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(work, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+    git(['-C', work, 'add', '-A']);
+    git(['-C', work, 'commit', '-q', '-m', 'init']);
+    const bare = path.join(mirror, owner, `${name}.git`);
+    fs.mkdirSync(path.dirname(bare), { recursive: true });
+    git(['clone', '-q', '--bare', work, bare]);
+  }
+
+  addRepo('team-a', 'app-docs', {
+    'docs/oom.md': '# OOM Recovery Guide\n\nMemory cgroup out of memory troubleshooting guide.\n',
+    'docs/caddy.md': '# Caddy Proxy\n\nReverse proxy certificate renewal notes.\n',
+  });
+  addRepo('team-a', 'shared-docs', {
+    'docs/shared.md': '# Team A Shared Name\n\nOwned by team-a.\n',
+  });
+  addRepo('team-b', 'shared-docs', {
+    'docs/shared.md': '# Team B Shared Name\n\nOwned by team-b; ambiguous bare name must fail closed.\n',
+  });
+  addRepo('team-b', 'secret-docs', {
+    'docs/other.md': '# Team B Private\n\nShould never leak when owners=["team-a"].\n',
+  });
+  fs.writeFileSync(path.join(mirror, 'last_sync'), '2026-11-29 00:00:00\n');
+
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    GITEA_MIRROR_ROOT: mirror,
+    GITEA_OWNERS: 'team-a',
+    GITEA_ALLOW_NO_JIEBA: '1',
+  };
+  for (const key of Object.keys(env)) {
+    if (/^(GITQ_|GTS_|GITEA_SEARCH_|GITEA_VECTOR_|GITEA_EMBED_)/.test(key)) delete env[key];
+  }
+  const idx = spawnSync(PY, [path.join(ROOT, 'lib', 'indexer.py'), '--build', '--full'], { encoding: 'utf8', env, timeout: 15000 });
+  assert.equal(idx.status, 0, idx.stderr);
+
+  if (!POSIX) {
+    const wrapper = path.join(dir, 'gts-wrapper.cmd');
+    fs.writeFileSync(wrapper, `@echo off\r\n${PY} "${path.join(ROOT, 'bin', 'gts')}" %*\r\n`);
+    env.GITEA_SEARCH_CLI = wrapper;
+  }
+  return { dir, mirror, home, env };
+}
+
+async function withMcpClient(env, fn) {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(ROOT, 'bin', 'mcp-server')],
+    env,
+    stderr: 'pipe',
+  });
+  const errChunks = [];
+  transport.stderr?.on('data', (c) => errChunks.push(Buffer.from(c)));
+  const client = new Client({ name: 'vec-search-test', version: '1.0.0' }, { capabilities: {} });
+  try {
+    await client.connect(transport);
+    return await fn(client, () => Buffer.concat(errChunks).toString('utf8'));
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+test('fuseRrf merges by 3D key (owner/repo\\0ref\\0path), separates refs, and demotes backup repos/paths', () => {
+  const fts = [
+    { repo: 'team-a/core', ref: 'main', path: 'backup/a.md', title: 'Backup Path', snippet: 'old' },
+    { repo: 'team-a/core', ref: 'main', path: 'b.md', title: 'Core', snippet: 'core', redacted_count: 2, redacted_rules: ['kv_secret'] },
+  ];
+  const vec = [
+    // Even if vector row had a legacy 2D doc_key, canonicalDocKey merges on 3D (repo, ref, path)
+    { doc_key: 'core\0b.md', repo: 'team-a/core', ref: 'main', path: 'b.md', title: 'Core', snippet: 'vec core', score: 0.92 },
+    { repo: 'team-a/core', ref: 'release', path: 'b.md', title: 'Core Release', snippet: 'rel branch', score: 0.89 },
+    { repo: 'team-a/sem', ref: 'main', path: 'c.md', title: 'Sem', snippet: 'vec only', score: 0.85 },
+  ];
+  assert.equal(canonicalDocKey(vec[0]), 'team-a/core\0main\0b.md');
+  const fused = fuseRrf(fts, vec, { k: 60, limit: 5 });
+  assert.equal(fused.results[0].path, 'b.md');
+  assert.equal(fused.results[0].ref, 'main');
+  assert.equal(fused.results[0].fusion_tag, 'FTS5#2+向量#1');
+  assert.equal(fused.results[0].redacted_count, 2);
+  assert.deepEqual(fused.results[0].redacted_rules, ['kv_secret']);
+  // Distinct ref ('release') is not collapsed into 'main'
+  assert.equal(fused.results[1].ref, 'release');
+  assert.equal(fused.results[1].fusion_tag, '仅向量#2');
+  // Backup path ('backup/a.md') is gently downranked below non-backup single-source hit
+  assert.equal(fused.results[2].path, 'c.md');
+  assert.equal(fused.results[3].path, 'backup/a.md');
+  assert.equal(fused.results[3].is_backup, true);
+});
+
+test('vector-store handles legacy bare-repo payloads (no owner, no doc_key, text field), blocks ambiguous bare names, and rejects 302 redirects', async (t) => {
+  const fx = makeFixture(t);
+  const state = {
+    embedMode: 'normal',
+    qdrantMode: 'normal',
+    expectedEmbedKey: '',
+    expectedQdrantKey: 'vec-key-789',
+    embedCalls: [],
+    qdrantCalls: [],
+    qdrantHits: [
+      // Legacy bare-repo payload: no owner, no doc_key, uses `text` with multi-line YAML secret block!
+      {
+        id: 101,
+        score: 0.94,
+        payload: {
+          repo: 'app-docs',
+          ref: 'main',
+          path: 'docs/oom.md',
+          kind: 'doc',
+          chunk_idx: 0,
+          text: 'Legacy bare repo chunk 0\npassword: |\n  MultiLineYamlSecret998877\nsafe_tail: ok',
+        },
+      },
+      {
+        id: 102,
+        score: 0.88,
+        payload: { repo: 'app-docs', ref: 'main', path: 'docs/oom.md', kind: 'doc', chunk_idx: 1, text: 'Duplicate chunk of same doc' },
+      },
+      // Ambiguous bare repo (exists under both team-a/shared-docs.git and team-b/shared-docs.git): MUST fail closed!
+      {
+        id: 103,
+        score: 0.99,
+        payload: { repo: 'shared-docs', ref: 'main', path: 'docs/shared.md', kind: 'doc', chunk_idx: 0, text: 'Ambiguous bare name must drop' },
+      },
+      // Unknown unmirrored bare repo: MUST fail closed!
+      {
+        id: 104,
+        score: 0.98,
+        payload: { repo: 'unmirrored-repo', ref: 'main', path: 'docs/x.md', kind: 'doc', chunk_idx: 0, text: 'Unmirrored must drop' },
+      },
+    ],
+    genericHttpResults: [
+      { repo: 'app-docs', ref: 'main', path: 'docs/caddy.md', kind: 'doc', text: 'Generic HTTP adapter hit', score: 0.91 },
+      { repo: 'shared-docs', ref: 'main', path: 'docs/shared.md', kind: 'doc', text: 'Ambiguous bare drop', score: 0.99 },
+      { repo: 'team-a/shared-docs', ref: 'main', path: 'docs/shared.md', kind: 'doc', text: 'Qualified shared allowed', score: 0.87 },
+    ],
+  };
+  const { embedPort, qdrantPort } = await startMockServers(t, state);
+  const mirrorInv = matchLocalMirrorRepos(fx.mirror, ['team-a'], '', fx.env);
+  assert.equal(mirrorInv.unambiguousBareToQualified.get('app-docs'), 'team-a/app-docs');
+  assert.equal(mirrorInv.unambiguousBareToQualified.has('shared-docs'), false, 'colliding bare name must not be auto-mapped');
+
+  // 1) Legacy Qdrant collection without doc_key returns groups:[], transparently falls back to /points/search,
+  //    canonicalizes app-docs -> team-a/app-docs, deduplicates chunk_idx 0/1, and drops ambiguous/unmirrored hits
+  const qdrantStore = createVectorStore(
+    { store: { provider: 'qdrant', url: `http://127.0.0.1:${qdrantPort}`, collection: 'legacy_docs_v1', repo_filter_mode: 'auto' } },
+    { env: { GITEA_VECTOR_API_KEY: 'vec-key-789' } },
+  );
+  const qRes = await qdrantStore.search({ vector: [0.5, 0.5, 0.5, 0.5], limit: 5, mirrorInv });
+  assert.equal(qRes.groupedServerSide, false);
+  assert.equal(qRes.results.length, 1);
+  assert.equal(qRes.results[0].repo, 'team-a/app-docs');
+  assert.equal(qRes.results[0].doc_key, 'team-a/app-docs\0main\0docs/oom.md');
+  assert.equal(qRes.results[0].snippet.includes('MultiLineYamlSecret998877'), false, 'multi-line YAML block secret must be redacted before flattening');
+  assert.match(qRes.results[0].snippet, /\[SECRET_REDACTED:kv_secret\]/);
+  assert.ok(qRes.results[0].redacted_count >= 1);
+
+  // 1b) repo_filter_mode="qualified" strictly rejects ownerless bare payloads even when locally unique
+  const strictStore = createVectorStore(
+    { store: { provider: 'qdrant', url: `http://127.0.0.1:${qdrantPort}`, collection: 'legacy_docs_v1', repo_filter_mode: 'qualified' } },
+    { env: { GITEA_VECTOR_API_KEY: 'vec-key-789' } },
+  );
+  const strictRes = await strictStore.search({ vector: [0.5, 0.5, 0.5, 0.5], limit: 5, mirrorInv });
+  assert.equal(strictRes.results.length, 0);
+
+  // 1c) Python fnmatch parity (`[^a]*` treats `^` literally: matches leading `^` or `a`, NOT negated like JS regex) & symlinked .git rejection
+  const fnmInv = matchLocalMirrorRepos(fx.mirror, ['team-a'], '', { ...fx.env, GITEA_EXCLUDE_REPOS: '[^a]*' });
+  assert.equal(fnmInv.matchedRepos.includes('team-a/app-docs'), false, 'Python fnmatch [^a]* matches leading "a" and excludes app-docs');
+  assert.equal(fnmInv.matchedRepos.includes('team-a/shared-docs'), true, 'Python fnmatch [^a]* must not negate like JS regex to exclude shared-docs');
+  if (POSIX) {
+    const symGit = path.join(fx.mirror, 'team-a', 'sym-escape.git');
+    fs.symlinkSync(path.join(fx.mirror, 'team-b', 'secret-docs.git'), symGit);
+    try {
+      const symInv = matchLocalMirrorRepos(fx.mirror, ['team-a'], '', fx.env);
+      assert.equal(symInv.matchedRepos.includes('team-a/sym-escape'), false, 'symlinked .git must not be whitelisted');
+    } finally {
+      fs.unlinkSync(symGit);
+    }
+  }
+
+  // 2) Generic HTTP store provider ("http") with Bearer auth + whitelist canonicalization
+  const httpStore = createVectorStore(
+    { store: { provider: 'http', url: `http://127.0.0.1:${qdrantPort}/generic-http-search`, collection: 'custom' } },
+    { env: { GITEA_VECTOR_API_KEY: 'vec-key-789' } },
+  );
+  const hRes = await httpStore.search({ query: 'caddy', vector: [0.5, 0.5, 0.5, 0.5], limit: 5, mirrorInv });
+  assert.deepEqual(hRes.results.map((r) => r.repo), ['team-a/app-docs', 'team-a/shared-docs']);
+
+  // 3) 302 redirect SSRF / credential-leak guard on both embedQuery and VectorStore
+  state.embedMode = 'redirect_302';
+  await assert.rejects(
+    () => embedQuery('test', { embedding: { provider: 'tei', query_url: `http://127.0.0.1:${embedPort}/embed`, dimension: 4 } }),
+    /EMBED_NETWORK_ERROR/,
+  );
+  state.embedMode = 'normal';
+  state.qdrantMode = 'redirect_302';
+  await assert.rejects(
+    () => qdrantStore.search({ vector: [0.5, 0.5, 0.5, 0.5], limit: 5, mirrorInv }),
+    /VECTOR_NETWORK_ERROR/,
+  );
+});
+
+test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation, redaction, and degradation over MCP stdio', { timeout: 30000 }, async (t) => {
+  const fx = makeFixture(t);
+  const fakeSecret = ['ghp', '0123456789abcdef0123456789abcdef0123'].join('_');
+  const state = {
+    embedMode: 'normal',
+    qdrantMode: 'normal',
+    expectedEmbedKey: 'emb-secret-123',
+    expectedQdrantKey: 'qdr-secret-456',
+    embedCalls: [],
+    qdrantCalls: [],
+    qdrantHits: [
+      // Legacy bare repo hit matching FTS5 team-a/app-docs@main:docs/oom.md!
+      {
+        id: 1,
+        score: 0.95,
+        payload: {
+          repo: 'app-docs',
+          ref: 'main',
+          path: 'docs/oom.md',
+          kind: 'doc',
+          text: `Memory cgroup OOM troubleshooting token ${fakeSecret}`,
+        },
+      },
+      // Sensitive path hit must be blocked at MCP exit
+      {
+        id: 2,
+        score: 0.91,
+        payload: {
+          repo: 'team-a/app-docs',
+          ref: 'main',
+          path: '.env',
+          kind: 'config',
+          text: 'SHOULD_BE_BLOCKED_SENSITIVE_PATH',
+        },
+      },
+      // Cross-tenant team-b hit must never leak
+      {
+        id: 3,
+        score: 0.99,
+        payload: {
+          owner: 'team-b',
+          repo: 'team-b/secret-docs',
+          ref: 'main',
+          path: 'docs/other.md',
+          kind: 'doc',
+          text: 'Team B leak check',
+        },
+      },
+    ],
+  };
+  const { embedPort, qdrantPort } = await startMockServers(t, state);
+
+  const envEnabled = {
+    ...fx.env,
+    GITEA_VECTOR_ENABLED: '1',
+    GITEA_EMBED_PROVIDER: 'tei',
+    GITEA_EMBED_QUERY_URL: `http://127.0.0.1:${embedPort}/embed`,
+    GITEA_EMBED_DIMENSION: '4',
+    GITEA_EMBED_API_KEY: 'emb-secret-123',
+    GITEA_VECTOR_URL: `http://127.0.0.1:${qdrantPort}`,
+    GITEA_VECTOR_COLLECTION: 'lab_v2',
+    GITEA_VECTOR_API_KEY: 'qdr-secret-456',
+  };
+
+  await withMcpClient(envEnabled, async (client, getStderr) => {
+    // 1. Hybrid search: bare-repo payload canonicalizes to team-a/app-docs and RRF-fuses with FTS5#1+向量#1!
+    const hyb = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'hybrid' } });
+    assert.notEqual(hyb.isError, true, hyb.content?.[0]?.text);
+    const hybText = hyb.content[0].text;
+    assert.match(hybText, /FTS5 \+ 向量 RRF/);
+    assert.match(hybText, /\[team-a\/app-docs@main\] docs\/oom\.md/);
+    assert.match(hybText, /FTS5#1\+向量#1/);
+    assert.equal(hybText.includes('team-b/secret-docs'), false, 'must isolate owners');
+    assert.equal(hybText.includes('SHOULD_BE_BLOCKED_SENSITIVE_PATH'), false);
+    assert.match(hybText, /已屏蔽 1 篇敏感路径命中/);
+
+    assert.equal(state.embedCalls[0].auth, 'Bearer emb-secret-123');
+    const sentRepoAny = state.qdrantCalls[0].body.filter.must[0].match.any;
+    assert.ok(sentRepoAny.includes('team-a/app-docs') && sentRepoAny.includes('app-docs'));
+    assert.equal(sentRepoAny.includes('shared-docs'), false, 'colliding bare name must not be sent in server filter');
+
+    // 2. Semantic search via legacy alias + score_threshold + secret redaction on vector snippet
+    state.qdrantMode = 'no_groups';
+    const sem = await client.callTool({ name: 'search_gitorca_semantic', arguments: { query: 'container crash', score_threshold: 0.8 } });
+    assert.notEqual(sem.isError, true, sem.content?.[0]?.text);
+    assert.match(sem.content[0].text, /文档\/会话语义检索/);
+    assert.match(sem.content[0].text, /\[SECRET_REDACTED:github_token\]/);
+    assert.equal(sem.content[0].text.includes(fakeSecret), false);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(getStderr(), /工具 search_gitorca_semantic 已废弃，请改用 search_docs/);
+
+    // 3. Non-object arguments on alias fail closed (Zod transport schema or handler INVALID_ARGS)
+    await assert.rejects(
+      () => client.callTool({ name: 'search_gitorca_semantic', arguments: ['not-an-object'] }),
+      /expected record|INVALID_ARGS/i,
+    );
+
+    // 4. Repo wildcard filter & REPO_NOT_IN_MIRROR short-circuit
+    state.qdrantMode = 'normal';
+    const missRepo = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic', repo: 'nonexistent-*' } });
+    assert.notEqual(missRepo.isError, true);
+    assert.match(missRepo.content[0].text, /REPO_NOT_IN_MIRROR/);
+
+    // 5. Invalid mode fails closed
+    const badMode = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'invalid' } });
+    assert.equal(badMode.isError, true);
+    assert.match(badMode.content[0].text, /INVALID_MODE/);
+
+    // 6. Qdrant outage -> hybrid gracefully degrades to lexical, semantic returns VECTOR_UNAVAILABLE
+    state.qdrantMode = 'http_500';
+    const deg = await client.callTool({ name: 'search_gitea_hybrid', arguments: { query: 'OOM' } });
+    assert.notEqual(deg.isError, true, deg.content?.[0]?.text);
+    assert.match(deg.content[0].text, /VECTOR_DEGRADED/);
+    assert.match(deg.content[0].text, /docs\/oom\.md/);
+
+    const semFail = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
+    assert.equal(semFail.isError, true);
+    assert.match(semFail.content[0].text, /VECTOR_UNAVAILABLE/);
+  });
+
+  // 7. Disabled vector -> hybrid degrades cleanly, semantic returns VECTOR_DISABLED (without --embed-sync)
+  await withMcpClient(fx.env, async (client) => {
+    const deg = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'hybrid' } });
+    assert.notEqual(deg.isError, true);
+    assert.match(deg.content[0].text, /VECTOR_DEGRADED/);
+    assert.match(deg.content[0].text, /docs\/oom\.md/);
+
+    const semDis = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
+    assert.equal(semDis.isError, true);
+    assert.match(semDis.content[0].text, /VECTOR_DISABLED/);
+    assert.equal(semDis.content[0].text.includes('--embed-sync'), false);
+  });
+
+  // 8. Pure semantic mode works with OpenAI provider even when GITEA_SEARCH_CLI points to missing path
+  state.qdrantMode = 'normal';
+  const envOpenAiNoGts = {
+    ...envEnabled,
+    GITEA_EMBED_PROVIDER: 'openai',
+    GITEA_EMBED_QUERY_URL: `http://127.0.0.1:${embedPort}/v1/embeddings`,
+    GITEA_SEARCH_CLI: path.join(fx.dir, 'no-gts-needed'),
+  };
+  await withMcpClient(envOpenAiNoGts, async (client) => {
+    const sem = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
+    assert.notEqual(sem.isError, true, sem.content?.[0]?.text);
+    assert.match(sem.content[0].text, /docs\/oom\.md/);
+  });
+});

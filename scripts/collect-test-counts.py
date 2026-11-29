@@ -58,6 +58,7 @@ PYTHON_SUITES = (
     "test/indexer-resilience.test.py",
     "test/property-indexer-state.test.py",
     "test/documentation-contract.test.py",
+    "test/vector-config.test.py",
 )
 
 

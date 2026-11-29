@@ -233,3 +233,43 @@ test('stdio MCP server writes accurate JSONL audit entries when GITEA_AUDIT_LOG 
   // Same process session ID across all 4 calls in one stdio connection
   assert.equal(new Set(lines.map((l) => l.proc_session_id)).size, 1);
 });
+
+test('v2.0.5 audit logger records optional vector telemetry fields under schema 1', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-vec-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const auditFile = path.join(dir, 'vec.jsonl');
+  const logger = createAuditLogger({ env: { GITEA_AUDIT_LOG: auditFile } });
+  logger.record({
+    tool: 'search_docs',
+    rawTool: 'search_gitorca_hybrid',
+    deprecatedAlias: true,
+    args: { query: 'OOM', mode: 'hybrid', score_threshold: 0.4 },
+    elapsedMs: 95,
+    internalMs: 8.5,
+    searchMode: 'hybrid',
+    vectorDegraded: false,
+    embedMs: 14.2,
+    vectorMs: 21.8,
+    hits: 3,
+    respBytes: 600,
+  });
+  logger.record({
+    tool: 'search_docs',
+    rawTool: 'search_docs',
+    args: { query: 'OOM', mode: 'hybrid' },
+    elapsedMs: 40,
+    searchMode: 'hybrid',
+    vectorDegraded: true,
+    hits: 2,
+    respBytes: 300,
+  });
+  const rows = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(rows[0].schema, 1);
+  assert.equal(rows[0].search_mode, 'hybrid');
+  assert.equal(rows[0].embed_ms, 14.2);
+  assert.equal(rows[0].vector_ms, 21.8);
+  assert.equal(rows[0].vector_degraded, undefined);
+  assert.equal(rows[0].args_meta.mode, 'hybrid');
+  assert.equal(rows[0].args_meta.score_threshold, 0.4);
+  assert.equal(rows[1].vector_degraded, true);
+});

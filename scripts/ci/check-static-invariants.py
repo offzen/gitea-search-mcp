@@ -614,6 +614,20 @@ def check_invariants() -> list[tuple[str, str]]:
                 continue
             if re.search(r"(?:/tmp|/var/tmp|/dev/shm|/run/lock)/[A-Za-z0-9_.*-]*(?:\$\$(?![A-Za-z0-9_])|\$\{?BASHPID\}?(?![A-Za-z0-9_]))", ln) and "XXXXXX" not in ln:
                 fail("INV-23", f"{rel(sh)}:{lineno}: predictable PID path in sticky temp directory")
+    for stripped_py in ("lib/vector_chunker.py", "lib/vector_indexer.py"):
+        if (ROOT / stripped_py).exists():
+            fail("INV-23", f"{stripped_py}: offline vector indexer must stay decoupled outside gitea-search-mcp")
+    for vec_js in ("lib/vector-embed.mjs", "lib/vector-store.mjs"):
+        vp = ROOT / vec_js
+        if vp.exists():
+            vtxt = vp.read_text(encoding="utf-8")
+            if "redirect: 'error'" not in vtxt:
+                fail("INV-23", f"{vec_js}: HTTP fetch calls must pass redirect: 'error' to block SSRF/credential redirects")
+    rrf_p = ROOT / "lib" / "vector-rrf.mjs"
+    if rrf_p.exists():
+        rrf_txt = rrf_p.read_text(encoding="utf-8")
+        if r"${repo}\0${ref}\0${p}" not in rrf_txt:
+            fail("INV-23", "lib/vector-rrf.mjs: canonicalDocKey() must merge on 3D `owner/repo\\0ref\\0path`")
 
     return failures
 

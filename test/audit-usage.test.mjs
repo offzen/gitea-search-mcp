@@ -582,3 +582,24 @@ test('Re-audit R2/R3: structured {content} string and array outputs unwrap for S
   assert.equal(session.calls[1].internalMs, 25);
   assert.equal(session.calls[2].isError, true, 'string content error must unwrap cleanly');
 });
+
+test('v2.0.5 gts-audit aggregates vector modes, degradation rate, and embed/vector latency P50/P95', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-vec-usage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'audit-2026-11.jsonl');
+  const rows = [
+    { schema: 1, ts: '2026-11-29T01:00:00Z', proc_session_id: 's1', client: 't3', tool: 'search_docs', raw_tool: 'search_docs', search_mode: 'lexical', elapsed_ms: 15, hits: 4 },
+    { schema: 1, ts: '2026-11-29T01:00:01Z', proc_session_id: 's1', client: 't3', tool: 'search_docs', raw_tool: 'search_docs', search_mode: 'constructor', elapsed_ms: 10, hits: 0 },
+    { schema: 1, ts: '2026-11-29T01:00:02Z', proc_session_id: 's1', client: 't3', tool: 'search_docs', raw_tool: 'search_docs', search_mode: 'hybrid', embed_ms: 12, vector_ms: 18, elapsed_ms: 45, hits: 3 },
+    { schema: 1, ts: '2026-11-29T01:00:05Z', proc_session_id: 's1', client: 't3', tool: 'search_docs', raw_tool: 'search_gitorca_semantic', search_mode: 'semantic', embed_ms: 20, vector_ms: 30, elapsed_ms: 60, hits: 2 },
+    { schema: 1, ts: '2026-11-29T01:00:10Z', proc_session_id: 's1', client: 't3', tool: 'search_docs', raw_tool: 'search_docs', search_mode: 'hybrid', vector_degraded: true, elapsed_ms: 25, hits: 1 },
+  ];
+  fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const parsed = parseAuditLogs([file]);
+  const summary = analyzeSessions(parsed.sessions);
+  assert.deepEqual(summary.quality.vector.by_mode, { lexical: 1, semantic: 1, hybrid: 2 });
+  assert.equal(summary.quality.vector.degraded_calls, 1);
+  assert.equal(summary.quality.vector.degraded_rate_pct, 33.3);
+  assert.equal(summary.quality.vector.embed_ms.samples, 2);
+  assert.equal(summary.quality.vector.vector_ms.samples, 2);
+});
