@@ -1,0 +1,31 @@
+name: Feature Request
+description: Propose an enhancement within gitea-search-mcp's read-only bare-mirror MCP scope
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please review [`docs/BOUNDARIES.md`](https://github.com/offzen/gitea-search-mcp/blob/main/docs/BOUNDARIES.md) first to verify whether the idea fits the project's scope (for example, offline vector indexing pipelines and Zero-Python fallback modes are intentionally out of scope).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow friction, latency, or context-window problem are you solving?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired MCP parameter, CLI option, configuration field, or behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered & Compatibility Notes
+      description: Any trade-offs across Linux/macOS/Windows, read-only mounts, or backward compatibility with existing MCP hosts

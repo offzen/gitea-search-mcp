@@ -15,7 +15,7 @@ MCP 只规定服务端 `tools/list` 返回的裸工具名；宿主如何把它�
 | v2.x 标准裸名 | v1.x 兼容别名 | 历史 `gitorca` 兼容别名 |
 |---|---|---|
 | `search_code` | `search_gitea` | `search_gitorca` |
-| `search_docs` | `search_gitea_docs` | `search_gitorca_docs` |
+| `search_docs` | `search_gitea_docs` / `search_gitea_semantic` / `search_gitea_hybrid` | `search_gitorca_docs` / `search_gitorca_semantic` / `search_gitorca_hybrid` |
 | `read_file` | `read_gitea_file` | `read_gitorca_file` |
 | `list_repositories` | `list_gitea_repos` | `list_gitorca_repos` |
 

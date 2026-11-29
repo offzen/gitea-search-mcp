@@ -13,7 +13,8 @@
 | `bin/mcp-server` & `src/index.js` | 标准 MCP 入口：`--dump-schema [--compact] [--compact-desc]` 纯静态导出（读取包元数据，不加载运行配置、不访问镜像、不启动子进程）；默认连接 stdio。 |
 | `lib/server.mjs` | 5 个公开工具（含显式同步的 `sync_mirror`）、`search_gitea*`/`search_gitorca*` 兼容转发、`createServer()`/`dumpSchema()`、direct-run 守卫与四层输出护栏。 |
 | `bin/gts` & `gts_cli.py` | 跨仓 `git grep` / SQLite FTS5 CLI；`gts_cli.py` 为 setuptools console-script 包装器，优先查 `share/gitea-search-mcp` 并回退旧 `share/dsh-gitea-search`。 |
-| `lib/config.mjs` / `lib/config.py` | Node/Python 字节等价的配置解析器：显式 `--config` / `GITEA_SEARCH_CONFIG` 缺失必报错（禁静默回落），默认用户配置与镜像根支持新旧路径自动回退。 |
+| `lib/config.mjs` / `lib/config.py` | Node/Python 字节等价的配置与策略解析器：覆盖 `mirror_root`、`owners`、`gitea.{url,remote,git_user}`、只读 `vector.*` 与 `runtime_policy`（密钥仅输出布尔标记）；显式 `--config` / `GITEA_SEARCH_CONFIG` 缺失必报错（禁静默回落）。 |
+| `lib/vector-embed.mjs` / `lib/vector-store.mjs` / `lib/vector-rrf.mjs` | 可选只读向量查询协议适配（`tei`/`openai` + `qdrant`/`http`，`redirect: 'error'`）、本地裸镜像仓名白名单归一化（兼容 `owner/repo` 与裸仓名集合）及三维 `owner/repo\0ref\0path` RRF 融合（故障自动降级词法检索）。 |
 | `lib/indexer.py` | SQLite FTS5 + `jieba` 索引构建与检索（`PRAGMA user_version = 2`）、单仓 savepoint 原子写入、可信枚举下的消失仓清理（R2）与 `--doctor` 诊断。 |
 | `lib/mirror-state.mjs` / `lib/mirror_state.py` & `lib/next-actions.mjs` | 同步成功（`state/last_ok`）与失败尝试（`last_sync` / `state/last_status`）状态区分及 MCP 结构化错误归因。 |
 | `scripts/sync.sh` | Gitea / Forgejo 裸镜像增量同步（支持多 owner 与 `-r` 局部同步）、远端 `ls-remote --symref` + 本地 OID 验证的默认分支 `HEAD` 收敛，以及带降级保护的索引触发。 |
@@ -22,8 +23,8 @@
 
 ## 2. Windows 原生适配与跨平台安全红线
 
-1. **Windows 可执行分类与 PE 启动器**：
-   - Windows `CreateProcessW` 不支持 shebang，且 Node `fs.accessSync(p, X_OK)` 在 Windows 上退化为文件存在性检查。`classifyWinExecutable()` 严格按扩展名分流：`.exe`/`.com` 走 `direct`（`shell: false`），`.cmd`/`.bat` 走 `shell`，无扩展名 `bin/gts` 在 Windows 上直接判为不可执行并给出 `pip install ".[fts]"` 指引。
+1. **Windows 可执行分类、PE 启动器与可信 Python 回退**：
+   - Windows `CreateProcessW` 不支持 shebang，且 Node `fs.accessSync(p, X_OK)` 在 Windows 上退化为文件存在性检查。`classifyWinExecutable()` 严格按扩展名分流：`.exe`/`.com` 走 `direct`（`shell: false`），`.cmd`/`.bat` 走 `shell`，无扩展名 `bin/gts` 不会被当作原生可执行文件直接 `spawn`；当未安装 `gts.exe` 且包内存在非符号链接的 `bin/gts` 时，`resolveWindowsPythonFallback()` 按可信 `.venv\Scripts\python.exe` → 绝对路径 `PATH` / 固定目录（跳过 `WindowsApps` Store 占位别名并实测校验 `Python >= 3.10`）选用真实 `.exe` 解释器，以 `shell: false` 直执行 `python.exe <pkgRoot>\bin\gts`。
    - `pyproject.toml` 将脚本数据放入 `share/gitea-search-mcp/`，严禁写回 `<prefix>/bin` 或 `Scripts\` 覆盖 `console_scripts` 生成的 `gts.exe`（否则引发启动器自递归 `RecursionError`）。
 2. **`.cmd` / `.bat` 命令注入前置拒绝（BatBadBut 防护）**：
    - 原生 `.exe` 走 `shell: false` 是首选安全边界。

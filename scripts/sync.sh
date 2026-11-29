@@ -37,6 +37,117 @@
 # ─────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 
+for _sync_arg in "$@"; do
+  if [ "$_sync_arg" = "-h" ] || [ "$_sync_arg" = "--help" ]; then
+    sed -n '2,22p' "$0"
+    exit 0
+  fi
+done
+
+_sync_trim_ws() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  printf '%s' "$v"
+}
+
+GITEA_MIRROR_ROOT=$(_sync_trim_ws "${GITEA_MIRROR_ROOT:-}")
+GITEA_MIRROR_PATH=$(_sync_trim_ws "${GITEA_MIRROR_PATH:-}")
+GITQ_MIRROR_ROOT=$(_sync_trim_ws "${GITQ_MIRROR_ROOT:-}")
+GITEA_OWNERS=$(_sync_trim_ws "${GITEA_OWNERS:-}")
+GITEA_OWNER=$(_sync_trim_ws "${GITEA_OWNER:-}")
+GITQ_OWNER=$(_sync_trim_ws "${GITQ_OWNER:-}")
+GITEA_REMOTE=$(_sync_trim_ws "${GITEA_REMOTE:-}")
+GITQ_REMOTE=$(_sync_trim_ws "${GITQ_REMOTE:-}")
+GITEA_URL=$(_sync_trim_ws "${GITEA_URL:-}")
+GITEA_API_BASE=$(_sync_trim_ws "${GITEA_API_BASE:-}")
+GITQ_API_BASE=$(_sync_trim_ws "${GITQ_API_BASE:-}")
+GITEA_GIT_USER=$(_sync_trim_ws "${GITEA_GIT_USER:-}")
+GITQ_GIT_USER=$(_sync_trim_ws "${GITQ_GIT_USER:-}")
+
+_SYNC_SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+if [ -f "$_SYNC_SELF_DIR/../lib/config.py" ]; then
+  _SYNC_CFG_PY="${GITQ_PYTHON:-}"
+  if [ -z "$_SYNC_CFG_PY" ] || [ ! -x "$_SYNC_CFG_PY" ]; then
+    _SYNC_CFG_PY="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
+  fi
+  if [ -n "$_SYNC_CFG_PY" ] && { [ "${GITEA_CONFIG_PREVALIDATED:-0}" != "1" ] || [ -n "${GITEA_SEARCH_CONFIG:-}" ]; }; then
+    if _SYNC_CFG_OUT="$("$_SYNC_CFG_PY" - "$_SYNC_SELF_DIR/.." <<'SYNC_CFG_EOF'
+import os, sys
+proj = sys.argv[1]
+sys.path.insert(0, os.path.join(proj, "lib"))
+from config import resolve_config
+cfg = resolve_config(project_dir=proj)
+has_exp = bool((os.environ.get("GITEA_SEARCH_CONFIG") or "").strip())
+if not cfg.get("valid"):
+    errs = cfg.get("errors") or []
+    non_owner_errs = [e for e in errs if e != "owners are not configured"]
+    if non_owner_errs or has_exp:
+        for e in errs:
+            sys.stderr.write(f"CONFIG_ERROR: {e}\n")
+        sys.exit(2)
+if cfg.get("config_path"):
+    def emit(k, v):
+        s = str(v or "")
+        if not s or "\n" in s or "\r" in s:
+            return
+        sys.stdout.write(f"{k}\t{s}\n")
+    srcs = cfg.get("sources") or {}
+    if srcs.get("mirror_root") not in (None, "default", "missing"):
+        emit("mirror_root", cfg.get("mirror_root") or "")
+    if cfg.get("owners"):
+        emit("owners", ",".join(cfg["owners"]))
+    gcfg = cfg.get("gitea") or {}
+    gsrcs = gcfg.get("sources") or {}
+    if gsrcs.get("url") and gsrcs.get("url") != "default":
+        emit("url", gcfg.get("url") or "")
+    if gsrcs.get("remote") and gsrcs.get("remote") != "default":
+        emit("remote", gcfg.get("remote") or "")
+    if gsrcs.get("git_user") and gsrcs.get("git_user") != "default":
+        emit("git_user", gcfg.get("git_user") or "")
+SYNC_CFG_EOF
+)"; then
+      while IFS='	' read -r _cfg_k _cfg_v; do
+        [ -n "$_cfg_k" ] || continue
+        case "$_cfg_k" in
+          mirror_root)
+            if [ -z "${GITEA_MIRROR_ROOT}${GITEA_MIRROR_PATH}${GITQ_MIRROR_ROOT}" ]; then
+              GITEA_MIRROR_ROOT="$_cfg_v"
+              export GITEA_MIRROR_ROOT
+            fi
+            ;;
+          owners)
+            if [ -z "${GITEA_OWNERS}${GITEA_OWNER}${GITQ_OWNER}" ]; then
+              GITEA_OWNERS="$_cfg_v"
+              export GITEA_OWNERS
+            fi
+            ;;
+          url)
+            if [ -z "${GITEA_URL}${GITEA_API_BASE}${GITQ_API_BASE}" ]; then
+              GITEA_URL="$_cfg_v"
+            fi
+            ;;
+          remote)
+            if [ -z "${GITEA_REMOTE}${GITQ_REMOTE}" ]; then
+              GITEA_REMOTE="$_cfg_v"
+            fi
+            ;;
+          git_user)
+            if [ -z "${GITEA_GIT_USER}${GITQ_GIT_USER}" ]; then
+              GITEA_GIT_USER="$_cfg_v"
+            fi
+            ;;
+        esac
+      done <<SYNC_CFG_LINES
+$_SYNC_CFG_OUT
+SYNC_CFG_LINES
+    else
+      _sync_cfg_rc=$?
+      exit "$_sync_cfg_rc"
+    fi
+  fi
+fi
+
 ROOT=${GITEA_MIRROR_ROOT:-${GITEA_MIRROR_PATH:-${GITQ_MIRROR_ROOT:-/srv/gitea-mirror}}}
 RAW_OWNER=${GITEA_OWNERS:-${GITEA_OWNER:-${GITQ_OWNER:-myorg}}}
 OWNER=$RAW_OWNER
@@ -68,7 +179,7 @@ SSH_GITEA_CONTAINER=${GITEA_SSH_CONTAINER:-${GITQ_SSH_CONTAINER:-}}
 #   GITQ_TRANSPORT=https → 强制 https（用 $API_TOKEN 作密码：https://<user>:<token>@host/...）
 #   —— token 与 ssh 只需其一即可完成镜像（https 只要 token，ssh 只要私钥）。
 TRANSPORT=${GITQ_TRANSPORT:-auto}
-GIT_USER=${GITQ_GIT_USER:-git}           # https 通道的 Gitea 用户名（一般就是 git）
+GIT_USER=${GITEA_GIT_USER:-${GITQ_GIT_USER:-git}}           # https 通道的 Gitea 用户名（一般就是 git）
 
 # 解析 HTTP(S) URL 为规范化 origin（小写 scheme://host[:port]，去掉默认端口与 userinfo）和路径前缀。
 # 兼容 Bash 3.2：不使用 ${var,,}。

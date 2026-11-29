@@ -169,9 +169,19 @@ const SKIP_WIN = IS_WIN ? '依赖 POSIX 可执行位/符号链接语义' : false
 function sliceFn(name) {
   const start = SERVER_SRC.indexOf(`function ${name}(`);
   if (start === -1) throw new Error(`找不到函数 ${name}`);
+  const openParen = SERVER_SRC.indexOf('(', start);
+  let pDepth = 0;
+  let bodySearchStart = openParen;
+  for (let i = openParen; i < SERVER_SRC.length; i += 1) {
+    if (SERVER_SRC[i] === '(') pDepth += 1;
+    else if (SERVER_SRC[i] === ')') {
+      pDepth -= 1;
+      if (pDepth === 0) { bodySearchStart = i + 1; break; }
+    }
+  }
   let depth = 0;
   let seen = false;
-  for (let i = start; i < SERVER_SRC.length; i += 1) {
+  for (let i = bodySearchStart; i < SERVER_SRC.length; i += 1) {
     if (SERVER_SRC[i] === '{') { depth += 1; seen = true; }
     else if (SERVER_SRC[i] === '}') {
       depth -= 1;
@@ -224,6 +234,9 @@ function loadResolver({ env, moduleDir, home }) {
       'findEnclosingVenvRoot',
       'isTrustedVenvInterpreterPosix',
       'probeTrustedVenvCli',
+      'isTrustedBundledGtsScript',
+      'probeTrustedWinPython',
+      'resolveWindowsPythonFallback',
       'resolveSearchCli',
     ].map(sliceFn),
     'return { resolveSearchCli, safePathDirs };',

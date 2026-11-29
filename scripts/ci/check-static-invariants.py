@@ -2,7 +2,7 @@
 """L1 static invariant gate for gitea-search-mcp (class-wide sibling audit).
 
 Runs in <1s with zero third-party dependencies and mechanically locks every
-structural invariant distilled across multi-round audits (v0.1.1–v2.0.4).
+structural invariant distilled across multi-round audits (v0.1.1–v2.0.5).
 """
 from __future__ import annotations
 
@@ -621,13 +621,43 @@ def check_invariants() -> list[tuple[str, str]]:
         vp = ROOT / vec_js
         if vp.exists():
             vtxt = vp.read_text(encoding="utf-8")
-            if "redirect: 'error'" not in vtxt:
-                fail("INV-23", f"{vec_js}: HTTP fetch calls must pass redirect: 'error' to block SSRF/credential redirects")
+            fetch_calls = list(re.finditer(r"\bfetch\s*\([^;]*?\{([\s\S]*?)\}\s*\)", vtxt))
+            if not fetch_calls or any("redirect: 'error'" not in m.group(1) for m in fetch_calls):
+                fail("INV-23", f"{vec_js}: every HTTP fetch(...) call must pass redirect: 'error' to block SSRF/credential redirects")
     rrf_p = ROOT / "lib" / "vector-rrf.mjs"
     if rrf_p.exists():
         rrf_txt = rrf_p.read_text(encoding="utf-8")
         if r"${repo}\0${ref}\0${p}" not in rrf_txt:
             fail("INV-23", "lib/vector-rrf.mjs: canonicalDocKey() must merge on 3D `owner/repo\\0ref\\0path`")
+    win_py_fb_m = re.search(r"function resolveWindowsPythonFallback\([\s\S]*?\n\}\r?\n", server_src)
+    if not win_py_fb_m or "isTrustedBundledGtsScript(" not in win_py_fb_m.group(0):
+        fail("INV-23", "lib/server.mjs: resolveWindowsPythonFallback() must verify bundled bin/gts via isTrustedBundledGtsScript()")
+    probe_win_py_m = re.search(r"function probeTrustedWinPython\([\s\S]*?\n\}\r?\n", server_src)
+    if not probe_win_py_m or "WindowsApps" not in probe_win_py_m.group(0):
+        fail("INV-23", "lib/server.mjs: probeTrustedWinPython() must skip Microsoft Store WindowsApps python aliases")
+
+    mut_script = ROOT / "scripts" / "ci" / "run-mutation-check.py"
+    if mut_script.exists():
+        import importlib.util
+        mut_spec = importlib.util.spec_from_file_location("_gts_mutation_defs", mut_script)
+        if mut_spec and mut_spec.loader:
+            mut_mod = importlib.util.module_from_spec(mut_spec)
+            sys.modules["_gts_mutation_defs"] = mut_mod
+            try:
+                mut_spec.loader.exec_module(mut_mod)
+                for mut in getattr(mut_mod, "MUTANTS", ()):
+                    mut_fp = ROOT / mut.rel_path
+                    if not mut_fp.exists():
+                        fail("INV-23", f"scripts/ci/run-mutation-check.py [{mut.id}]: missing file {mut.rel_path}")
+                        continue
+                    mut_cnt = mut_fp.read_text(encoding="utf-8").count(mut.target)
+                    if mut_cnt != 1:
+                        fail("INV-23", f"scripts/ci/run-mutation-check.py [{mut.id}]: target match count={mut_cnt} in {mut.rel_path} (expected 1)")
+                    for cmd_part in mut.test_cmd:
+                        if (cmd_part.startswith("test/") or cmd_part.startswith("scripts/")) and not (ROOT / cmd_part).exists():
+                            fail("INV-23", f"scripts/ci/run-mutation-check.py [{mut.id}]: missing test_cmd path {cmd_part}")
+            finally:
+                sys.modules.pop("_gts_mutation_defs", None)
 
     return failures
 

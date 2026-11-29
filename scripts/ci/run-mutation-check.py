@@ -3,11 +3,12 @@
 
 Copies the repository into an isolated temporary directory (never touching the
 live checkout), applies curated security/correctness mutants one by one across
-core JS/Python/Shell/PowerShell modules (`lib/security.mjs`, `lib/indexer.py`,
-`lib/server.mjs`, `bin/gts`, `scripts/sync.sh`, `scripts/import-local.sh`,
-`scripts/dsh-session-health.mjs`, `scripts/doctor-mcp.ps1`,
-`scripts/audit-usage.mjs`, and `scripts/session-export-incremental.py`), and
-verifies that the targeted test suite kills every mutant via assertion failure.
+core JS/Python/Shell/PowerShell modules (`lib/config.mjs`, `lib/security.mjs`,
+`lib/indexer.py`, `lib/server.mjs`, `lib/vector-rrf.mjs`, `bin/gts`,
+`scripts/sync.sh`, `scripts/import-local.sh`, `scripts/dsh-session-health.mjs`,
+`scripts/doctor-mcp.ps1`, `scripts/audit-usage.mjs`, and
+`scripts/session-export-incremental.py`), and verifies that the targeted test
+suite kills every mutant via assertion failure.
 """
 from __future__ import annotations
 
@@ -259,8 +260,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         id="SA-M13",
         rel_path="scripts/doctor-mcp.ps1",
-        target="for _s in (sys.stdout, sys.stderr):\n    if _s is not None and hasattr(_s, 'reconfigure'):\n        try:\n            _s.reconfigure(encoding='utf-8', errors='replace')\n        except Exception:\n            pass\n",
-        replacement="",
+        target="import contextlib, os, pathlib, sqlite3, sys\nfor _s in (sys.stdout, sys.stderr):\n    if _s is not None and hasattr(_s, 'reconfigure'):\n        try:\n            _s.reconfigure(encoding='utf-8', errors='replace')\n        except Exception:\n            pass\n",
+        replacement="import contextlib, os, pathlib, sqlite3, sys\n",
         test_cmd=("node", "--test", "--test-name-pattern=SA-20/22/23", "test/sibling-audit-invariants.test.mjs"),
         description="Remove UTF-8 stdio reconfigure from doctor-mcp.ps1 embedded Python (cp1252 crash)",
     ),
@@ -520,6 +521,38 @@ MUTANTS: tuple[Mutant, ...] = (
         replacement="                rem = run % step\n                if False and rem == k:\n                    return open_quote, src[pos + k + 1:m - k], m + 1",
         test_cmd=("node", "--test", "--test-name-pattern=PEP-668 & YAML v2.0.4 RC24", "test/gs204-audit.test.mjs"),
         description="Disable escaped-JSON quote closing in forward fallback scanner, leaking stringified JSON secrets (F03)",
+    ),
+    Mutant(
+        id="V205-M01",
+        rel_path="lib/vector-rrf.mjs",
+        target="  return `${repo}\\0${ref}\\0${p}`;",
+        replacement="  return `${repo}\\0${p}`;",
+        test_cmd=("node", "--test", "test/vector-search.test.mjs"),
+        description="Collapse 3D RRF canonical merge key (owner/repo\\0ref\\0path) to 2D (owner/repo\\0path)",
+    ),
+    Mutant(
+        id="V205-M02",
+        rel_path="lib/config.mjs",
+        target="  if (s.startsWith('-')) {\n    return `${prefix}\"${label}\" must not start with \"-\"`;\n  }",
+        replacement="  if (false && s.startsWith('-')) {\n    return null;\n  }",
+        test_cmd=("node", "--test", "test/v205-stage-b.test.mjs"),
+        description="Allow leading-dash SSH option injection in gitea.remote / GITEA_REMOTE",
+    ),
+    Mutant(
+        id="V205-M03",
+        rel_path="lib/server.mjs",
+        target="function isWindowsAppsStubPath(exePath) {\n  return /[/\\\\]Microsoft[/\\\\]WindowsApps[/\\\\]/i.test(exePath);\n}",
+        replacement="function isWindowsAppsStubPath(exePath) {\n  return false && /[/\\\\]Microsoft[/\\\\]WindowsApps[/\\\\]/i.test(exePath);\n}",
+        test_cmd=("node", "--test", "test/v205-stage-b.test.mjs"),
+        description="Allow Microsoft Store WindowsApps python.exe stub in probeTrustedWinPython()",
+    ),
+    Mutant(
+        id="V205-M04",
+        rel_path="lib/server.mjs",
+        target="  if (!isTrustedBundledGtsScript(scriptPath, isWin)) return null;",
+        replacement="  if (false && !isTrustedBundledGtsScript(scriptPath, isWin)) return null;",
+        test_cmd=("node", "--test", "test/v205-stage-b.test.mjs"),
+        description="Bypass symlink/trust guard on bundled bin/gts in resolveWindowsPythonFallback()",
     ),
 )
 

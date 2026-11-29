@@ -37,7 +37,8 @@
 // 进阶可选说明：
 //   · 多组织/多用户：GITEA_OWNERS 支持逗号分隔（如 "acme-team,infra-team"），
 //     v2.0.4 起检索与 sync_mirror 均原生支持多 owner。
-//   · 启用 sync_mirror 全量 API 枚举：在 env 中追加 "GITEA_URL": "https://git.example.com"，
+//   · 启用 sync_mirror 全量 API 枚举：可在 ~/.config/gitea-search-mcp/config.json 写入
+//     "gitea": { "url": "https://git.example.com" }（或在 env 中追加 "GITEA_URL"），
 //     并将只读 Token（仅勾选 repo:read）写入 <GITEA_MIRROR_ROOT>/.sync-token（chmod 600），
 //     即可避免在客户端 JSON 中明文保存 Token。
 // ─────────────────────────────────────────────────────────────────────────────

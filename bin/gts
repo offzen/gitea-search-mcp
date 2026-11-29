@@ -100,12 +100,21 @@ SYNC_BUSY_RC = 75      # sync.sh 抢不到全局锁时的退出码（EX_TEMPFAIL
 SYNC_TIMEOUT_RC = 124
 
 
-def sync_timeout_seconds():
-    try:
-        v = float(os.environ.get("GITEA_SYNC_TIMEOUT", "") or 900)
-    except ValueError:
-        v = 900.0
-    return v if v > 0 else 900.0
+def sync_timeout_seconds(effective_cfg=None):
+    if isinstance(effective_cfg, dict):
+        rp = effective_cfg.get("runtime_policy") or {}
+        st = rp.get("sync_timeout_sec")
+        if isinstance(st, (int, float)) and not isinstance(st, bool) and st > 0:
+            return float(st)
+    raw = os.environ.get("GITEA_SYNC_TIMEOUT", "").strip()
+    if raw and re.match(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$", raw):
+        try:
+            v = float(raw)
+            if v > 0 and v <= 9007199254740991:
+                return v
+        except ValueError:
+            pass
+    return 900.0
 
 
 def _signal_descendants_posix(root_pid, sig=9):
@@ -1138,8 +1147,24 @@ def main():
         bash_bin = "/bin/bash" if os.path.exists("/bin/bash") else (shutil.which("bash") or "bash")
         try:
             # sync.sh does not read JSON or CLI options. Pass the resolved values,
-            # rather than letting it fall back to another directory/owner.
-            sync_env = dict(os.environ, GITEA_MIRROR_ROOT=ROOT, GITEA_OWNERS=OWNER)
+            # rather than letting it fall back to another directory/owner/url/remote/git_user.
+            sync_env = dict(os.environ, GITEA_MIRROR_ROOT=ROOT, GITEA_OWNERS=OWNER, GITEA_CONFIG_PREVALIDATED="1")
+            if a.config:
+                sync_env["GITEA_SEARCH_CONFIG"] = os.path.abspath(a.config)
+            elif effective.get("config_path"):
+                sync_env["GITEA_SEARCH_CONFIG"] = effective["config_path"]
+            for _ek in ("GITEA_URL", "GITEA_API_BASE", "GITQ_API_BASE", "GITEA_REMOTE", "GITQ_REMOTE", "GITEA_GIT_USER", "GITQ_GIT_USER"):
+                if isinstance(sync_env.get(_ek), str) and not sync_env[_ek].strip():
+                    sync_env.pop(_ek, None)
+            gitea_cfg = effective.get("gitea") or {}
+            gitea_src = gitea_cfg.get("sources") or {}
+            if gitea_cfg.get("url"):
+                sync_env["GITEA_URL"] = gitea_cfg["url"]
+            if gitea_src.get("remote") and gitea_src.get("remote") != "default" and gitea_cfg.get("remote"):
+                sync_env["GITEA_REMOTE"] = gitea_cfg["remote"]
+            if gitea_src.get("git_user") and gitea_src.get("git_user") != "default" and gitea_cfg.get("git_user"):
+                sync_env["GITEA_GIT_USER"] = gitea_cfg["git_user"]
+                sync_env["GITQ_GIT_USER"] = gitea_cfg["git_user"]
             if sys.executable:
                 sync_env.setdefault("GITQ_PYTHON", sys.executable)
             if (
@@ -1152,7 +1177,7 @@ def main():
             capture_status = a.sync_only and a.json
             sync_env["GITQ_SYNC_STATUS_STDOUT"] = "1" if capture_status else "0"
             sync_rc, sync_stderr, sync_stdout = run_sync(
-                [bash_bin, SYNC, "-q"] + sync_cmd, sync_env, sync_timeout_seconds(), capture_status)
+                [bash_bin, SYNC, "-q"] + sync_cmd, sync_env, sync_timeout_seconds(effective), capture_status)
             if sync_stderr:
                 print(sync_stderr, end="" if sync_stderr.endswith("\n") else "\n", file=sys.stderr)
             if sync_rc == SYNC_BUSY_RC:

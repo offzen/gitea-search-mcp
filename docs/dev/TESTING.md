@@ -53,5 +53,5 @@ npm run test:mutate
 
 ## 变异测试与外部模型对抗审计准则
 
-- **变异测试（`npm run test:mutate`）**：针对 `lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs` 与 `scripts/session-export-incremental.py` 共 10 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。
+- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs` 与 `scripts/session-export-incremental.py` 共 12 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。
 - **对抗审计闭环规则**：使用不同模型做发版前审计时，不接受纯口头推断；每条高/中危结论都必须附带**最小可执行复现用例（红测）**，修复后直接合入 L2 测试套成为永久防线。

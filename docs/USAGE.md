@@ -44,15 +44,17 @@
 
 ---
 
-### 2.2 `search_docs` —— 文档与历史会话全文检索
+### 2.2 `search_docs` —— 文档与历史会话全文/混合检索
 
-基于每仓**默认分支**的 SQLite FTS5 索引与 jieba 中文分词，支持 BM25 相关度排序与高亮摘要提取。若目标可能只存在于非默认分支，改用 `search_code` 搜全部 heads，再以 `read_file(ref=...)` 精读。（兼容旧名：`search_gitea_docs` / `search_gitorca_docs`）
+基于每仓**默认分支**的 SQLite FTS5 索引与 jieba 中文分词，支持 BM25 相关度排序与高亮摘要提取，并可选接入外部只读向量服务执行语义或三维 RRF 混合检索。若目标可能只存在于非默认分支，改用 `search_code` 搜全部 heads，再以 `read_file(ref=...)` 精读。（兼容旧名：`search_gitea_docs` / `search_gitorca_docs` 及语义/混合别名 `search_gitea_{semantic,hybrid}` / `search_gitorca_{semantic,hybrid}`）
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `query` | string | **必填**。自然语言关键词或短语（如 `"反向代理 502 证书配置"`） |
 | `repo` | string | 限定仓库，规则与 `search_code` 完全一致（`owner/repo` 完整身份 / 裸名按仓名子串 / `*` `?` 整名通配 / 逗号分隔多个，如 `"session*"`） |
 | `kind` | string | 资产类型软分区，支持逗号分隔：`doc` / `session` / `config` / `script`（通过 `GITEA_INDEX_EXTS` 纳入源码后缀时还可用 `code`）。**省略则全库检索** |
+| `mode` | string | **可选**（`v2.0.5` 新增）。检索模式：`lexical`（默认，本机 SQLite FTS5 + `jieba` 词法检索）/ `semantic`（只读外部向量语义检索，需启用 `vector`）/ `hybrid`（并行 FTS5 + 外部向量并按 `owner/repo\0ref\0path` 执行 RRF 融合，外部异常自动降级词法并提示 `VECTOR_DEGRADED`） |
+| `score_threshold` | number | **可选**（`v2.0.5` 新增）。向量相似度前置阈值，仅在 `semantic` / `hybrid` 模式下作用于向量召回路 |
 | `max_results` | integer | 返回匹配文档数上限，**默认 5** |
 
 > **多词长查询智能回退（v2.0.4）**：`search_docs` 首轮执行严格全词 `AND` 检索（保证精准文档零开销优先）；当有效词项 `≥ 3` 且全词 `AND` 返回 0 命中时，自动回退为有界 `OR` 相关度检索（至少匹配 `≥ 2` 个不同核心技术词并按匹配词数 + BM25 排序），同时在首行显式标注回退状态。
@@ -105,7 +107,7 @@
 |---|---|---|
 | `repo` | string | **可选**（`v2.0.4` 新增）。仅定向同步指定仓库（推荐 `"owner/repo"`，单 owner 或本地唯一镜像时可传裸仓名；多个逗号分隔），Git 拉取与增量 FTS 索引均严格收窄至所解析的精确 `owner/repo`（`--only-repos`），不受其他未同步仓库影响；省略则同步全部配置的 `GITEA_OWNERS` |
 
-> **使用约定与防降级提示**：仅在刚 `git push` 后必须立刻检索到新提交时显式调用一次，切勿放入循环。`config.json` 有意不读取 `gitea.url` / `gitea.token`；若希望 `sync_mirror` 完成全量 API 仓单枚举（避免触发 `⚠️ SYNC_DEGRADED` 回退到 `disk`/`cache`），请在宿主 MCP `env` 中传入 `GITEA_URL`（以及 `GITEA_TOKEN` 或配置 `<mirror_root>/.sync-token` / `GITEA_REMOTE`）。`v2.0.4` 起原生支持多 owner 顺序同步；部分仓失败时返回 `⚠️ PARTIAL_SYNC`，另一轮同步进行中会安全返回 `⚠️ SYNC_BUSY`。
+> **使用约定与防降级提示**：仅在刚 `git push` 后必须立刻检索到新提交时显式调用一次，切勿放入循环。`v2.0.5` 起 `config.json` 原生支持非敏感同步连接项 `gitea.url` / `gitea.remote` / `gitea.git_user`（禁止 URL 内嵌凭据，明文 `gitea.token` 继续忽略不读取）；只需在 `config.json` 配置 `gitea.url`（或在宿主 MCP `env` 传入 `GITEA_URL`）并配合 `GITEA_TOKEN` / `<mirror_root>/.sync-token` / SSH 免密，即可让 `sync_mirror` 完成全量 API 仓单枚举，避免触发 `⚠️ SYNC_DEGRADED` 回退到 `disk`/`cache`。`v2.0.4+` 原生支持多 owner 顺序同步；部分仓失败时返回 `⚠️ PARTIAL_SYNC`，另一轮同步进行中会安全返回 `⚠️ SYNC_BUSY`。
 
 ---
 
@@ -125,6 +127,8 @@
 | `INVALID_REF` | `read_file` 的 `ref` 含非法字符或以 `-` 开头 | 改用分支 / tag / commit 名 |
 | `CANCELLED` | 客户端取消了请求，子进程组已终止 | 无需处理 |
 | `INDEX_REBUILD_REQUIRED` | 索引是 `v1.2.2` 及更早的裸仓名格式 | 执行 `gts --reindex --full`（2.0.2 因中途失败遗留的索引会自动恢复，无需此步） |
+| `VECTOR_DEGRADED` / `FTS_DEGRADED` | `search_docs(mode="hybrid")` 中外部向量服务未启用/不可达而自动降级 FTS5 词法，或 FTS5 不可用时降级向量 | 结果仍可直接消费；如需恢复双路召回，运行 `doctor-mcp` 检查外部向量端点与本地 SQLite 索引 |
+| `VECTOR_DISABLED` / `VECTOR_UNAVAILABLE` | 显式请求 `mode="semantic"` 但未开启 `vector.enabled=true` 或外部向量端点超时/报错 | 改用 `mode="lexical"` / `mode="hybrid"`，或检查 `vector.embedding.query_url` 与 `vector.store.url` |
 
 ---
 
@@ -253,7 +257,7 @@ bin/gts --reindex
 | `-D` / `--kind` | 文档与会话 FTS5 检索 / 分区过滤 `doc,session,config,script,code` |
 | `--reindex [--full]` / `--fts-stats` / `--perf-stats` | 增量（或全量安全重建）建索引 / 索引统计 / 性能与 I/O 统计 |
 | `--doctor` / `--dsh-home` | 索引与宿主会话健康诊断 / 指定宿主 `.dsh` 目录 |
-| `--config` / `--mirror-root` / `--owners` / `--show-effective-config` | 显式配置覆盖与最终配置来源展示 |
+| `--config` / `--mirror-root` / `--owners` / `--show-effective-config` | 显式配置覆盖与最终生效配置展示（含 `gitea`、`vector`、`runtime_policy` 及每项 `sources` 来源字典，密钥仅输出布尔标记；`bin/mcp-server --show-effective-config` 同构支持） |
 | `--read <path>` | 直接读取 `-r` 指定仓内的文件 |
 | `--sync` / `--sync-only` | 搜索前先增量同步镜像并更新索引 / 仅同步并刷新索引（`--sync-only --json` 供 `sync_mirror` 消费，含 `degraded`/`enum_source`；写操作） |
 | `--repos [--detail]` | 只列出镜像里的仓（加 `--detail` 输出每仓默认分支、HEAD 短 SHA、FTS 文档数、索引时间与镜像 `stale` 状态） |

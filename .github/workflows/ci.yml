@@ -111,6 +111,7 @@ jobs:
               node -v
               node --test --test-name-pattern="v2.0.4 search" test/audit-203-core.test.mjs
               node --test test/sync-stage6-contract.test.mjs
+              GITEA_ALLOW_NO_JIEBA=1 node --test test/vector-search.test.mjs test/v205-stage-b.test.mjs
             '
 
   package:

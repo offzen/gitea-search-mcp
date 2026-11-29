@@ -270,21 +270,39 @@ try {
     GITEA_OWNERS: 'acme',
   };
   delete env.GITEA_SEARCH_CONFIG;
+  delete env.GITEA_SEARCH_CLI;
   delete env.GTS_BIN;
   delete env.GITQ_BIN;
 
   if (IS_WIN) {
-    const py = 'python';
-    const wrapper = path.join(scratch, 'gts-pack.cmd');
-    fs.writeFileSync(wrapper, `@echo off\r\n${py} "${path.join(pkgRoot, 'bin', 'gts')}" %*\r\n`);
-    env.GITEA_SEARCH_CLI = wrapper;
+    // Isolate APPDATA and strip pure Scripts directories containing gts.exe from PATH so unpacked
+    // .tgz smoke testing exercises the v2.0.5 E3 Python -> bin/gts fallback without touching user dirs.
+    env.APPDATA = path.join(home, 'AppData', 'Roaming');
+    const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
+    const cleanDirs = String(env[pathKey] || '')
+      .split(path.delimiter)
+      .filter((dir) => {
+        const d = dir.trim().replace(/^"|"$/g, '');
+        if (!d) return false;
+        const hasGts = ['gts.exe', 'gts.cmd', 'gts.bat', 'gitq.exe', 'dsh-search.exe']
+          .some((name) => fs.existsSync(path.join(d, name)));
+        const hasPy = fs.existsSync(path.join(d, 'python.exe')) || fs.existsSync(path.join(d, 'py.exe'));
+        return !hasGts || hasPy;
+      });
+    env[pathKey] = cleanDirs.join(path.delimiter);
   } else {
     for (const relBin of ['bin/gts', 'bin/mcp-server']) {
       const mode = fs.statSync(path.join(pkgRoot, relBin)).mode;
       assert.notEqual(mode & 0o111, 0, `Unpacked ${relBin} must preserve executable permission bits`);
     }
-    env.GITEA_SEARCH_CLI = path.join(pkgRoot, 'bin', 'gts');
   }
+
+  // Also verify --show-effective-config works from the unpacked tarball
+  const effCfg = run(process.execPath, [path.join(pkgRoot, 'bin', 'mcp-server'), '--show-effective-config'], { cwd: neutralCwd, env });
+  const parsedEff = JSON.parse(effCfg.stdout);
+  assert.equal(parsedEff.valid, true);
+  assert.deepEqual(parsedEff.owners, ['acme']);
+  assert.equal(typeof parsedEff.runtime_policy?.max_results, 'number');
 
   run(
     process.execPath,

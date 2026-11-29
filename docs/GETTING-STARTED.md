@@ -1,4 +1,4 @@
-# 新用户零门槛入门手册（Getting Started · v2.0.4）
+# 新用户零门槛入门手册（Getting Started · v2.0.5）
 
 欢迎使用 **`gitea-search-mcp`**！本手册专为**第一次接触本项目的新用户**编写，不假设你熟悉裸镜像（bare mirror）或内部架构，带你用 **3～10 分钟**在自己的电脑和 AI 客户端里跑通第一次跨仓库搜索。
 
@@ -44,7 +44,7 @@
 #### Linux / macOS
 
 ```bash
-git clone --branch v2.0.4 https://github.com/offzen/gitea-search-mcp.git
+git clone --branch v2.0.5 https://github.com/offzen/gitea-search-mcp.git
 cd gitea-search-mcp
 
 # 1) 安装 Node 侧 MCP SDK
@@ -66,7 +66,7 @@ python3 -m pip install '.[fts]'
 #### Windows（原生 PowerShell）
 
 ```powershell
-git clone --branch v2.0.4 https://github.com/offzen/gitea-search-mcp.git
+git clone --branch v2.0.5 https://github.com/offzen/gitea-search-mcp.git
 cd gitea-search-mcp
 
 # 先安装 MCP SDK 与生成原生 Scripts\gts.exe（-SkipIndex 表示稍后再建索引）
@@ -312,9 +312,9 @@ codex mcp list
 | `CONFIG_ERROR: ... owners` | 未设置 `GITEA_OWNERS`，或直接照抄了 `myorg` / `your-org` / `example-org` / `your-owner` 占位词 | 改成真实组织/用户名（本地演示可填 `demo` 或 `local`），与镜像下的子目录名保持一致 |
 | `list_repositories` 返回 `0` 个仓 | 把普通代码工作区填成了 `GITEA_MIRROR_ROOT`，缺少 `<owner>/<repo>.git` 两级裸仓库目录 | 检查 `<GITEA_MIRROR_ROOT>/<owner>/` 下是否是 `*.git` 裸仓库（见第 0 节目录树） |
 | `DEPENDENCY_MISSING` 或中文搜不到 | Python 环境没装 `jieba`，或放进镜像后还没建索引 | 执行 `python3 -m pip install '.[fts]'`（或配好 `.venv`）后再跑一次 `gts --reindex` |
-| Windows 报找不到可执行 `gts` CLI | Windows 不支持直接 spawn 无后缀脚本，或把 `GITEA_SEARCH_CLI` 写成了 `"python bin\gts"` | 确保 `GITEA_SEARCH_CLI` 指向 `pip install ".[fts]"` 生成的单个 `Scripts\gts.exe` 完整路径 |
+| Windows 报找不到可执行 `gts` CLI | 未安装 Python ≥ 3.10，或显式把 `GITEA_SEARCH_CLI` 写成了 `"python bin\gts"` | 安装 Python ≥ 3.10 与 `jieba`（取消错误的 `GITEA_SEARCH_CLI` 即可自动直跑包内 `bin\gts`），或指向单个 `Scripts\gts.exe` 完整路径 |
 | `doctor-mcp` 探针全绿，但客户端里没工具 | 客户端未重载配置，或 JSON 里填了相对路径/`~` 未展开 | 把 `args` 和 `env` 中的路径全部改成绝对路径，完全重启一次客户端 |
-| 刚 `git push` 的新改动搜不到 | 本地裸镜像不会在每次查询时自动联网拉取远端 | 调用 MCP 的 `sync_mirror`（需在宿主 MCP `env` 中提供 `GITEA_URL` 等同步变量以避免 `SYNC_DEGRADED`），或手动执行 `bash scripts/sync.sh -q`（生产建议配置定时 Cron，见 [`OPERATIONS.md`](OPERATIONS.md)） |
+| 刚 `git push` 的新改动搜不到 | 本地裸镜像不会在每次查询时自动联网拉取远端 | 调用 MCP 的 `sync_mirror`（在 `config.json` 配置 `gitea.url` 或在宿主 MCP `env` 提供 `GITEA_URL` 以避免 `SYNC_DEGRADED`），或手动执行 `bash scripts/sync.sh -q`（生产建议配置定时 Cron，见 [`OPERATIONS.md`](OPERATIONS.md)） |
 
 ---
 

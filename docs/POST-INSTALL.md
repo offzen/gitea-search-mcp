@@ -101,8 +101,8 @@ MCP 裸工具名为 `search_code`、`search_docs`、`read_file`、`list_reposito
 ## 平台说明
 
 - Linux/macOS：`bash scripts/sync.sh -q` 是显式同步入口；macOS 默认数据目录包含 `Application Support` 空格，命令与 profile 路径须保留引号。
-- Windows：`gts` 应使用 `pip install ".[fts]"` 生成的 `gts.exe`。`sync.sh` 是 Bash 脚本，不由 PowerShell 原生执行；需要同步时使用 Git Bash，或使用已配置的 Git 镜像流程。
-- npm 安装不会生成 `gts` CLI；本项目的 npm 依赖只提供 MCP Node SDK。Python wheel/sdist 用 Python 安装器管理 CLI。
+- Windows：推荐通过 `pip install ".[fts]"` 生成原生 `gts.exe` 供命令行直接使用；未安装 `gts.exe` 时，MCP 服务端也会自动选用本机已校验的 Python ≥ 3.10 直跑包内 `bin/gts`。`sync.sh` 是 Bash 脚本，不由 PowerShell 原生执行；需要同步时使用 Git Bash，或使用已配置的 Git 镜像流程。
+- npm `.tgz` 归档内置 `bin/gts` 与 `lib/*.py` 供 MCP 服务端调用（仍需宿主提供 Python ≥ 3.10 与 `jieba`）；若需在系统 `PATH` 安装独立 `gts` / `gts.exe` 命令入口，请使用 Python 安装器（`pip install ".[fts]"`）。
 - 配置示例请用 YAML 单引号；Windows 路径优先写正斜杠，例如 `'C:/Users/name/.../gts.exe'`，并确认最终 `GITEA_SEARCH_CLI`（兼容 `GTS_BIN`）字面量路径确实存在。
 
 查看更多：[`OPERATIONS.md`](OPERATIONS.md)、[`USAGE.md`](USAGE.md)、[`TOOL-NAMING.md`](TOOL-NAMING.md)。
@@ -110,7 +110,7 @@ MCP 裸工具名为 `search_code`、`search_docs`、`read_file`、`list_reposito
 ## 常见返回与处置（v2.0.3+）
 
 - `sync.sh` 退出 `75` / 结果里出现 `SYNC_BUSY`：另一轮同步正在进行，属正常让路，稍后重试即可。
-- `sync_mirror` 返回 `SYNC_DEGRADED`：已知仓已同步成功，但本轮枚举回退到了缓存或本地目录；确认宿主 MCP `env` 已提供 `GITEA_URL`（及 Token / SSH 配置）后再试。
+- `sync_mirror` 返回 `SYNC_DEGRADED`：已知仓已同步成功，但本轮枚举回退到了缓存或本地目录；确认已在 `config.json` 配置 `gitea.url` 或在宿主 MCP `env` 提供 `GITEA_URL`（及 Token / SSH 配置）后再试。
 - `sync_mirror` 返回 `PARTIAL_SYNC`：多仓库或多 owner 同步中部分成功、部分失败；已成功仓库可正常检索，按返回尾部日志排查失败仓库或凭据。
 - `search_code` 返回 `SYNC_MOVED`：旧调用方仍传了已移除的 `sync: true`，`search_code` 保持只读未执行同步，改调 `sync_mirror` 即可。
 - 同步日志之外，索引更新的输出在 `<镜像根>/state/index-last.log`；`INDEX_UPDATE_FAILED` 时先看它的末尾。

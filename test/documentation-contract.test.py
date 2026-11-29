@@ -178,6 +178,33 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIn("GITEA_PERF_LOG", operations)
         self.assertIn("GITEA_PERF_LOG=0", boundaries)
         self.assertIn("v2.0.4", upgrading)
+        self.assertIn("v2.0.5", upgrading)
+        self.assertIn("GITEA_GIT_USER", operations)
+        self.assertIn("runtime_policy", operations)
+        self.assertIn("GITEA_VECTOR_ENABLED", operations)
+        self.assertIn("gitea.url", usage)
+        self.assertNotIn("有意不支持 `gitea.url`", operations)
+        self.assertNotIn("`config.json` 有意不读取 `gitea.url`", usage)
+        self.assertNotIn("npm install 不提供 Python CLI", boundaries)
+        self.assertIn("VECTOR_DEGRADED", boundaries)
+        self.assertIn("vector_indexer", boundaries)
+        self.assertIn("fuseRrf", handoff)
+        skill = self.read("extras/dsh-skill/gitea-search/SKILL.md")
+        self.assertLess(len(skill), 8192, "Bundled SKILL.md must stay strictly under 8,192 chars")
+        self.assertIn("VECTOR_DEGRADED", skill)
+        self.assertIn("hybrid", skill)
+        self.assertIn("gitea.url", skill)
+        server_mjs = self.read("lib/server.mjs")
+        self.assertIn("VECTOR_DEGRADED", server_mjs)
+        self.assertIn("mode=lexical|semantic|hybrid", server_mjs)
+        for gh_tpl in (
+            ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ".github/ISSUE_TEMPLATE/feature_request.yml",
+            ".github/ISSUE_TEMPLATE/config.yml",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+        ):
+            p = ROOT / gh_tpl
+            self.assertTrue(p.is_file() and p.stat().st_size > 80, f"Missing or empty GitHub template: {gh_tpl}")
         changelog = self.read("CHANGELOG.md")
         self.assertIn('leading-`"` paths reversibly', changelog)
         self.assertIn("FTS_DB_BUSY:", changelog)

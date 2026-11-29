@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0-C21325)](LICENSE)
 [![CI](https://github.com/offzen/gitea-search-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/offzen/gitea-search-mcp/actions/workflows/ci.yml)
 [![Windows CI](https://github.com/offzen/gitea-search-mcp/actions/workflows/windows-ci.yml/badge.svg)](https://github.com/offzen/gitea-search-mcp/actions/workflows/windows-ci.yml)
-[![Version](https://img.shields.io/badge/Version-v2.0.4-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.5-blue)](CHANGELOG.md)
 [![Archive](https://img.shields.io/badge/Archive-v0.1.1%20(Pure%20Node)-orange)](https://github.com/offzen/gitea-search-mcp/tree/legacy-0.1.x)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20(Native)-brightgreen)](docs/OPERATIONS.md#1-多场景部署与定时同步)
 [![Node](https://img.shields.io/badge/Node-%3E%3D20.11-success)](package.json)
@@ -14,7 +14,7 @@
 
 ## 核心能力
 
-- **双层混合检索**：`git grep` 检索全仓全部分支（及可选标签 `include_tags`）代码、路径与提交；`SQLite FTS5 + jieba` 检索默认分支中英文文档、会话与配置模板（含 `*.env.example`，多词长句 0 命中自动相关度回退），且内置 MCP `instructions` 免装 skill 自动向宿主声明最佳实践。
+- **双层与可选混合检索**：`git grep` 检索全仓全部分支（及可选标签 `include_tags`）代码、路径与提交；`SQLite FTS5 + jieba` 检索默认分支中英文文档、会话与配置模板（含 `*.env.example`，多词长句 0 命中自动相关度回退），支持按需接入外部只读 Embedding + Qdrant/HTTP 向量检索执行三维 `owner/repo@ref:path` RRF 混合召回（`mode="lexical"|"semantic"|"hybrid"`，异常自动降级词法检索），且内置 MCP `instructions` 免装 skill 自动向宿主声明最佳实践。
 - **上下文防爆窗护栏**：默认返回 Top 5 命中，单行 `≤ 2000B`、单次 `≤ 128 KiB` 安全截断，`read_file` 默认 400 行 / `60 KB` 分片读取（支持 `line_numbers: true`）；另有单文件 `32 MiB`、子进程输出 `64 MiB`、并发 `4` 的资源护栏，且尊重 MCP 请求取消（子进程组随之终止）。
 - **任意 Git 源秒级接入**：除 Gitea/Forgejo 多组织定时同步外，可通过 `scripts/import-local.sh` 一条命令将本机已有 Git 仓库或任意远端仓库转为裸镜像并建库检索。
 - **静态 Schema 导出**：`node bin/mcp-server --dump-schema [--compact] [--compact-desc]` 离线导出 Function Calling JSON Schema（不读镜像、不启子进程）。
@@ -106,7 +106,7 @@ codex mcp list   # 核对；codex mcp get gitea-search 查看详情（env 值会
 | 标准工具名 | 兼容旧名（`tools/call`） | 用途 |
 |---|---|---|
 | `search_code` | `search_gitea` / `search_gitorca` | 跨全仓全部分支检索代码内容、文件路径、提交信息 |
-| `search_docs` | `search_gitea_docs` / `search_gitorca_docs` | 默认分支 SQLite FTS5 + `jieba` 文档、会话、配置、脚本检索 |
+| `search_docs` | `search_gitea_docs` / `search_gitorca_docs`（另兼容 `*_semantic` / `*_hybrid`） | 默认分支 SQLite FTS5 + `jieba` 词法检索及可选只读向量/RRF 混合检索 |
 | `read_file` | `read_gitea_file` / `read_gitorca_file` | 按 `owner/repo`、路径和可选 `ref` 按需切片精读 |
 | `list_repositories` | `list_gitea_repos` / `list_gitorca_repos` | 列出本地已镜像仓库（`owner/repo`） |
 | `sync_mirror` | — | 显式增量同步镜像与索引（唯一会写 Git 镜像与 FTS 索引的工具；其余四个不改镜像与索引，支持只读挂载） |

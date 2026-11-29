@@ -2,6 +2,8 @@
 
 `v2.0+` 将项目从 DeepSeek Harness (DSH) 专属插件演进为**面向任意 MCP 宿主的通用 Gitea / Forgejo / 本地 Git 裸镜像检索引擎**（支持 Claude Desktop、Cursor、Cline、Windsurf、Codex、DSH 等），同时完整继承 `v1.2.3` 的跨平台（Linux / macOS / 原生 Windows）可靠性修复。
 
+> 注（v2.0.5）：从 `v2.0.4` 升级无需改配置、无需重建索引。新增可选只读向量/三维 RRF 混合检索接口（`search_docs` 新增 `mode: "lexical" | "semantic" | "hybrid"` 与 `score_threshold`，`tools/call` 新增 `search_gitea_{semantic,hybrid}` / `search_gitorca_{semantic,hybrid}` 透明转发，默认关闭零行为变化，外部集合支持 `owner/repo` 与裸仓名白名单自动映射）；`config.json` 新增非敏感同步连接项 `gitea.{url, remote, git_user}`（明文 `gitea.token` 继续忽略告警不读取）；`gts --show-effective-config` 与 `bin/mcp-server --show-effective-config` 补齐 `gitea` / `vector` / `runtime_policy` 生效值与来源字典（密钥仅输出布尔标记）；Windows 未安装 `gts.exe` 时自动选用本机可信 Python ≥ 3.10 直跑包内 `bin/gts`（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。
+
 > 注（v2.0.4）：从 `v2.0.3` 升级无需改配置、无需 `--full` 全量重建索引（首次增量 `--reindex` 会自动为 `repo_heads` 补齐每仓 `policy_fp` 列并增量纳入新增 `.env.example` / `*.sample` 等配置模板，既有未变文档按 `blob_sha` 免重读）。新增内置 MCP `initialize.instructions`、`sync_mirror({ repo })` 单仓精确同步与多 owner 原生同步、`read_file(line_numbers: true)`、`list_repositories(detail: true)`、`scripts/import-local.sh`、`extras/clients/` 与 `extras/systemd/` 模板，以及可配置的 `GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` / `GITEA_COMPACT_TOOL_DESC` / `GITEA_PERF_LOG`；单行文本输出中若路径含控制字符或以双引号 `"` 开头，统一以可逆 JSON 字符串表示以消除转义歧义（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。
 
 > 注（v2.0.3）：从 `v2.0.2` 升级无需改配置、无需重建索引；`2.0.2` 因中途失败而卡在 `INDEX_REBUILD_REQUIRED` 的索引（行均为 `owner/repo`）会在下一次增量构建时自愈。需留意的行为变化：`branch` 过滤改为精确匹配（要前缀请写 `main*`）；`search_docs` 的 `repo` 与 `gts --repos` 语义统一；`sync.sh` 新增全局锁（并发时退出码 75 / `SYNC_BUSY`）；新增环境变量 `GITEA_MAX_BLOB_BYTES`、`GITEA_MAX_CHILD_OUTPUT_BYTES`、`GITEA_MAX_CONCURRENCY`、`GITEA_SYNC_TIMEOUT`（见 `docs/OPERATIONS.md`）。
@@ -35,7 +37,7 @@
 1. **拉取新版本代码并更新依赖**：
    ```bash
    git fetch --tags
-   git checkout v2.0.4
+   git checkout v2.0.5
    npm ci --omit=dev
    python3 -m pip install --force-reinstall '.[fts]'
    ```
@@ -66,10 +68,10 @@
    ```
    *(如存在 `gitea-fts.sqlite-wal` / `gitea-fts.sqlite-shm` 文件，请先确保无正在运行的同步/索引任务，或一并备份。)*
 
-2. **拉取新版本（`v2.0.4`）并重装依赖**：
+2. **拉取新版本（`v2.0.5`）并重装依赖**：
    ```bash
    git fetch --tags
-   git checkout v2.0.4
+   git checkout v2.0.5
    npm ci --omit=dev
    python3 -m pip install --force-reinstall '.[fts]'
    ```
@@ -95,7 +97,7 @@
 ### Step A：零契约变更升级内核（推荐先完成并观察）
 
 - **完全不动** `cordis.patch.yml` 中的 `serverName`、不改已有 Prompt/Skill 中的 `search_gitea*` 名称、不改旧 `GITQ_*` 环境变量；
-- 仅更新代码目录到 `v2.0.4`（若从 `v1.2.2` 升级则按路径 B 重建索引）并重载 DSH；
+- 仅更新代码目录到 `v2.0.5`（若从 `v1.2.2` 升级则按路径 B 重建索引）并重载 DSH；
 - 验证现有任务中的 `search_gitea` / `search_gitea_docs` / `read_gitea_file` / `list_gitea_repos` 均可正常返回（stderr 会打印预期中的废弃提示，不影响工具返回值）。
 
 ### Step B：择机迁移至通用契约（Step A 稳定后再做）
@@ -118,7 +120,9 @@
 |---|---|---|
 | `GITQ_MIRROR_ROOT` / `GITEA_MIRROR_PATH` | `GITEA_MIRROR_ROOT` | 本地 bare 镜像根目录 |
 | `GITQ_OWNER` / `GITEA_OWNER` | `GITEA_OWNERS` | 仓库所属组织/用户，支持逗号分隔 |
-| `GITQ_API_BASE` / `GITEA_API_BASE` | `GITEA_URL` | Gitea / Forgejo 实例根地址 |
+| `GITQ_API_BASE` / `GITEA_API_BASE` | `GITEA_URL`（或 `config.json` `gitea.url`） | Gitea / Forgejo 实例根地址 |
+| `GITQ_REMOTE` | `GITEA_REMOTE`（或 `config.json` `gitea.remote`） | `sync.sh` SSH 克隆主机/别名 |
+| `GITQ_GIT_USER` | `GITEA_GIT_USER`（或 `config.json` `gitea.git_user`） | `sync.sh` HTTPS 克隆用户名 |
 | `GITQ_API_TOKEN` / `GITEA_API_TOKEN` | `GITEA_TOKEN` | 只读访问令牌（`repo:read`） |
 | `GITQ_BIN` / `GTS_BIN` | `GITEA_SEARCH_CLI`（仍兼容 `GTS_BIN`） | 显式指定 `gts` / `gts.exe` 路径 |
 | `GITQ_VENV_PATH` | `GITEA_VENV_PATH` | 指定 Python 虚拟环境路径 |

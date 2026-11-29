@@ -301,6 +301,15 @@ jobs:
           Remove-Item Env:\GTS_BIN -ErrorAction SilentlyContinue
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $cleanRoot 'scripts\doctor-mcp.ps1') -Verify -Query gitea
           if ($LASTEXITCODE -ne 0) { throw "doctor-mcp.ps1 failed: $LASTEXITCODE" }
+          $env:GITEA_VECTOR_ENABLED = '1'
+          $env:GITEA_EMBED_QUERY_URL = 'http://127.0.0.1:1/embed'
+          $env:GITEA_VECTOR_URL = 'http://127.0.0.1:1'
+          $docVecOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $cleanRoot 'scripts\doctor-mcp.ps1') -Verify -Query gitea | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "doctor-mcp.ps1 (vector enabled) failed: $LASTEXITCODE`n$docVecOut" }
+          if ($docVecOut -notmatch 'Vector query adapter \(opt-in\) read-only health check:' -or $docVecOut -notmatch 'WARN: Embedding') {
+            throw "doctor-mcp.ps1 under PS 5.1 did not execute embedded Python vector probe:`n$docVecOut"
+          }
+          Remove-Item Env:\GITEA_VECTOR_ENABLED,Env:\GITEA_EMBED_QUERY_URL,Env:\GITEA_VECTOR_URL -ErrorAction SilentlyContinue
 
   # ── W7/W8：运行时行为测试（锁排他 / 引号往返）在真实 Windows 上跑 ────────
   windows-tests:

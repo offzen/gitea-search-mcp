@@ -10,12 +10,17 @@ import re
 import stat
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 PLACEHOLDER_OWNERS = {"myorg", "example-org", "your-org", "your-owner"}
 _SUPPORTED_TOP_LEVEL_KEYS = {"gitea", "storage", "mirror_root", "owners", "vector"}
 _SUPPORTED_KEY_TREE = {
-    "gitea": {"owners": None},
+    "gitea": {
+        "owners": None,
+        "url": None,
+        "remote": None,
+        "git_user": None,
+    },
     "storage": {"mirror_root": None},
     "vector": {
         "enabled": None,
@@ -49,12 +54,26 @@ _EMBED_PROVIDERS = {"tei", "openai"}
 _STORE_PROVIDERS = {"qdrant", "http"}
 _REPO_FILTER_MODES = {"auto", "qualified", "bare"}
 _COLLECTION_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_GIT_USER_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):\/\/")
 _WS_OR_CTRL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _INT_ENV_RE = re.compile(r"^-?[0-9]+$")
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_POS_NUM_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$")
 _MAX_SAFE_INT = 9007199254740991
 _MAX_TIMEOUT_MS = 600000
+_DISABLED_POLICY_VALUES = {"0", "false", "off", "no", "none"}
+_ENABLED_POLICY_VALUES = {"1", "true", "yes", "on"}
+_DEFAULT_INDEX_EXTS = (
+    ".bash", ".cfg", ".conf", ".env", ".ini", ".json", ".markdown", ".md",
+    ".properties", ".rst", ".service", ".sh", ".socket", ".sql", ".timer",
+    ".toml", ".txt", ".yaml", ".yml",
+)
+_SENSITIVE_INDEX_EXTS = {
+    ".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".ppk", ".ovpn", ".token",
+    ".tar", ".tgz", ".zip",
+}
+_DEFAULT_SESSION_PATHS = ("sessions/", "session-summaries.md")
 
 _WARNED_LEGACY_ENV = set()
 _WARNED_MIGRATIONS = set()
@@ -181,12 +200,24 @@ def _as_int(value):
     return int(value)
 
 
+_SECRET_QUERY_KEY_RE = re.compile(
+    r"(?:^|[_.-])(?:token|key|apikey|secret|pass(?:word|wd)?|pwd|auth(?:orization)?|bearer|cred(?:ential)?s?|sig(?:nature)?)s?(?:$|[_.-])",
+    re.IGNORECASE,
+)
+_SECRET_QUERY_VAL_RE = re.compile(
+    r"(?:^(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}|^(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{8,}|^glpat-[A-Za-z0-9_-]{8,}|^xox[baprs]-|^AKIA[0-9A-Z]{16}|^AIza[0-9A-Za-z_-]{20,}|^Bearer\s+)",
+    re.IGNORECASE,
+)
+
+
 def _validate_http_url(raw, label, prefix):
     s = str(raw).strip()
     if not s:
         return None
     if _WS_OR_CTRL_RE.search(s):
         return f'{prefix}"{label}" must be a valid http(s) URL without whitespace'
+    if "#" in s:
+        return f'{prefix}"{label}" must not contain URL fragments (#)'
     m = _SCHEME_RE.match(s)
     if not m or m.group(1).lower() not in ("http", "https"):
         return f'{prefix}"{label}" must use http:// or https://'
@@ -205,6 +236,11 @@ def _validate_http_url(raw, label, prefix):
         return f'{prefix}"{label}" must include a hostname'
     if parsed.username or parsed.password:
         return f'{prefix}"{label}" must not contain embedded credentials (userinfo@)'
+    if parsed.query:
+        for qk, qv in parse_qsl(parsed.query, keep_blank_values=True):
+            norm_qk = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(qk or ""))
+            if _SECRET_QUERY_KEY_RE.search(norm_qk) or _SECRET_QUERY_VAL_RE.search(str(qv or "")):
+                return f'{prefix}"{label}" must not contain embedded credentials in query parameters'
     host = parsed.hostname
     if ":" in host:
         try:
@@ -212,6 +248,16 @@ def _validate_http_url(raw, label, prefix):
         except ValueError:
             return f'{prefix}"{label}" is not a valid http(s) URL'
     else:
+        raw_host = authority.split(":", 1)[0]
+        if not re.fullmatch(r"[A-Za-z0-9._\-\u0080-\U0010ffff]+", raw_host):
+            return f'{prefix}"{label}" is not a valid http(s) URL'
+        if any(ord(ch) > 127 for ch in raw_host):
+            try:
+                for lbl in raw_host.rstrip(".").split("."):
+                    if lbl:
+                        lbl.encode("idna")
+            except UnicodeError:
+                return f'{prefix}"{label}" is not a valid http(s) URL'
         labels = host.rstrip(".").split(".")
         if labels and _ASCII_DIGITS_RE.fullmatch(labels[-1]):
             try:
@@ -220,6 +266,28 @@ def _validate_http_url(raw, label, prefix):
                 ipaddress.IPv4Address(host.rstrip("."))
             except ValueError:
                 return f'{prefix}"{label}" is not a valid http(s) URL'
+    return None
+
+
+def _validate_remote(raw, label, prefix):
+    s = str(raw).strip()
+    if not s:
+        return None
+    if _WS_OR_CTRL_RE.search(s):
+        return f'{prefix}"{label}" must not contain whitespace or control characters'
+    if s.startswith("-"):
+        return f'{prefix}"{label}" must not start with "-"'
+    if ":" in s:
+        return f'{prefix}"{label}" must be an SSH host or alias without ":" or URL scheme'
+    return None
+
+
+def _validate_git_user(raw, label, prefix):
+    s = str(raw).strip()
+    if not s:
+        return None
+    if not _GIT_USER_RE.fullmatch(s):
+        return f'{prefix}"{label}" must match ^[A-Za-z0-9._][A-Za-z0-9._-]*$'
     return None
 
 
@@ -364,9 +432,13 @@ def _read_config(explicit_config=None, project_dir=None):
                 ], None
             continue
         try:
-            data = json.loads(Path(full).read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError) as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
-            return {}, full, source, [f"invalid config file {full}: {exc}"], None
+            raw_txt = Path(full).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            return {}, full, source, [f"invalid config file {full}: unable to read file"], None
+        try:
+            data = json.loads(raw_txt)
+        except ValueError:
+            return {}, full, source, [f"invalid config file {full}: malformed JSON syntax"], None
         errors = _validate_config(data, full)
         if errors:
             return {}, full, source, errors, None
@@ -403,6 +475,30 @@ def _validate_config(data, full):
             if not isinstance(item, str):
                 errors.append(prefix + f'"{label}" items must be strings, item {index} is {_json_type(item)}')
                 break
+    gitea_url = gitea.get("url")
+    if gitea_url is not None:
+        if not isinstance(gitea_url, str):
+            errors.append(prefix + f'"gitea.url" must be a string, got {_json_type(gitea_url)}')
+        else:
+            url_err = _validate_http_url(gitea_url, "gitea.url", prefix)
+            if url_err:
+                errors.append(url_err)
+    gitea_remote = gitea.get("remote")
+    if gitea_remote is not None:
+        if not isinstance(gitea_remote, str):
+            errors.append(prefix + f'"gitea.remote" must be a string, got {_json_type(gitea_remote)}')
+        else:
+            rem_err = _validate_remote(gitea_remote, "gitea.remote", prefix)
+            if rem_err:
+                errors.append(rem_err)
+    gitea_user = gitea.get("git_user")
+    if gitea_user is not None:
+        if not isinstance(gitea_user, str):
+            errors.append(prefix + f'"gitea.git_user" must be a string, got {_json_type(gitea_user)}')
+        else:
+            usr_err = _validate_git_user(gitea_user, "gitea.git_user", prefix)
+            if usr_err:
+                errors.append(usr_err)
     if isinstance(data.get("vector"), dict):
         _validate_vector_section(data["vector"], prefix, errors)
     return errors
@@ -523,7 +619,12 @@ def _resolve_vector_config(loaded_data, file_source, errors):
             query_url = env_query_url
         sources["embedding.query_url"] = "env"
     elif isinstance(file_emb.get("query_url"), str) and file_emb.get("query_url").strip():
-        query_url = file_emb["query_url"].strip()
+        raw_file_qurl = file_emb["query_url"].strip()
+        if _validate_http_url(raw_file_qurl, "vector.embedding.query_url", ""):
+            had_query_url_err = True
+            query_url = ""
+        else:
+            query_url = raw_file_qurl
         sources["embedding.query_url"] = file_source
     else:
         query_url = ""
@@ -591,7 +692,12 @@ def _resolve_vector_config(loaded_data, file_source, errors):
             store_url = env_store_url
         sources["store.url"] = "env"
     elif isinstance(file_store.get("url"), str) and file_store.get("url").strip():
-        store_url = file_store["url"].strip()
+        raw_file_surl = file_store["url"].strip()
+        if _validate_http_url(raw_file_surl, "vector.store.url", ""):
+            had_store_url_err = True
+            store_url = ""
+        else:
+            store_url = raw_file_surl
         sources["store.url"] = file_source
     else:
         store_url = ""
@@ -659,6 +765,282 @@ def _resolve_vector_config(loaded_data, file_source, errors):
     }
 
 
+def _has_sync_token_file(mirror_root):
+    if not mirror_root:
+        return False
+    token_path = os.path.join(mirror_root, ".sync-token")
+    try:
+        lst = os.lstat(token_path)
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or lst.st_size <= 0:
+            return False
+        with open(token_path, "rb") as fh:
+            raw = fh.read(min(lst.st_size, 4096))
+        txt = raw.decode("utf-8", "replace")
+        return bool(re.sub(r"[\r\n ]+", "", txt))
+    except OSError:
+        return False
+
+
+def _first_non_empty_env(keys):
+    for key in keys:
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return key, val
+    return None, ""
+
+
+def _resolve_gitea_connection(loaded_data, file_source, resolved_mirror_root, errors):
+    file_gitea = loaded_data.get("gitea") if isinstance(loaded_data.get("gitea"), dict) else {}
+    sources = {}
+
+    env_url_key, env_url_val = _first_non_empty_env(("GITEA_URL", "GITEA_API_BASE", "GITQ_API_BASE"))
+    if env_url_key:
+        err = _validate_http_url(env_url_val, env_url_key, "invalid env: ")
+        if err:
+            errors.append(err)
+            url = ""
+        else:
+            url = env_url_val.rstrip("/")
+        sources["url"] = "env"
+    elif isinstance(file_gitea.get("url"), str) and file_gitea.get("url").strip():
+        raw_file_url = file_gitea["url"].strip()
+        url = "" if _validate_http_url(raw_file_url, "gitea.url", "") else raw_file_url.rstrip("/")
+        sources["url"] = file_source
+    else:
+        url = ""
+        sources["url"] = "default"
+
+    env_rem_key, env_rem_val = _first_non_empty_env(("GITEA_REMOTE", "GITQ_REMOTE"))
+    if env_rem_key:
+        err = _validate_remote(env_rem_val, env_rem_key, "invalid env: ")
+        if err:
+            errors.append(err)
+            remote = "gitea"
+        else:
+            remote = env_rem_val
+        sources["remote"] = "env"
+    elif isinstance(file_gitea.get("remote"), str) and file_gitea.get("remote").strip():
+        raw_file_rem = file_gitea["remote"].strip()
+        remote = "gitea" if _validate_remote(raw_file_rem, "gitea.remote", "") else raw_file_rem
+        sources["remote"] = file_source
+    else:
+        remote = "gitea"
+        sources["remote"] = "default"
+
+    env_usr_key, env_usr_val = _first_non_empty_env(("GITEA_GIT_USER", "GITQ_GIT_USER"))
+    if env_usr_key:
+        err = _validate_git_user(env_usr_val, env_usr_key, "invalid env: ")
+        if err:
+            errors.append(err)
+            git_user = "git"
+        else:
+            git_user = env_usr_val
+        sources["git_user"] = "env"
+    elif isinstance(file_gitea.get("git_user"), str) and file_gitea.get("git_user").strip():
+        raw_file_usr = file_gitea["git_user"].strip()
+        git_user = "git" if _validate_git_user(raw_file_usr, "gitea.git_user", "") else raw_file_usr
+        sources["git_user"] = file_source
+    else:
+        git_user = "git"
+        sources["git_user"] = "default"
+
+    env_tok_key, _ = _first_non_empty_env(("GITEA_TOKEN", "GITEA_API_TOKEN", "GITQ_API_TOKEN"))
+    token_configured = False
+    if env_tok_key:
+        token_configured = True
+        sources["token"] = "env"
+    elif _has_sync_token_file(resolved_mirror_root):
+        token_configured = True
+        sources["token"] = "sync-token-file"
+    else:
+        sources["token"] = "unset"
+
+    return {
+        "url": url,
+        "remote": remote,
+        "git_user": git_user,
+        "token_configured": token_configured,
+        "sources": sources,
+    }
+
+
+def _parse_policy_pos_int(primary_key, legacy_key, default_val, clamp_max=None):
+    raw = os.environ.get(primary_key)
+    if raw is None or raw == "":
+        raw = os.environ.get(legacy_key) if legacy_key else None
+    if raw is None:
+        return default_val, "default"
+    trimmed = str(raw).strip()
+    if not _ASCII_DIGITS_RE.fullmatch(trimmed):
+        return default_val, "default"
+    num = int(trimmed, 10)
+    if num < 1 or num > _MAX_SAFE_INT:
+        return default_val, "default"
+    return (min(num, clamp_max) if clamp_max is not None else num), "env"
+
+
+def _parse_policy_pos_number(key, default_val):
+    raw = os.environ.get(key)
+    if raw is None:
+        return default_val, "default"
+    trimmed = str(raw).strip()
+    if not _POS_NUM_RE.fullmatch(trimmed):
+        return default_val, "default"
+    num = float(trimmed)
+    if not math.isfinite(num) or num <= 0 or num > _MAX_SAFE_INT:
+        return default_val, "default"
+    return (int(num) if num.is_integer() else num), "env"
+
+
+def _parse_policy_opt_out_bool(key):
+    raw = (os.environ.get(key) or "").strip()
+    if not raw:
+        return True, "default"
+    return (raw.lower() not in _DISABLED_POLICY_VALUES), "env"
+
+
+def _parse_policy_opt_in_bool(primary_key, legacy_key=None):
+    primary = (os.environ.get(primary_key) or "").strip()
+    raw = primary or ((os.environ.get(legacy_key) or "").strip() if legacy_key else "")
+    if not raw:
+        return False, "default"
+    return (raw.lower() in _ENABLED_POLICY_VALUES), "env"
+
+
+def _normalize_ext_token(tok):
+    t = str(tok or "").strip().lower()
+    if not t:
+        return None
+    if not t.startswith("."):
+        t = "." + t
+    if "/" in t or "\\" in t or len(t) < 2:
+        return None
+    return t
+
+
+def _resolve_effective_index_exts(block_sensitive_paths):
+    raw_orig = (os.environ.get("GITEA_INDEX_EXTS") or "").strip()
+    if not raw_orig:
+        return list(_DEFAULT_INDEX_EXTS), "default"
+    raw = raw_orig
+    result = set(_DEFAULT_INDEX_EXTS)
+    if raw.startswith("="):
+        result = set()
+        raw = raw[1:]
+    for item in raw.split(","):
+        s = item.strip()
+        if not s:
+            continue
+        op = "+"
+        if s[0] in ("+", "-"):
+            op = s[0]
+            s = s[1:].strip()
+        ext = _normalize_ext_token(s)
+        if not ext:
+            continue
+        if op == "-":
+            result.discard(ext)
+        elif not (block_sensitive_paths and ext in _SENSITIVE_INDEX_EXTS):
+            result.add(ext)
+    return sorted(result), "env"
+
+
+def _resolve_effective_session_paths():
+    raw_orig = (os.environ.get("GITEA_SESSION_PATHS") or "").strip()
+    if not raw_orig:
+        return list(_DEFAULT_SESSION_PATHS), "default"
+    raw = raw_orig
+    replace_defaults = raw.startswith("=")
+    if replace_defaults:
+        raw = raw[1:]
+    extra = []
+    is_win = os.name == "nt"
+    for item in raw.split(","):
+        p = item.strip()
+        if not p:
+            continue
+        if is_win:
+            p = p.replace("\\", "/")
+        extra.append(p)
+    return (extra if replace_defaults else [*_DEFAULT_SESSION_PATHS, *extra]), "env"
+
+
+def _resolve_runtime_policy():
+    sources = {}
+    redact_secrets, s_redact = _parse_policy_opt_out_bool("GITEA_REDACT_SECRETS")
+    sources["redact_secrets"] = s_redact
+    block_sensitive_paths, s_block = _parse_policy_opt_out_bool("GITEA_BLOCK_SENSITIVE_PATHS")
+    sources["block_sensitive_paths"] = s_block
+    compact_tool_desc, s_compact = _parse_policy_opt_in_bool("GITEA_COMPACT_TOOL_DESC")
+    sources["compact_tool_desc"] = s_compact
+
+    max_results, s_max_res = _parse_policy_pos_int("GITEA_MAX_RESULTS", "GITQ_MAX_RESULTS", 200, 1000)
+    sources["max_results"] = s_max_res
+    max_search_bytes, s_max_search = _parse_policy_pos_int("GITEA_MAX_SEARCH_BYTES", "GITQ_MAX_SEARCH_BYTES", 131072)
+    sources["max_search_bytes"] = s_max_search
+    max_line_bytes, s_max_line = _parse_policy_pos_int("GITEA_MAX_LINE_BYTES", "GITQ_MAX_LINE_BYTES", 2000)
+    sources["max_line_bytes"] = s_max_line
+    max_read_bytes, s_max_read = _parse_policy_pos_int("GITEA_MAX_READ_BYTES", "GITQ_MAX_READ_BYTES", 60000)
+    sources["max_read_bytes"] = s_max_read
+    read_default_lines, s_read_lines = _parse_policy_pos_int("GITEA_READ_DEFAULT_LINES", "GITQ_READ_DEFAULT_LINES", 400)
+    sources["read_default_lines"] = s_read_lines
+    max_blob_bytes, s_max_blob = _parse_policy_pos_int("GITEA_MAX_BLOB_BYTES", None, 33554432)
+    sources["max_blob_bytes"] = s_max_blob
+    max_child_output_bytes, s_max_child = _parse_policy_pos_int("GITEA_MAX_CHILD_OUTPUT_BYTES", None, 67108864)
+    sources["max_child_output_bytes"] = s_max_child
+    max_concurrency, s_max_conc = _parse_policy_pos_int("GITEA_MAX_CONCURRENCY", None, 4, 64)
+    sources["max_concurrency"] = s_max_conc
+    sync_timeout_sec, s_sync_timeout = _parse_policy_pos_number("GITEA_SYNC_TIMEOUT", 900)
+    sources["sync_timeout_sec"] = s_sync_timeout
+
+    index_exts, s_index_exts = _resolve_effective_index_exts(block_sensitive_paths)
+    sources["index_exts"] = s_index_exts
+    session_paths, s_session_paths = _resolve_effective_session_paths()
+    sources["session_paths"] = s_session_paths
+    exclude_repos = _split_csv(os.environ.get("GITEA_EXCLUDE_REPOS"))
+    sources["exclude_repos"] = "env" if exclude_repos else "default"
+
+    raw_allow_primary = os.environ.get("GITEA_ALLOW_NO_JIEBA")
+    eff_allow_raw = (
+        raw_allow_primary
+        if (raw_allow_primary is not None and raw_allow_primary != "")
+        else (os.environ.get("GITQ_ALLOW_NO_JIEBA") or "")
+    )
+    allow_no_jieba = eff_allow_raw == "1"
+    sources["allow_no_jieba"] = "env" if eff_allow_raw != "" else "default"
+    perf_log_enabled, s_perf_log = _parse_policy_opt_out_bool("GITEA_PERF_LOG")
+    sources["perf_log_enabled"] = s_perf_log
+
+    audit_raw = (os.environ.get("GITEA_AUDIT_LOG") or "").strip()
+    audit_log_enabled = (audit_raw.lower() not in _DISABLED_POLICY_VALUES) if audit_raw else False
+    sources["audit_log_enabled"] = "env" if audit_raw else "default"
+    audit_include_query, s_audit_query = _parse_policy_opt_in_bool("GITEA_AUDIT_INCLUDE_QUERY")
+    sources["audit_include_query"] = s_audit_query
+
+    return {
+        "redact_secrets": redact_secrets,
+        "block_sensitive_paths": block_sensitive_paths,
+        "compact_tool_desc": compact_tool_desc,
+        "max_results": max_results,
+        "max_search_bytes": max_search_bytes,
+        "max_line_bytes": max_line_bytes,
+        "max_read_bytes": max_read_bytes,
+        "read_default_lines": read_default_lines,
+        "max_blob_bytes": max_blob_bytes,
+        "max_child_output_bytes": max_child_output_bytes,
+        "max_concurrency": max_concurrency,
+        "sync_timeout_sec": sync_timeout_sec,
+        "index_exts": index_exts,
+        "session_paths": session_paths,
+        "exclude_repos": exclude_repos,
+        "allow_no_jieba": allow_no_jieba,
+        "perf_log_enabled": perf_log_enabled,
+        "audit_log_enabled": audit_log_enabled,
+        "audit_include_query": audit_include_query,
+        "sources": sources,
+    }
+
+
 def resolve_config(cli_root=None, cli_owners=None, config_path=None, project_dir=None):
     cfg, loaded_path, file_source, file_errors, migration_warning = _read_config(config_path, project_dir)
     storage = cfg.get("storage") or {}
@@ -707,17 +1089,22 @@ def resolve_config(cli_root=None, cli_owners=None, config_path=None, project_dir
     elif any(owner.lower() in PLACEHOLDER_OWNERS for owner in owners):
         errors.append("owners contain a placeholder value")
 
+    abs_mirror_root = os.path.abspath(os.path.expanduser(str(root)))
+    gitea_conn = _resolve_gitea_connection(cfg, file_source, abs_mirror_root, errors)
     vector = _resolve_vector_config(cfg, file_source, errors)
+    runtime_policy = _resolve_runtime_policy()
 
     return {
-        "mirror_root": os.path.abspath(os.path.expanduser(str(root))),
+        "mirror_root": abs_mirror_root,
         "owners": owners,
         "sources": {"mirror_root": root_source, "owners": owners_source},
         "config_path": loaded_path,
         "valid": not errors,
         "errors": errors,
         "warnings": warnings,
+        "gitea": gitea_conn,
         "vector": vector,
+        "runtime_policy": runtime_policy,
     }
 
 

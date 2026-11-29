@@ -104,7 +104,7 @@ test('R5 Node and Python report ignored key paths without leaking values', () =>
   const configPath = path.join(dir, 'config.json');
   const canary = ['R5', 'VALUE', 'CANARY'].join('-');
   writeFileSync(configPath, JSON.stringify({
-    gitea: { owners: ['fixture'], url: `https://${canary}.invalid`, token: canary },
+    gitea: { owners: ['fixture'], api_base: `https://${canary}.invalid`, token: canary },
     storage: { mirror_root: path.join(dir, 'mirror'), db_path: `${canary}/db` },
     search: { max_results: 5 },
     extra: canary,
@@ -114,8 +114,8 @@ test('R5 Node and Python report ignored key paths without leaking values', () =>
   assert.equal(py.valid, true);
   assert.deepEqual(py.warnings, [
     'config: key "extra" is not supported and is ignored',
+    'config: key "gitea.api_base" is not supported and is ignored',
     'config: key "gitea.token" is not supported and is ignored',
-    'config: key "gitea.url" is not supported and is ignored',
     'config: key "search" is not supported and is ignored',
     'config: key "storage.db_path" is not supported and is ignored',
   ]);
@@ -268,16 +268,17 @@ for (const [label, content, expectError] of [
   });
 }
 
-test('B4 invalid JSON is a structured error on both sides (texts differ per JSON parser)', (t) => {
-  if (!HAVE_PY) return t.skip('python3 不可用');
+test('B4 invalid JSON is a structured, non-echoing, byte-identical error on both sides', (t) => {
   const { dir, home } = fixtureDir();
-  const file = writeConfig(dir, '{bad');
+  const canary = ['ghp', 'MalformedJsonSecretCanary998877665544'].join('_');
+  const file = writeConfig(dir, `{"token":"${canary}" bad`);
   const env = isolatedEnv(home);
-  for (const r of [jsSide({ configPath: file }, env), pySide({ configPath: file }, env)]) {
-    assert.equal(r.valid, false);
-    assert.match(r.errors[0], new RegExp(`^invalid config file ${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: `));
-    assert.equal(r.config_path, file);
-  }
+  const r = bothSides(t, { configPath: file }, env);
+  if (!r) return;
+  assert.equal(r.valid, false);
+  assert.equal(r.errors[0], `invalid config file ${file}: malformed JSON syntax`);
+  assert.equal(JSON.stringify(r).includes(canary), false, 'Malformed JSON error must never echo file excerpt');
+  assert.equal(r.config_path, file);
 });
 
 test('B2 explicit --config pointing at a missing file is an error and never falls back to user config', (t) => {

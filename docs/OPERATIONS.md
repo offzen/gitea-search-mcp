@@ -68,7 +68,7 @@ bash scripts/sync.sh -q
 
 ### 1.3 原生 Windows 环境部署
 
-Windows `CreateProcess` 只认 PE 二进制（`.exe` / `.com`），不支持 POSIX shebang 脚本，因此需要通过 `pip install` 或一键脚本生成原生 `Scripts\gts.exe` 启动器（底层原理见 [`docs/dev/ENGINEERING-NOTES.md`](https://github.com/offzen/gitea-search-mcp/blob/main/docs/dev/ENGINEERING-NOTES.md)）。
+Windows `CreateProcess` 只认 PE 二进制（`.exe` / `.com`），不支持 POSIX shebang 脚本。生产与日常 CLI 推荐通过 `pip install ".[fts]"` 或一键脚本生成原生 `Scripts\gts.exe` 启动器；`v2.0.5+` 同时支持在未安装 `gts.exe` 时由 MCP 服务端自动探测并校验本机 Python ≥ 3.10 解释器（以 `shell: false` 直跑包内 `bin\gts`），实现三端 `npx <.tgz>` 免额外编译启动（底层原理见 [`docs/dev/ENGINEERING-NOTES.md`](https://github.com/offzen/gitea-search-mcp/blob/main/docs/dev/ENGINEERING-NOTES.md)）。
 
 #### 方式 A：PowerShell 一键安装（推荐，免管理员权限）
 
@@ -119,7 +119,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
           GITEA_OWNERS: "my-org,core-team"
 ```
 
-若已将 `mirror_root` 与 `owners` 写入 `~/.config/gitea-search-mcp/config.json`，纯检索场景下 `env` 块可以省略；若同时希望在宿主内通过 MCP `sync_mirror` 执行完整 API 仓库枚举（避免回退 `enum_source=disk`/`cache` 并触发 `SYNC_DEGRADED`），请在宿主 MCP `env` 中补充 `GITEA_URL`（及按需配置 `GITEA_REMOTE` / `GITQ_GIT_USER` / `GITEA_TOKEN`，或在 `<mirror_root>/.sync-token` 放置只读 Token）。
+若已将 `mirror_root`、`owners` 以及可选同步连接项 `gitea.{url, remote, git_user}` 写入 `~/.config/gitea-search-mcp/config.json`，宿主 MCP 的 `env` 块可以省略（只读 Token 可放在 `<mirror_root>/.sync-token` 或通过宿主秘密注入 `GITEA_TOKEN`，从而让 `sync_mirror` 直接完成完整 API 仓库枚举，避免回退 `enum_source=disk`/`cache` 触发 `SYNC_DEGRADED`）。
 
 ---
 
@@ -127,21 +127,46 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 
 ### 3.1 配置文件 `config.json`
 
-`lib/server.mjs`、`bin/gts` 与 `lib/indexer.py` 共用同一解析优先级：  
+`lib/server.mjs`、`bin/gts`、`lib/indexer.py` 与直接调用的 `scripts/sync.sh` 共用同一解析优先级（在选定 `config.json` 通过 JSON 语法与字段安全校验的前提下；若配置文件自身格式非法或含内嵌凭据等违例字段，将优先 fail-closed 报错拒绝继续运行）：
 **CLI 参数 > 环境变量 > 显式 `--config` / `GITEA_SEARCH_CONFIG` > `~/.config/gitea-search-mcp/config.json`（不存在时自动回退旧 `~/.config/dsh-gitea-search/config.json`） > 项目根 `config.json` > 平台默认镜像目录**。`owners` 无默认值，缺失或为 `myorg` 等占位值时 fail-closed。
 
 ```json
 {
   "gitea": {
-    "owners": ["my-org", "core-team"]
+    "owners": ["my-org", "core-team"],
+    "url": "https://git.example.com",
+    "remote": "gitea",
+    "git_user": "git"
   },
   "storage": {
     "mirror_root": "/srv/gitea-mirror"
+  },
+  "vector": {
+    "enabled": false,
+    "default_mode": "lexical",
+    "rrf_k": 60,
+    "embedding": {
+      "provider": "tei",
+      "query_url": "http://127.0.0.1:8899/embed",
+      "model": "bge-small-zh-v1.5",
+      "dimension": 512,
+      "query_prefix": "",
+      "max_input_chars": 1200,
+      "timeout_ms": 15000
+    },
+    "store": {
+      "provider": "qdrant",
+      "url": "http://127.0.0.1:6333",
+      "collection": "gitea_docs_v2",
+      "repo_filter_mode": "auto",
+      "timeout_ms": 15000
+    }
   }
 }
 ```
 
-运行时只从 JSON 消费 `storage.mirror_root` 与 `gitea.owners`（兼容顶层同名键），**有意不支持 `gitea.url` / `gitea.token`**（写入会在 `gts --show-effective-config` 报告忽略提示而不打印值）；`sync.sh` 与 `sync_mirror` 所需的远端地址与凭据一律通过环境变量（或 `<mirror_root>/.sync-token`）传入。
+- **零明文凭据边界**：`gitea.url`、`vector.embedding.query_url` 与 `vector.store.url` 仅接受不含内嵌凭据（`userinfo@`）的 `http(s)://` 地址；`gitea.token` 在 `config.json` 中继续保持不支持并忽略告警（不读取、不回显，请改用 `GITEA_TOKEN` 或 `<mirror_root>/.sync-token`），而 `vector.*` 下出现任何 `api_key` / `token` / `password` / `secret` 等敏感键名会直接 fail-closed 拒绝启动（向量密钥仅从环境变量 `GITEA_EMBED_API_KEY` / `GITEA_VECTOR_API_KEY` 读取）。
+- **全量自解释检查（`--show-effective-config`）**：运行 `gts --show-effective-config` 或 `node bin/mcp-server --show-effective-config` 可查看 `mirror_root`、`owners`、`gitea`、`vector` 与 `runtime_policy`（输出护栏、索引后缀、会话目录、审计开关等）的最终生效值及各自 `sources` 来源字典；所有凭据仅输出 `token_configured` / `api_key_configured` 布尔标记，绝不输出密钥原文。
 
 ### 3.2 环境变量对照表
 
@@ -153,9 +178,10 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 | `GITEA_SEARCH_CLI` | `GTS_BIN` / `GITQ_BIN` | 自动探测 | 显式指定 `gts` / `gts.exe` 路径（缺失即报错，不回退 PATH） |
 | `GITEA_VENV_PATH` | `GITQ_VENV_PATH` | — | 指定含 `jieba` 的 Python 虚拟环境路径 |
 | `GITEA_ALLOW_NO_JIEBA` | `GITQ_ALLOW_NO_JIEBA` | `0` | 设为 `1` 时显式允许无 `jieba` 环境仅建英文索引 |
-| `GITEA_URL` | `GITEA_API_BASE` / `GITQ_API_BASE` | `https://git.example.com` | `sync.sh` 访问的 Gitea / Forgejo 实例地址 |
-| `GITEA_TOKEN` | `GITEA_API_TOKEN` / `GITQ_API_TOKEN` | — | `sync.sh` 使用的只读 API Token |
-| `GITEA_REMOTE` / `GITEA_SSH_HOST` | `GITQ_REMOTE` / `GITQ_SSH_HOST` | `gitea` / — | `sync.sh` SSH 克隆别名（`~/.ssh/config`）与可选 SSH 管理端枚举主机 |
+| `GITEA_URL` | `GITEA_API_BASE` / `GITQ_API_BASE` | `https://git.example.com`（或 `config.json` `gitea.url`） | `sync.sh` / `sync_mirror` 访问的 Gitea / Forgejo 实例地址（禁止内嵌 `userinfo@`） |
+| `GITEA_TOKEN` | `GITEA_API_TOKEN` / `GITQ_API_TOKEN` | —（可放 `<mirror_root>/.sync-token`） | `sync.sh` 使用的只读 API Token |
+| `GITEA_REMOTE` / `GITEA_SSH_HOST` | `GITQ_REMOTE` / `GITQ_SSH_HOST` | `gitea`（或 `config.json` `gitea.remote`）/ — | `sync.sh` SSH 克隆别名（`~/.ssh/config`）与可选 SSH 管理端枚举主机 |
+| `GITEA_GIT_USER` | `GITQ_GIT_USER` | `git`（或 `config.json` `gitea.git_user`） | `sync.sh` HTTPS 克隆通道使用的用户名 |
 | `GITQ_ENUM` / `GITQ_TRANSPORT` / `GITQ_JOBS` | — | `auto` / `auto` / `6` | `sync.sh` 仓库枚举（`auto`/`api`/`ssh`）、克隆通道（`auto`/`ssh`/`https`）与并发度 |
 | `GITQ_EMPTY_REMOTE` | — | `ok` | `sync.sh` 对「全新空远端仓库」的处理：`ok` 视为成功；`fail` 恢复 2.0.2 的 fail-closed 行为（v2.0.3） |
 | `GITEA_MAX_RESULTS` | `GITQ_MAX_RESULTS` | `200`（硬上限 `1000`） | 单次搜索返回条数硬夹上限（工具默认请求 `5`） |
@@ -178,6 +204,12 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 | `GITEA_AUDIT_LOG` | — | 关闭（空 / `0`） | 可选审计埋点：设 `1`/`auto` 写入用户状态目录按月轮转 JSONL，或填显式 `.jsonl` 路径 |
 | `GITEA_AUDIT_INCLUDE_QUERY` | — | `0`（脱敏） | 设为 `1` 时才在服务端审计日志（`audit-YYYY-MM.jsonl`）和 FTS 性能日志（`state/perf-metrics.jsonl`）中记录截断后的原始 `query`/过滤词；默认两处均不落盘原始查询（审计日志仅记长度与 SHA-256 前 8 位，性能日志仅记 `query_len` 与聚合维度） |
 | `GITEA_AUDIT_CLIENT` / `GITEA_AUDIT_SESSION_ID` | — | 自动识别 | 可选覆写审计日志中的宿主客户端名称与进程会话关联 ID |
+| `GITEA_VECTOR_ENABLED` / `GITEA_VECTOR_DEFAULT_MODE` | — | `0` / 开启时 `hybrid`（关闭时 `lexical`） | 启用外部只读向量/混合检索适配层，及省略 `search_docs.mode` 时的默认模式（`lexical`/`semantic`/`hybrid`） |
+| `GITEA_EMBED_PROVIDER` / `GITEA_EMBED_QUERY_URL` | — | `tei` / —（启用向量必填） | 查询向量化协议（`tei` 或 `openai`）与只读 HTTP 端点（禁止内嵌凭据、禁止重定向） |
+| `GITEA_EMBED_MODEL` / `GITEA_EMBED_DIMENSION` / `GITEA_EMBED_QUERY_PREFIX` | — | `bge-small-zh-v1.5` / `512` / `""` | 查询 Embedding 模型名、预期返回向量维度（严格校验）与可选查询前缀 |
+| `GITEA_VECTOR_STORE` / `GITEA_VECTOR_URL` / `GITEA_VECTOR_COLLECTION` | — | `qdrant` / — / `gitea_docs_v2` | 外部只读向量库协议（`qdrant` 或通用 JSON `http`）、服务端点与集合名 |
+| `GITEA_VECTOR_REPO_FILTER_MODE` | — | `auto` | 外部向量集合仓名过滤模式：`auto`（兼容 `owner/repo` 与裸仓名集合）/ `qualified` / `bare` |
+| `GITEA_EMBED_API_KEY` / `GITEA_VECTOR_API_KEY` | — | —（仅限环境变量） | 查询 Embedding Bearer Token 与向量服务鉴权密钥（严禁写入 `config.json`，`resolveConfig` 零回显） |
 
 ---
 
@@ -223,7 +255,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 | **`FILE_TOO_LARGE` / `OUTPUT_TOO_LARGE`** | 资源护栏触发：用 `search_code` 定位片段；确需放宽再调大 `GITEA_MAX_BLOB_BYTES` / `GITEA_MAX_CHILD_OUTPUT_BYTES`。 |
 | **`PARTIAL_RESULT(GIT_SEARCH_FAILED)`** | 个别镜像仓损坏或不可读：按失败详情中的仓名运行 `git --git-dir=<root>/<owner>/<repo>.git fsck` 或重新 `clone --mirror`。 |
 | **Node 20.11~22.14 报缺 `sqlite3` / `zstd`** | 低版本 Node 回退依赖系统 CLI：安装系统 `sqlite3` 与 `zstd` 包，或升级至 Node 22.15+ LTS。 |
-| **Windows 报 `找不到可执行的 gts CLI`** | 执行 `python -m pip install ".[fts]"` 生成 `Scripts\gts.exe`，或将 `$env:GITEA_SEARCH_CLI` 设为单个 `.exe` 完整路径。 |
+| **Windows 报 `找不到可执行的 gts CLI`** | 安装 Python ≥ 3.10 与 `jieba`（包内 `bin\gts` 会自动经已校验的 Python 直跑），或执行 `python -m pip install ".[fts]"` 生成 `Scripts\gts.exe`（亦可将 `$env:GITEA_SEARCH_CLI` 设为单个 `.exe` 完整路径）。 |
 | **修改配置或升级代码后宿主未生效** | MCP 为宿主常驻子进程：重载宿主（Linux 下亦可运行 `bash scripts/respawn-mcp.sh` 平滑重启子进程）。 |
 | **DSH `session-query.sqlite-wal` 体积过大** | 运行 `node scripts/dsh-session-health.mjs --fix` 执行在线 `PRAGMA wal_checkpoint(TRUNCATE)`。 |
 | **只读挂载（`0555`/`ro`）下的 FTS5 WAL 索引读取** | `indexer.py` 每次构建结束执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并核验 `(busy, log, checkpointed)`；仅当 `-wal` 不存在或已截断为 `0` 字节时，只读挂载（无 `-shm`）才会使用 `?immutable=1` 零写盘读取主库快照。若存在非空 `-wal` 且只读环境无法建立 `-shm` 共享内存，读取端与 `doctor-mcp` 均严格 fail-closed 报错 `FTS_WAL_UNCHECKPOINTED`（绝不返回可能过期的旧主库快照），请先在写入端待并发读结束后执行 `sqlite3 gitea-fts.sqlite "PRAGMA wal_checkpoint(TRUNCATE);"`。 |
@@ -244,7 +276,7 @@ npm run test:hygiene # 公开树敏感凭据/内网坐标与干净工作区扫�
 默认完全关闭（零磁盘 I/O）。需要审计宿主调用频率、阶段分布与省时收益时，可组合使用双层能力：
 
 1. **服务端 JSONL 审计埋点（可选开启，稳定契约 `schema: 1`）**：在宿主的 MCP `env` 中设置 `GITEA_AUDIT_LOG=1`（按月写入用户状态目录 `audit-YYYY-MM.jsonl`，或指定显式 `.jsonl` 文件路径）。默认仅记录工具名、耗时、命中数、输出字节、护栏截断标志与脱敏后的 `query_len` / `query_sha8`；仅在显式设 `GITEA_AUDIT_INCLUDE_QUERY=1` 时记录截断原始查询词。
-   - **公开 JSONL 契约（`schema: 1`）**：每行一条 JSON 记录，固定包含 `schema`、`ts`、`started_ts`、`proc_session_id`、`pid`、`ppid`、`client`、`tool`、`raw_tool`、`deprecated_alias`、`args_meta`、`elapsed_ms`、`resp_bytes`、`truncated`、`is_error`，以及可选字段 `client_version`、`internal_ms`、`hits`、`hit_repos`（命中仓库名，至多 10 个）、`redacted_hits`（本次输出被自动脱敏的处数）、`blocked_sensitive`（被敏感路径护栏屏蔽的命中数）；后三者仅在非空时出现，均不含任何密钥或文件内容。任何外部看板、脚本或伴生 UI 均可直接消费该 JSONL 流，无需导入服务端内部模块。
+   - **公开 JSONL 契约（`schema: 1`）**：每行一条 JSON 记录，固定包含 `schema`、`ts`、`started_ts`、`proc_session_id`、`pid`、`ppid`、`client`、`tool`、`raw_tool`、`deprecated_alias`、`args_meta`、`elapsed_ms`、`resp_bytes`、`truncated`、`is_error`，以及可选字段 `client_version`、`internal_ms`、`search_mode`（`lexical`/`semantic`/`hybrid`）、`vector_degraded`、`embed_ms`、`vector_ms`、`hits`、`hit_repos`（命中仓库名，至多 10 个）、`redacted_hits`（本次输出被自动脱敏的处数）、`blocked_sensitive`（被敏感路径护栏屏蔽的命中数）；敏感统计与向量耗时字段仅在适用且非空时出现，均不含任何密钥或文件内容。任何外部看板、脚本或伴生 UI 均可直接消费该 JSONL 流，无需导入服务端内部模块。
 2. **离线调试分析 CLI（`scripts/audit-usage.mjs` / `gts-audit`）**：同时聚合服务端审计日志与本机宿主会话转录（T3/Antigravity、DSH v4、Codex），自动剥离 lazy MCP schema 读取开销，按「检索意图簇（Search Episode）」聚类去重并输出三档（保守 / 基线 / 乐观）净省时估算：
 
 ```bash

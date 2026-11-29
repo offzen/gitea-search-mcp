@@ -3636,6 +3636,10 @@ def main():
     owners = effective["owners"]
     if args.show_effective_config:
         print(json.dumps(effective, ensure_ascii=False, indent=2))
+        for warning in effective.get("warnings", []):
+            print("CONFIG_WARNING: " + warning, file=sys.stderr)
+        if not effective["valid"]:
+            print("CONFIG_ERROR: " + "; ".join(effective["errors"]), file=sys.stderr)
         return
     if not effective["valid"]:
         parser.error("CONFIG_ERROR: " + "; ".join(effective["errors"]))

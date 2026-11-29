@@ -1,6 +1,6 @@
-# 开发者接手指南 · v2.0.4
+# 开发者接手指南 · v2.0.5
 
-当前 [package.json](../../package.json) 和 [pyproject.toml](../../pyproject.toml) 声明的版本均为 2.0.4。排查问题时请同时记录提交号、操作系统、Git 版本和有效配置；同一版本号在不同环境或可选配置下可能对应不同的搜索与索引行为。
+当前 [package.json](../../package.json) 和 [pyproject.toml](../../pyproject.toml) 声明的版本均为 2.0.5。排查问题时请同时记录提交号、操作系统、Git 版本和有效配置；同一版本号在不同环境或可选配置下可能对应不同的搜索与索引行为。
 
 ## 先跑通一次请求
 
@@ -25,7 +25,7 @@ node bin/mcp-server --dump-schema --compact
 node scripts/probe-stdio.mjs bin/mcp-server BM25
 ```
 
-验收时，仓库清单应包含 `local/demo-project`，FTS 应命中默认分支的 `ARCHITECTURE.md`。探针经 stdio 初始化服务，列出五个工具，再分别以标准名和兼容别名执行代码搜索。若 CLI 已有命中而宿主仍失败，先比较宿主传入的环境、CLI 路径与工作目录，再查看 MCP 的 stderr。Windows 使用 Python 包生成的 `gts.exe`，平台安装见[运维手册](../OPERATIONS.md)，宿主模板与 systemd 单元见 [extras/](../../extras/)。
+验收时，仓库清单应包含 `local/demo-project`，FTS 应命中默认分支的 `ARCHITECTURE.md`。探针经 stdio 初始化服务，列出五个工具，再分别以标准名和兼容别名执行代码搜索。若 CLI 已有命中而宿主仍失败，先比较宿主传入的环境、CLI 路径与工作目录，再查看 MCP 的 stderr。Windows 优先使用 Python 包生成的 `gts.exe`，未安装 `gts.exe` 时由 MCP 服务端自动校验本机可信 Python ≥ 3.10 直跑 `bin/gts`；平台安装见[运维手册](../OPERATIONS.md)，宿主模板与 systemd 单元见 [extras/](../../extras/)。
 
 ## 进程、入口与数据所有权
 
@@ -47,7 +47,8 @@ flowchart TD
 | 从哪里开始读 | 所负责的决定 |
 |---|---|
 | [bin/mcp-server](../../bin/mcp-server) → [src/index.js](../../src/index.js) → [lib/server.mjs](../../lib/server.mjs) | 普通启动走 `startStdioServer`（通过 `initialize` 下发 `SERVER_INSTRUCTIONS`）。导出 schema 单独走 `dumpSchema`（支持 `--compact` 与 `--compact-desc`），读取包版本，有 Node 依赖即可运行。两种模式均使用 `getExposedTools()`。 |
-| [lib/config.mjs](../../lib/config.mjs) 和 [lib/config.py](../../lib/config.py) | 镜像根和 owner 分别按显式参数、环境、配置文件取值。缺省镜像根有平台默认值，owner 必须配置。显式配置文件无效会留下错误。Node 在首次初始化后缓存有效配置。 |
+| [lib/config.mjs](../../lib/config.mjs) 和 [lib/config.py](../../lib/config.py) | 镜像根、owner、非敏感同步连接项 `gitea.{url,remote,git_user}` 与可选只读向量配置 `vector.*` 按显式参数、环境、配置文件取值，并汇总 `runtime_policy` 及每项来源（凭据仅暴露布尔标记）。缺省镜像根有平台默认值，owner 必须配置。显式配置文件无效会留下错误。Node 在首次初始化后缓存有效配置。 |
+| [lib/vector-embed.mjs](../../lib/vector-embed.mjs)、[lib/vector-store.mjs](../../lib/vector-store.mjs)、[lib/vector-rrf.mjs](../../lib/vector-rrf.mjs) | 严格只读的外部查询向量化（`tei`/`openai`）、外部向量检索（`qdrant`/`http`，支持本地裸镜像 `owner/repo` 与裸仓名白名单映射及禁止重定向）与三维 `owner/repo\0ref\0path` RRF 融合；不包含离线建库管线。 |
 | [bin/gts](../../bin/gts) 和 [gts_cli.py](../../gts_cli.py) | 前者解析参数、选择仓库、运行 Git 或调用索引器。后者是 Python 安装入口，负责找到随包安装的脚本。调仓库过滤从前者开始，调安装后找不到脚本从后者开始。 |
 | [lib/indexer.py](../../lib/indexer.py) | 拥有 SQLite 表结构、写锁、版本迁移、每仓索引策略指纹（`repo_heads.policy_fp`）、分词、全文前置脱敏和排序。镜像根下的 `state/gitea-fts.sqlite` 可被多个 owner 共享且只读查询路径不创建目录。 |
 | [scripts/sync.sh](../../scripts/sync.sh) | 枚举远端仓库、更新裸镜像、校验默认 HEAD、触发索引并记录状态。原生支持逗号分隔多 owner（共享同一把全局锁并在末尾统一跑一次增量索引）以及 `-r` 单仓局部同步（向索引器传 `--only-repos` 精确限定范围）。 |
@@ -61,7 +62,7 @@ flowchart TD
 |---|---|---|
 | `search_code` | `searchCode → buildSearchArgs → gts → search_repo` | 默认枚举本地 heads，标签需 `include_tags`。先过滤 ref，再用对象 ID（OID）搜索；内容模式以 `_stream_grep_nz` 按 NUL/LF 严格分帧（支持含换行/制表符路径，并对含控制字符或以 `"` 开头的路径在单行文本输出做可逆 JSON 表示）。两个分支指向同一 OID 时只扫描一次，内容和路径命中仍保留各自的 ref。 |
 | `read_file` | `readFile → resolveRepo → resolveRefOid → git cat-file -s / git show` | 在一次调用内按同一 OID 测大小和读内容，首行返回 `(lines X-Y of Z)`，可选 `line_numbers: true` 输出带 `N→ ` 行号且计入 `MAX_READ_BYTES`。先在完整行上完成凭据脱敏再按字节预算分页或裁剪超长单行。多 owner 同名仓裸名报 `AMBIGUOUS_REPO`。跨调用要复查同一快照，可显式传提交 OID。 |
-| `search_docs` | `searchDocs → gts -D --json → search_fts` | 以只读连接查询已索引的默认分支与有效扩展名（安全模板如 `.env.example` 剥后缀入库，`GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` 变更通过每仓 `repo_heads.policy_fp` 触发增量重扫）。`>= 3` 个有效词在 `AND` 零命中时有界回退 `OR`（按 FTS5 真实词项/前缀语义验证至少命中 2 个不同词，标注 `partial_or_fallback`）。全文先脱敏再截摘要和高亮。 |
+| `search_docs` | `searchDocs → gts -D --json → search_fts`（及可选 `embedQuery + VectorStore.search → fuseRrf`） | 默认 `mode="lexical"` 以只读连接查询已索引的默认分支与有效扩展名（安全模板如 `.env.example` 剥后缀入库，`GITEA_INDEX_EXTS` / `GITEA_SESSION_PATHS` 变更通过每仓 `repo_heads.policy_fp` 触发增量重扫）；`>= 3` 个有效词在 `AND` 零命中时有界回退 `OR`（按 FTS5 真实词项/前缀语义验证至少命中 2 个不同词，标注 `partial_or_fallback`）。启用 `vector.enabled=true` 时支持 `semantic` / `hybrid`（按 `owner/repo\0ref\0path` 三维 RRF 融合，外部故障降级词法并标 `VECTOR_DEGRADED`）。全文与外部摘要均经过敏感路径过滤与凭据脱敏。 |
 | `list_repositories` | `listRepositories → gts --repos [--detail] --json → pick_repos` | 枚举配置 owner 的本地 `<owner>/<repo>.git`；`detail: true` 以单次只读 SQLite 会话读取 `default_branch`、`head_sha`、`doc_count`、`last_indexed_at`，并结合 `state/last_ok` / `state/last_status` 计算镜像级 `stale`（零额外 `git` 子进程，未建库时不创建 `state/`）。远端新建仓是否已发现，要看同步枚举来源。 |
 | `sync_mirror` | `syncMirror → gts --sync-only [-r repo] --json → run_sync → sync.sh` | CLI 把解析后的 root、多 owner 列表与可选单仓 `repo` 传给脚本，脚本对 `-r` 同时以 `--only-repos` 收窄增量索引范围，并以本轮 stdout 的 `SYNC_STATUS_RECORD` 生成 JSON，区分完整成功、`PARTIAL_SYNC`、`SYNC_BUSY`、`SYNC_DEGRADED` 和彻底失败。 |
 
@@ -110,9 +111,10 @@ flowchart TD
 从仓库根执行；先跑与改动对应的组，再检查整条用户路径（完整分层体系见[测试手册](TESTING.md)）。
 
 ```bash
-# 协议、v2.0.4 增强、Git 引用、FTS 展示
+# 协议、v2.0.4/v2.0.5 增强与只读向量接口、Git 引用、FTS 展示
 node --test test/dump-schema.test.mjs test/tool-aliases.test.mjs \
-  test/v204-enhancements.test.mjs test/audit-203-core.test.mjs \
+  test/v204-enhancements.test.mjs test/vector-search.test.mjs \
+  test/v205-stage-b.test.mjs test/audit-203-core.test.mjs \
   test/git-error-not-zero-hit.test.mjs test/fts-pagination-metadata.test.mjs \
   test/read-window-byte-continuity.test.mjs
 

@@ -211,7 +211,7 @@ fi
 node "$ROOT_DIR/scripts/probe-stdio.mjs" "$ROOT_DIR/bin/mcp-server" "$QUERY"
 
 # Read-only vector health probe when vector.enabled=true (zero output when disabled; secrets read only from os.environ).
-python3 - "$ROOT_DIR/lib" <<'PY' || true
+python3 - "$ROOT_DIR/lib" <<'PY'
 import json, os, sys, urllib.error, urllib.parse, urllib.request
 for _s in (sys.stdout, sys.stderr):
     if _s is not None and hasattr(_s, "reconfigure"):
@@ -220,10 +220,7 @@ for _s in (sys.stdout, sys.stderr):
         except Exception:
             pass
 sys.path.insert(0, sys.argv[1])
-try:
-    from config import resolve_config
-except Exception:
-    sys.exit(0)
+from config import resolve_config
 cfg = resolve_config(project_dir=os.path.dirname(sys.argv[1]))
 vec = cfg.get("vector") or {}
 if not vec.get("enabled"):
@@ -276,7 +273,7 @@ try:
         req = urllib.request.Request(store["url"], data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with opener.open(req, timeout=min(10.0, store.get("timeout_ms", 15000) / 1000.0)) as r:
             info = json.loads(r.read(8 * 1024 * 1024).decode("utf-8", errors="replace"))
-        ok_shape = isinstance(info, (dict, list))
+        ok_shape = isinstance(info, list) or (isinstance(info, dict) and isinstance(info.get("results", info.get("hits")), list))
         print(f"  VectorStore (http): {'OK' if ok_shape else 'WARN'}")
     else:
         headers = {}
