@@ -89,7 +89,7 @@ gts --help
 
 # 可选：PyInstaller 单目录打包（适合目标机不装完整 Python）
 pip install pyinstaller
-pyinstaller --onedir --name gts --hidden-import=indexer --paths=lib bin\gts
+pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config --hidden-import=mirror_state --paths=lib bin\gts
 ```
 
 > ⚠️ **Windows 路径与变量注意项**：`GITEA_SEARCH_CLI`（兼容 `GTS_BIN`）必须是**单个可执行文件的完整路径**（如 `C:\path\to\Scripts\gts.exe`），严禁写成 `"python bin\gts"` 等带空格的参数组合（会导致 `ENOENT`）。`scripts/sync.sh` 为 Bash 脚本，Windows 下请通过 Git Bash 或既有 Git 镜像流程运行同步。

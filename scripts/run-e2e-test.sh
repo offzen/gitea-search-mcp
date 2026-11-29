@@ -54,6 +54,8 @@ export GITEA_MIRROR_PATH="$MIRROR_ROOT"
 export GITQ_MIRROR_ROOT="$MIRROR_ROOT"
 export GITEA_OWNERS="$OWNER"
 export GITQ_OWNER="$PRIMARY_OWNER"
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
 
 PASS=0
 FAIL=0
@@ -435,7 +437,7 @@ sync_sh, mirror_root = sys.argv[1], sys.argv[2]
 if os.name == "nt":
     import shutil
     bash_exe = shutil.which("bash") or "bash"
-    sync_arg = subprocess.check_output([bash_exe, "-lc", 'cygpath -u "$1"', "bash", sync_sh], text=True).strip()
+    sync_arg = subprocess.check_output([bash_exe, "-lc", 'cygpath -u "$1"', "bash", sync_sh], text=True, encoding="utf-8", errors="replace").strip()
 else:
     bash_exe, sync_arg = "bash", sync_sh
 
@@ -477,10 +479,10 @@ with socketserver.TCPServer(("127.0.0.1", 0), MockGiteaHandler) as httpd:
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     env1 = {**os.environ, "GITEA_MIRROR_ROOT": mirror_root, "GITEA_URL": f"http://127.0.0.1:{port}", "GITEA_TOKEN": "test-gitea-token", "GITEA_OWNERS": "user-owner", "GITQ_ENUM": "api"}
-    out1 = subprocess.check_output([bash_exe, sync_arg, "--list-only"], env=env1, text=True).strip().splitlines()
+    out1 = subprocess.check_output([bash_exe, sync_arg, "--list-only"], env=env1, text=True, encoding="utf-8", errors="replace").strip().splitlines()
     assert out1 == ["user-repo", "user-repo.wiki"], f"unexpected user repos: {out1}; mock requests (path, auth_ok): {MockGiteaHandler.requests}"
     env2 = {**os.environ, "GITEA_MIRROR_ROOT": mirror_root, "GITEA_URL": f"http://127.0.0.1:{port}", "GITEA_TOKEN": "test-gitea-token", "GITEA_OWNERS": "org-owner", "GITQ_ENUM": "api"}
-    out2 = subprocess.check_output([bash_exe, sync_arg, "--list-only"], env=env2, text=True).strip().splitlines()
+    out2 = subprocess.check_output([bash_exe, sync_arg, "--list-only"], env=env2, text=True, encoding="utf-8", errors="replace").strip().splitlines()
     assert out2 == ["org-repo", "org-docs", "org-docs.wiki"], f"unexpected org repos: {out2}; mock requests (path, auth_ok): {MockGiteaHandler.requests}"
     httpd.shutdown()
 

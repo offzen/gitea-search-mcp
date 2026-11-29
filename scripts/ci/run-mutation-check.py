@@ -666,6 +666,7 @@ def run_mutant(sandbox: Path, mutant: Mutant, timeout_s: int) -> tuple[str, floa
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 timeout=timeout_s,
             )
@@ -711,6 +712,8 @@ def main() -> int:
                     env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=args.timeout,
                 )
             except subprocess.TimeoutExpired:

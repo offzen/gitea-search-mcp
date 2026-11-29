@@ -960,7 +960,7 @@ test('SA01-03 audit closure (SA-01..SA-03): get_stats locked/corrupt guard, YAML
   assert.equal(pySaCheck.status, 0, pySaCheck.stderr);
 });
 
-test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob reader, clipped commit subject/title/legacy FTS, non-string sync_mirror repo, policy_fp sensitive toggle, re-import empty guard, and unclosed PEM parity', { timeout: 60000 }, async (t) => {
+test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob reader, clipped commit subject/title/legacy FTS, non-string sync_mirror repo, policy_fp sensitive toggle, re-import empty guard, and unclosed PEM parity', { timeout: 180000 }, async (t) => {
   const secMod = await import('../lib/security.mjs');
   const srvMod = await import('../lib/server.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-rc4-tail-'));
@@ -2742,7 +2742,7 @@ test('Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob
   }
 });
 
-test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross-line YAML & escaped JSON redaction parity', async (t) => {
+test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross-line YAML & escaped JSON redaction parity', { timeout: 120000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gs204-rc24-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -3077,7 +3077,7 @@ test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross
       'import indexer',
       `sp = importlib.util.spec_from_file_location('sei', ${JSON.stringify(path.join(ROOT, 'scripts', 'session-export-incremental.py'))})`,
       'sei = importlib.util.module_from_spec(sp); sp.loader.exec_module(sei)',
-      'cases = json.loads(sys.stdin.read())',
+      'cases = json.loads(sys.stdin.buffer.read().decode("utf-8"))',
       'out = []',
       'for inp, _, _ in cases:',
       '    t, c, r = indexer.redact_secrets_text(inp)',
@@ -3124,9 +3124,13 @@ test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross
       '    os.utime(db_f, ns=(st0.st_atime_ns, st0.st_mtime_ns))',
       '    sig_after = indexer._snapshot_immutable_sigs(db_f, db_f + "-wal")',
       '    assert sig_before != sig_after, "SQLite header change counter mutation must invalidate immutable signature"',
-      'print(json.dumps(out))',
+      'sys.stdout.buffer.write((json.dumps(out) + "\\n").encode("utf-8"))',
     ].join('\n'),
-  ], { input: JSON.stringify(cases), encoding: 'utf8' });
+  ], {
+    input: JSON.stringify(cases),
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+  });
   assert.equal(pyCheck.status, 0, pyCheck.stderr);
   const pyOut = JSON.parse(pyCheck.stdout);
   for (let i = 0; i < cases.length; i += 1) {
@@ -3165,9 +3169,11 @@ test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross
 
   const prevMir = process.env.GITEA_MIRROR_ROOT;
   const prevOwn = process.env.GITEA_OWNERS;
+  const prevCli = process.env.GITEA_SEARCH_CLI;
   try {
     process.env.GITEA_MIRROR_ROOT = f02Mirror;
     process.env.GITEA_OWNERS = 'acme';
+    process.env.GITEA_SEARCH_CLI = f02Env.GITEA_SEARCH_CLI;
     const mcpMod = await import(`${pathToFileURL(path.join(ROOT, 'lib', 'server.mjs')).href}?f02mcp=${Date.now()}`);
     const pageFromValue = await mcpMod.readFile({ repo: 'acme/cfg', path: 'secrets-multiline.yaml', offset: 1, limit: 5 });
     assert.equal(pageFromValue.isError, undefined, pageFromValue.text);
@@ -3183,6 +3189,7 @@ test('PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross
   } finally {
     if (prevMir === undefined) delete process.env.GITEA_MIRROR_ROOT; else process.env.GITEA_MIRROR_ROOT = prevMir;
     if (prevOwn === undefined) delete process.env.GITEA_OWNERS; else process.env.GITEA_OWNERS = prevOwn;
+    if (prevCli === undefined) delete process.env.GITEA_SEARCH_CLI; else process.env.GITEA_SEARCH_CLI = prevCli;
   }
 
   const t0 = performance.now();

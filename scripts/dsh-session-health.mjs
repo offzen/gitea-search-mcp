@@ -272,6 +272,53 @@ function isSessionActive(sessionDir) {
   return r.status !== 0;
 }
 
+const PY_SQLITE_HELPER = [
+  'import json, sqlite3, sys',
+  'req = json.loads(sys.stdin.buffer.read().decode("utf-8"))',
+  'conn = sqlite3.connect(req["db_path"], timeout=5.0, isolation_level=None)',
+  'try:',
+  '    conn.execute("PRAGMA busy_timeout = 5000")',
+  '    act = req["action"]',
+  '    if act == "select":',
+  '        cur = conn.execute("SELECT id, revision FROM persisted_sessions")',
+  '        out = [{"id": r[0], "revision": r[1]} for r in cur.fetchall()]',
+  '        sys.stdout.buffer.write((json.dumps(out) + "\\n").encode("utf-8"))',
+  '    elif act == "update":',
+  '        conn.execute("BEGIN IMMEDIATE")',
+  '        try:',
+  '            conn.executemany("UPDATE persisted_sessions SET revision = ? WHERE id = ?", req["updates"])',
+  '            conn.execute("COMMIT")',
+  '        except BaseException:',
+  '            try: conn.execute("ROLLBACK")',
+  '            except Exception: pass',
+  '            raise',
+  '        cnt = conn.execute("SELECT COUNT(*) FROM persisted_sessions WHERE (length(revision) - length(replace(revision, \':\', \'\'))) >= 5 OR length(revision) > 100").fetchone()[0]',
+  '        sys.stdout.buffer.write((json.dumps({"long_revisions": int(cnt)}) + "\\n").encode("utf-8"))',
+  '    elif act == "checkpoint":',
+  '        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()',
+  '        busy = int(row[0]) if row else 0',
+  '        sys.stdout.buffer.write((json.dumps({"busy": busy}) + "\\n").encode("utf-8"))',
+  'finally:',
+  '    conn.close()',
+].join('\n');
+
+function runPythonSqlite(sqPath, action, extra = {}) {
+  const pyBin = process.env.DSH_LOCK_PROBE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const r = spawnSync(pyBin, ['-c', PY_SQLITE_HELPER], {
+    input: JSON.stringify({ db_path: sqPath, action, ...extra }),
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+    timeout: 30000,
+  });
+  if (r.error) throw r.error;
+  if (r.status !== 0) {
+    throw new Error((r.stderr || r.stdout || `python sqlite3 exited with ${r.status}`).trim());
+  }
+  const trimmed = r.stdout.trim();
+  return trimmed ? JSON.parse(trimmed) : null;
+}
+
 function fileRevisionString(filePath) {
   const st = fs.statSync(filePath, { bigint: true });
   return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
@@ -364,18 +411,30 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
           DatabaseSyncCtor = null;
         }
       }
+      if (DatabaseSyncCtor) sqliteInfo.engine = 'node:sqlite';
       if (DatabaseSyncCtor) {
         db = new DatabaseSyncCtor(sqPath);
         db.exec('PRAGMA busy_timeout = 5000');
         rows = db.prepare('SELECT id, revision FROM persisted_sessions').all();
       } else {
-        sqliteEngine = 'sqlite3-cli';
-        const rawJson = execFileSync(
-          'sqlite3',
-          ['-bail', '-cmd', '.timeout 5000', '-json', sqPath, 'SELECT id, revision FROM persisted_sessions;'],
-          { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
-        ).trim();
-        rows = rawJson ? JSON.parse(rawJson) : [];
+        try {
+          sqliteEngine = 'sqlite3-cli';
+          sqliteInfo.engine = sqliteEngine;
+          const rawJson = execFileSync(
+            'sqlite3',
+            ['-bail', '-cmd', '.timeout 5000', '-json', sqPath, 'SELECT id, revision FROM persisted_sessions;'],
+            { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+          ).trim();
+          rows = rawJson ? JSON.parse(rawJson) : [];
+        } catch (cliErr) {
+          if (cliErr && cliErr.code === 'ENOENT') {
+            sqliteEngine = 'python-sqlite3';
+            sqliteInfo.engine = sqliteEngine;
+            rows = runPythonSqlite(sqPath, 'select') || [];
+          } else {
+            throw cliErr;
+          }
+        }
       }
       sqliteInfo.engine = sqliteEngine;
       sqliteInfo.persisted_sessions = rows.length;
@@ -417,6 +476,11 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
             try { db.exec('ROLLBACK'); } catch { /* ignore */ }
             throw e;
           }
+        } else if (sqliteEngine === 'python-sqlite3') {
+          const updRes = runPythonSqlite(sqPath, 'update', { updates: toUpdate });
+          revisionsAligned = toUpdate.length;
+          sqliteInfo.long_revisions = Number(updRes?.long_revisions ?? 0);
+          sqliteInfo.mismatched_revisions = 0;
         } else {
           const esc = (s) => {
             const str = String(s);
@@ -445,6 +509,9 @@ async function inspectAndOptionallyFix(dshHome, doFix) {
           if (db) {
             const cpRow = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
             busyFlag = Number(cpRow?.busy ?? Object.values(cpRow || {})[0] ?? 0);
+          } else if (sqliteEngine === 'python-sqlite3') {
+            const cpRes = runPythonSqlite(sqPath, 'checkpoint');
+            busyFlag = Number(cpRes?.busy ?? 0);
           } else {
             const cpOut = execFileSync(
               'sqlite3',

@@ -428,13 +428,20 @@ test('SA-19 dsh-session-health.mjs preserves real SQLite schema error instead of
     // even when process.execPath lives in /usr/bin alongside /usr/bin/sqlite3.
     const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'dsh-session-health.mjs'), '--check', '--dsh-home', dshHome, '--json'], {
       encoding: 'utf8',
-      env: { ...cleanEnv, PATH: hasNodeSqlite ? tmp : cleanEnv.PATH },
+      env: {
+        ...cleanEnv,
+        PATH: hasNodeSqlite ? tmp : cleanEnv.PATH,
+        ...(hasNodeSqlite ? { DSH_LOCK_PROBE_PYTHON: path.join(tmp, 'missing-python') } : {}),
+      },
       timeout: 15000,
     });
     assert.equal(r.status, 0, r.stderr);
     const report = JSON.parse(r.stdout);
     assert.ok(report.sqlite.error, 'corrupt sqlite must surface sqlite.error');
     assert.doesNotMatch(report.sqlite.error, /ENOENT/i, 'must report real SQLite error rather than sqlite3 CLI ENOENT');
+    if (hasNodeSqlite) {
+      assert.equal(report.sqlite.engine, 'node:sqlite', 'native node:sqlite failure must never fall back to CLI or Python');
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

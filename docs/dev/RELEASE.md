@@ -46,7 +46,7 @@ npm run test:hygiene
 2. **推送分支开 PR 到 `main` 并通过三端 CI**：
    - 将定稿分支（如 `release/vX.Y.Z`）推送至 `offzen/gitea-search-mcp` 并向 `main` 发起 PR（仅触发 1 轮 PR CI，追加提交自动取消旧 run）；
    - 等待公开 GitHub Actions 三端门禁全部绿灯（满足 `main-required-status-checks` Ruleset）：
-     - `.github/workflows/ci.yml`：Ubuntu 对角线矩阵（`py3.11/node20`、`py3.12/node22`）、四格打包与卫生门禁（`package`）、macOS（`test-macos`）；
+     - `.github/workflows/ci.yml`：Ubuntu 对角线矩阵（`py3.11/node20`、`py3.12/node22`）、最低依赖基线（`git-minimum`，Ubuntu 20.04 `git 2.25.1` + `jq 1.6`）、四格打包与卫生门禁（`package`）、macOS（`test-macos`）；
      - `.github/workflows/windows-ci.yml`：原生 Windows PE 启动器与 CRLF/路径形态（`W5+W9`）、PowerShell 5.1/7 安装器（`W6`）、运行时锁与防注入对角线矩阵（`W7/W8`）、Git Bash 全量 E2E（`W10`）。
 3. **合入 `main` 并打不可变 Tag 触发原子发布**：
    - PR 绿灯后以快进 / Rebase 合入 `main` 并清理临时分支，基于 `main` HEAD 创建不可变 annotated tag 并推送：

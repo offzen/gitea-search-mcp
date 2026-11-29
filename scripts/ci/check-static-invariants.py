@@ -148,6 +148,8 @@ def check_invariants() -> list[tuple[str, str]]:
             env=probe_env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if pem_probe.returncode != 0:
@@ -194,6 +196,8 @@ def check_invariants() -> list[tuple[str, str]]:
         env=probe_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if snip_probe.returncode != 0:
@@ -246,7 +250,7 @@ def check_invariants() -> list[tuple[str, str]]:
                 tf.write(askpass_body + "\n")
                 tf_path = tf.name
             try:
-                proc = subprocess.run([sh_bin, "-n", tf_path], capture_output=True, text=True, check=False)
+                proc = subprocess.run([sh_bin, "-n", tf_path], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                 if proc.returncode != 0:
                     fail("INV-08", f"scripts/sync.sh: GITQ_ASKPASS failed POSIX sh -n: {proc.stderr.strip()}")
             finally:
@@ -350,6 +354,23 @@ def check_invariants() -> list[tuple[str, str]]:
         py_txt = py.read_text(encoding="utf-8")
         if ("__main__" in py_txt or py.name == "gts") and ("_force_utf8_stdio" not in py_txt and "reconfigure(" not in py_txt):
             fail("INV-16", f"{rel(py)}: runnable Python entrypoint missing UTF-8 stdio reconfigure()")
+    for test_mjs in sorted((ROOT / "test").glob("*.mjs")):
+        tm_txt = test_mjs.read_text(encoding="utf-8")
+        if "sys.stdin.read(" in tm_txt:
+            fail("INV-16", f"{rel(test_mjs)}: inline Python test helper must use sys.stdin.buffer.read().decode('utf-8') instead of cp1252-vulnerable sys.stdin.read()")
+    for wf_yml in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        wf_txt = wf_yml.read_text(encoding="utf-8")
+        if re.search(r"(?m)^\s+container:\s*$", wf_txt):
+            fail("INV-16", f"{rel(wf_yml)}: avoid job-level container: on GitHub Actions (triggers sh -e dash default & Node 24 glibc mismatch); use docker run inside bash step")
+    for py_any in sorted(ROOT.rglob("*.py")):
+        if ".git" in py_any.parts or "node_modules" in py_any.parts:
+            continue
+        py_any_tree = ast.parse(py_any.read_text(encoding="utf-8"), filename=rel(py_any))
+        for node in ast.walk(py_any_tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
+                kw_names = {k.arg for k in node.keywords if k.arg}
+                if ("text" in kw_names or "universal_newlines" in kw_names) and "encoding" not in kw_names:
+                    fail("INV-16", f"{rel(py_any)}:{node.lineno}: subprocess.{node.func.attr}(text=True) missing explicit encoding='utf-8' (cp1252 reader-thread crash)")
 
     # INV-17: Direct-checkout scripts exercised by the Ubuntu 20.04 Git-2.25 minimum-dependency CI job
     # (note: packaged pip distribution intentionally requires Python >= 3.10 per pyproject.toml & docs)

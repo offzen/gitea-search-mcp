@@ -83,29 +83,35 @@ jobs:
       github.server_url == 'https://github.com' &&
       (github.event.repository.private == false || inputs.run_all_platforms == true)
     runs-on: ubuntu-latest
-    container:
-      image: ubuntu:20.04
     timeout-minutes: 15
     steps:
-      - name: Install Ubuntu 20.04 baseline packages (Git 2.25.1 + jq 1.6 + SQLite 3.31)
-        run: |
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -qq
-          apt-get install -y --no-install-recommends ca-certificates curl git jq python3 sqlite3
-          test "$(git --version)" = "git version 2.25.1"
-          jq --version
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Exercise CLI, MCP, and jq 1.6 pagination on native Git 2.25.1
+      - name: Exercise CLI, MCP, and jq 1.6 pagination inside Ubuntu 20.04 (Git 2.25.1 + jq 1.6 + SQLite 3.31)
+        shell: bash
         run: |
           set -euo pipefail
-          test "$(git --version)" = "git version 2.25.1"
-          node --test --test-name-pattern='v2.0.4 search' test/audit-203-core.test.mjs
-          node --test test/sync-stage6-contract.test.mjs
+          NODE_BIN_DIR="$(dirname "$(command -v node)")"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$NODE_BIN_DIR:/host-node:ro" \
+            -w /work \
+            ubuntu:20.04 \
+            bash -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              export PATH="/host-node:$PATH"
+              apt-get update -qq
+              apt-get install -y --no-install-recommends ca-certificates curl git jq python3 sqlite3
+              test "$(git --version)" = "git version 2.25.1"
+              jq --version
+              node -v
+              node --test --test-name-pattern="v2.0.4 search" test/audit-203-core.test.mjs
+              node --test test/sync-stage6-contract.test.mjs
+            '
 
   package:
     name: Packaging (wheel + sdist + npm pack) & Hygiene

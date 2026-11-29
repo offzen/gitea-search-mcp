@@ -24,7 +24,7 @@ GIT_ENV = {
 
 
 def run(*args, cwd=None):
-    subprocess.run(args, cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True)
+    subprocess.run(args, cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
 def make_bare(root: Path, owner: str, repo: str, marker: str) -> Path:
@@ -267,16 +267,16 @@ class PartialAndAtomicBuildTests(IndexerResilienceBase):
         # Copy alt's objects into bare and point refs/replace at both commit and blob levels
         run("git", "--git-dir", str(bare), "fetch", "-q", str(alt), "refs/heads/main:refs/tmp/alt")
         orig_commit = subprocess.check_output(
-            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"], text=True
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main"], text=True, encoding="utf-8"
         ).strip()
         alt_commit = subprocess.check_output(
-            ["git", "--git-dir", str(bare), "rev-parse", "refs/tmp/alt"], text=True
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/tmp/alt"], text=True, encoding="utf-8"
         ).strip()
         orig_blob = subprocess.check_output(
-            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main:README.md"], text=True
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/heads/main:README.md"], text=True, encoding="utf-8"
         ).strip()
         alt_blob = subprocess.check_output(
-            ["git", "--git-dir", str(bare), "rev-parse", "refs/tmp/alt:README.md"], text=True
+            ["git", "--git-dir", str(bare), "rev-parse", "refs/tmp/alt:README.md"], text=True, encoding="utf-8"
         ).strip()
         run("git", "--git-dir", str(bare), "update-ref", f"refs/replace/{orig_commit}", alt_commit)
         run("git", "--git-dir", str(bare), "update-ref", f"refs/replace/{orig_blob}", alt_blob)

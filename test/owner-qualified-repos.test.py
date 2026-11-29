@@ -109,7 +109,7 @@ class OwnerQualifiedReposTest(unittest.TestCase):
         try:
             blocked = subprocess.run(
                 [sys.executable, str(ROOT / "bin" / "gts"), "--owners", "team", "--reindex", "--full"],
-                env=env, text=True, capture_output=True, timeout=10,
+                env=env, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=10,
             )
         except subprocess.TimeoutExpired as exc:
             reader.rollback()

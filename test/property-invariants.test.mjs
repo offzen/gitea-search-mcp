@@ -86,12 +86,13 @@ import json, os, sys
 sys.path.insert(0, sys.argv[1])
 os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = "1"
 import indexer
-paths = json.loads(sys.stdin.read())
-print(json.dumps([indexer.is_sensitive_path(p) for p in paths]))
+paths = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+sys.stdout.buffer.write((json.dumps([indexer.is_sensitive_path(p) for p in paths]) + "\\n").encode("utf-8"))
 `;
   const proc = spawnSync(PY, ['-c', pyScript, LIB_DIR], {
     input: JSON.stringify(paths),
     encoding: 'utf8',
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     timeout: 15_000,
   });
   assert.equal(proc.status, 0, proc.stderr);
@@ -164,12 +165,13 @@ import json, os, sys
 sys.path.insert(0, sys.argv[1])
 os.environ["GITEA_REDACT_SECRETS"] = "1"
 import indexer
-docs = json.loads(sys.stdin.read())
-print(json.dumps([indexer._mask_private_key_blocks(d) for d in docs]))
+docs = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+sys.stdout.buffer.write((json.dumps([indexer._mask_private_key_blocks(d) for d in docs]) + "\\n").encode("utf-8"))
 `;
   const proc = spawnSync(PY, ['-c', pyScript, LIB_DIR], {
     input: JSON.stringify(cases.map((c) => c.doc)),
     encoding: 'utf8',
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     timeout: 15_000,
   });
   assert.equal(proc.status, 0, proc.stderr);
@@ -237,12 +239,13 @@ m = re.search(r"(_REF_BAD_RE = [^\n]+\n+\s*def valid_ref\(ref\):[\s\S]*?return _
 assert m, "valid_ref not found in bin/gts"
 ns = {"re": re}
 exec(m.group(1), ns)
-refs = json.loads(sys.stdin.read())
-print(json.dumps([bool(ns["valid_ref"](r)) for r in refs]))
+refs = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+sys.stdout.buffer.write((json.dumps([bool(ns["valid_ref"](r)) for r in refs]) + "\n").encode("utf-8"))
 `;
   const proc = spawnSync(PY, ['-c', pyScript, path.join(ROOT, 'bin', 'gts')], {
     input: JSON.stringify(samples),
     encoding: 'utf8',
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     timeout: 15_000,
   });
   assert.equal(proc.status, 0, proc.stderr);
@@ -288,16 +291,17 @@ import json, os, sys
 sys.path.insert(0, sys.argv[1])
 os.environ["GITEA_REDACT_SECRETS"] = "1"
 import indexer
-items = json.loads(sys.stdin.read())
+items = json.loads(sys.stdin.buffer.read().decode("utf-8"))
 out = []
 for s in items:
     txt, cnt, rules = indexer.redact_secrets_text(s)
     out.append({"text": txt, "count": cnt, "rules": rules})
-print(json.dumps(out))
+sys.stdout.buffer.write((json.dumps(out) + "\\n").encode("utf-8"))
 `;
   const proc = spawnSync(PY, ['-c', pyScript, LIB_DIR], {
     input: JSON.stringify(samples),
     encoding: 'utf8',
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     timeout: 15_000,
   });
   assert.equal(proc.status, 0, proc.stderr);
