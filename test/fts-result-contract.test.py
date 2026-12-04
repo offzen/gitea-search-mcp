@@ -90,6 +90,24 @@ class FtsResultContractTest(unittest.TestCase):
             else:
                 os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = prev
 
+    def test_two_term_diagnostics_bound_sensitive_scan(self):
+        for i in range(260):
+            self.insert_doc("team/a", f"dir_{i:03d}/.env", "BoundedSensitiveToken", f"sec-{i}")
+        self.conn.close()
+
+        import os
+        prev = os.environ.get("GITEA_BLOCK_SENSITIVE_PATHS")
+        try:
+            os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            result = indexer.search_fts(self.root, "BoundedSensitiveToken AbsentDiagToken", owners=["team"])
+            self.assertEqual(result["results"], [])
+            self.assertNotIn("missing_term_positions", result)
+        finally:
+            if prev is None:
+                os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            else:
+                os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = prev
+
     def test_c6_identical_blob_remains_visible_in_each_repository(self):
         body = "CrossRepoDuplicateSentinel shared runbook"
         self.insert_doc("team/a", "RUNBOOK.md", body, "same-blob-sha")

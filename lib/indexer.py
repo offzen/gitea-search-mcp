@@ -3246,27 +3246,39 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                 term_diagnostic = {}
                 if not results and not has_more_seen and len(strict_parts) == 2:
                     # Reuse the strict predicates, sensitive-path filter, and snapshot, without ranking or retrieving documents.
+                    # Bound sensitive-path scanning to keep diagnostic overhead O(1) on large protected indexes.
                     # Positions identify terms without copying potentially sensitive query text to output.
+                    diag_scan_limit = 256
                     sens_on = _sensitive_paths_enabled()
-                    term_sql = ("SELECT docs_fts.path FROM docs_fts" if sens_on else "SELECT 1 FROM docs_fts") + match_scope + ("" if sens_on else " LIMIT 1")
+                    term_sql = (
+                        f"SELECT docs_fts.path FROM docs_fts{match_scope} LIMIT {diag_scan_limit + 1}"
+                        if sens_on
+                        else f"SELECT 1 FROM docs_fts{match_scope} LIMIT 1"
+                    )
 
-                    def _term_exists(term):
+                    def _term_status(term):
                         cursor.execute(term_sql, [term, *params[1:-1]])
                         if not sens_on:
-                            return cursor.fetchone() is not None
+                            return "present" if cursor.fetchone() is not None else "missing"
+                        scanned = 0
                         while True:
                             batch = cursor.fetchmany(64)
                             if not batch:
-                                return False
+                                return "missing"
                             for (cand_path,) in batch:
+                                scanned += 1
+                                if scanned > diag_scan_limit:
+                                    return "undetermined"
                                 if not (cand_path and is_sensitive_path(cand_path)):
-                                    return True
+                                    return "present"
 
-                    term_diagnostic["missing_term_positions"] = [
-                        position
-                        for position, term in enumerate(strict_parts, start=1)
-                        if not _term_exists(term)
-                    ]
+                    term_statuses = [_term_status(term) for term in strict_parts]
+                    if "undetermined" not in term_statuses:
+                        term_diagnostic["missing_term_positions"] = [
+                            position
+                            for position, status in enumerate(term_statuses, start=1)
+                            if status == "missing"
+                        ]
     except RuntimeError as exc:
         return {"total": 0, "results": [], "error": str(exc)}
     except sqlite3.Error as exc:

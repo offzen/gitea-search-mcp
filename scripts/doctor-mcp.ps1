@@ -18,6 +18,10 @@ it never modifies config or rebuilds indexes, and cannot inspect the host's regi
 '@ | Write-Output
   exit 0
 }
+if ($PSBoundParameters.ContainsKey('Query') -and [string]::IsNullOrWhiteSpace($Query)) {
+  [Console]::Error.WriteLine('-Query requires a non-empty value')
+  exit 2
+}
 if (($PSBoundParameters.ContainsKey('Entrypoint') -or $EntrypointArgs.Count -gt 0) -and [string]::IsNullOrWhiteSpace($Entrypoint)) {
   [Console]::Error.WriteLine('-Entrypoint requires a command or path')
   exit 2

@@ -74,7 +74,7 @@ bash scripts/doctor-mcp.sh --entrypoint /path/to/host-wrapper --entrypoint-arg '
 .\scripts\doctor-mcp.ps1 -Entrypoint 'C:\path\host-wrapper.exe' -EntrypointArgs @('literal argument')
 ```
 
-探针直接以独立参数启动入口，支持可执行路径、`PATH` 上的命令和 Node 脚本。Windows PowerShell 包装脚本可通过显式指定 `powershell.exe` 及 `-File` 参数启动。探针验证 stdio 初始化、工具列表和代码检索。宿主的实际工具注册仍需在宿主内确认。探针仅使用操作者传入的入口，不从 MCP 客户端配置取命令。
+探针直接以独立参数启动入口，支持可执行路径、`PATH` 上的命令和 Node 脚本。通过相对路径运行当前目录的 Node 脚本时，请显式带上路径分隔符，例如 `./host-wrapper.mjs`。显式提供的查询至少包含一个非空白字符，省略查询时使用 `gitea`。Windows PowerShell 包装脚本可通过显式指定 `powershell.exe` 及 `-File` 参数启动。探针验证 stdio 初始化、工具列表和代码检索。宿主的实际工具注册仍需在宿主内确认。探针仅使用操作者传入的入口，不从 MCP 客户端配置取命令。
 
 向量配置启用时，本地健康检查仅显示当前 shell 中 `GITEA_EMBED_API_KEY` 与 `GITEA_VECTOR_API_KEY` 的 `set` 或 `unset` 状态。该检查发生在包装脚本注入凭据的环境之外。允许匿名访问的本地或隧道端点可保持 `unset`。通过包装脚本注入凭据时，可在 POSIX 主机上使用权限为 `0600` 的独立环境文件。
 
@@ -260,9 +260,9 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 - **容错构建（v2.0.3）**：空仓库（零 ref）被跳过并清理其旧索引行；`HEAD` 悬空时回退到第一个本地分支；单仓读取失败只隔离该仓，其余照常索引，整轮结束后以 `INDEX_READ_FAILED: N 个仓索引失败…` 非零退出。`gts --reindex --full` 先写 `gitea-fts.sqlite.new` 再原子替换，失败或被中断时旧索引原样保留、搜索不中断。
 - **四表 1:1 一致性自检**：健康索引满足 `file_blobs == docs_fts == docs_fts_docsize == doc_rowid`。随时可通过 `gts --fts-stats` 或 `gts --doctor --json` 检查；若异常或从 `≤ v1.2.2` 升级触发 `INDEX_REBUILD_REQUIRED`，执行 `gts --reindex --full` 即可全量重建。
 
-- **双词查询零命中诊断**：`search_docs` 对**分词后为 2 个有效词项**的查询保留 AND。零命中时，FTS5 在相同 owner、repo 和 kind 范围内检查这两个有效词项，显示缺失词项的位置，或提示两个分词各自命中但没有共同出现（若 2 个原始词经 jieba 分词后达到 ≥ 3 个有效词项，仍按既有有界 OR 回退处理）。CLI JSON 的 `missing_term_positions` 使用从 1 开始的词项位置，空数组表示两个分词各自都有命中。
+- **双词查询零命中诊断**：`search_docs` 对**分词后为 2 个有效词项**的查询保留 AND。零命中时，FTS5 在相同 owner、repo 和 kind 范围内检查这两个有效词项，显示缺失词项的位置，或提示两个分词各自命中但没有共同出现（若 2 个原始词经 jieba 分词后达到 ≥ 3 个有效词项，仍按既有有界 OR 回退处理）。CLI JSON 的 `missing_term_positions` 使用从 1 开始的词项位置，空数组表示两个分词各自都有命中。启用敏感路径过滤时，每个词最多检查 256 条候选路径。扫描达到上限且仍无法确定结果时，省略该字段。
 
-- **向量服务熔断**：向量检索按调用阶段、端点、Qdrant 集合及当前凭据隔离故障。HTTP 401、嵌入或 Qdrant 的 403 立即打开熔断。通用 HTTP 向量存储连续 3 次 403，或任一阶段连续 2 次连接被拒绝，也会打开熔断。60 秒后允许一次探测，成功后恢复。熔断期间，`hybrid` 会报告 `VECTOR_DEGRADED` 并使用 FTS5，`semantic` 会返回 `VECTOR_UNAVAILABLE`。
+- **向量服务熔断**：向量检索按调用阶段、端点、Qdrant 集合及当前凭据隔离故障。HTTP 401、嵌入或 Qdrant 的 403 立即打开熔断。通用 HTTP 向量存储连续 3 次 403，或任一阶段连续 2 次连接被拒绝，也会打开熔断。60 秒后允许一次探测，成功后恢复。最多保留 256 个熔断状态。如果所有记录都在处理请求，新键照常请求，当前调用不记录熔断状态。熔断期间，`hybrid` 会报告 `VECTOR_DEGRADED` 并使用 FTS5，`semantic` 会返回 `VECTOR_UNAVAILABLE`。
 
 ### 5.2 常见故障速查表
 

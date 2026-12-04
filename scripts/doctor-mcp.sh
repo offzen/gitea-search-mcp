@@ -16,7 +16,7 @@ while (($#)); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --verify) shift ;;
-    --query) (($# >= 2)) || { echo '--query requires a value' >&2; exit 2; }; QUERY="$2"; shift 2 ;;
+    --query) (($# >= 2)) && [[ "${2}" == *[![:space:]]* ]] || { echo '--query requires a non-empty value' >&2; exit 2; }; QUERY="$2"; shift 2 ;;
     --entrypoint) [[ ${2:-} ]] || { echo '--entrypoint requires a command or path' >&2; exit 2; }; ENTRYPOINT="$2"; shift 2 ;;
     --entrypoint-arg) (($# >= 2)) || { echo '--entrypoint-arg requires a value' >&2; exit 2; }; ENTRYPOINT_ARGS+=("$2"); shift 2 ;;
     *) usage >&2; exit 2 ;;
@@ -225,7 +225,7 @@ fi
 
 if [[ -n "$ENTRYPOINT" ]]; then
   node -e 'process.stdout.write(Buffer.from(JSON.stringify(process.argv.slice(1)), "utf8").toString("base64"));' \
-    "$ENTRYPOINT" "$QUERY" ${ENTRYPOINT_ARGS[@]+"${ENTRYPOINT_ARGS[@]}"} \
+    -- "$ENTRYPOINT" "$QUERY" ${ENTRYPOINT_ARGS[@]+"${ENTRYPOINT_ARGS[@]}"} \
     | node "$ROOT_DIR/scripts/probe-stdio.mjs" --entrypoint-stdin
 else
   node "$ROOT_DIR/scripts/probe-stdio.mjs" "$ROOT_DIR/bin/mcp-server" "$QUERY"

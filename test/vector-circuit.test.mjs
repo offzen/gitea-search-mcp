@@ -150,3 +150,34 @@ test('in-flight credential rotation keeps the stage snapshot aligned with the ci
   process.env.GITEA_VECTOR_API_KEY = 'fixture-old';
   await assert.rejects(run('store', config, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
 });
+
+test('circuit cache evicts an idle entry before an in-flight entry', async () => {
+  const run = createVectorCircuit({ maxEntries: 2, now: () => 0 });
+  const inFlight = deferred();
+  const activeRun = run('store', { ...config, store: { ...config.store, collection: 'active' } }, () => inFlight.promise);
+
+  await assert.rejects(run('store', { ...config, store: { ...config.store, collection: 'fail-1' } }, auth(401)), { status: 401 });
+  await assert.rejects(run('store', { ...config, store: { ...config.store, collection: 'fail-2' } }, auth(401)), { status: 401 });
+  // Check the retained circuit before another cache miss can evict it.
+  await assert.rejects(run('store', { ...config, store: { ...config.store, collection: 'fail-2' } }, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+  assert.equal(await run('store', { ...config, store: { ...config.store, collection: 'fail-1' } }, ok), 'ok');
+
+  inFlight.resolve('done');
+  assert.equal(await activeRun, 'done');
+});
+
+test('a full cache preserves in-flight state and runs new keys without retaining them', async () => {
+  const run = createVectorCircuit({ maxEntries: 1, now: () => 0 });
+  const overflow = { ...config, store: { ...config.store, collection: 'overflow' } };
+  const inFlight = deferred();
+  const activeRun = run('store', config, async () => {
+    await inFlight.promise;
+    return auth(401)();
+  });
+
+  await assert.rejects(run('store', overflow, auth(401)), { status: 401 });
+  assert.equal(await run('store', overflow, ok), 'ok');
+  inFlight.resolve();
+  await assert.rejects(activeRun, { status: 401 });
+  await assert.rejects(run('store', config, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+});

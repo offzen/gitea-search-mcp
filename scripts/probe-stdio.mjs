@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { launchSpec } from './launch-spec.mjs';
@@ -50,7 +50,9 @@ const explicit = argv[0] === '--entrypoint' || argv[0] === '--entrypoint-stdin';
 let entrypoint;
 try {
   entrypoint = explicit ? parseEntrypoint(argv) : { command: resolveDefaultCmd(), query: argv[1], args: [] };
-  if (!entrypoint.command?.trim() || (explicit && entrypoint.args.some((arg) => arg.includes('\0')))) {
+  if (!entrypoint.command?.trim()
+    || (entrypoint.query !== undefined && !entrypoint.query.trim())
+    || (explicit && entrypoint.args.some((arg) => arg.includes('\0')))) {
     throw new Error('invalid entrypoint input');
   }
 } catch {
@@ -59,18 +61,19 @@ try {
 }
 
 const CMD = entrypoint.command;
-const QUERY = entrypoint.query || 'gitea';
+const QUERY = entrypoint.query === undefined ? 'gitea' : entrypoint.query;
 const MAX_OUT_BYTES = 131072;
 const CALL_TIMEOUT_MS = 90_000;
-const pathLike = !explicit || /[\\/]/.test(CMD) || /^(\.\.?$|[a-z]:)/i.test(CMD)
-  || ['.js', '.mjs', '.cjs'].includes(extname(CMD).toLowerCase());
+const pathLike = !explicit || /[\\/]/.test(CMD) || /^(\.\.?$|[a-z]:)/i.test(CMD);
 
 if (pathLike && !existsSync(CMD)) {
   console.error(explicit ? '入口不存在：指定的入口路径' : `入口不存在：${CMD}`);
   process.exit(2);
 }
 
-const spec = launchSpec(explicit && pathLike ? resolve(CMD) : CMD, entrypoint.args);
+const spec = (!explicit || pathLike)
+  ? launchSpec(explicit ? resolve(CMD) : CMD, entrypoint.args)
+  : { command: CMD, args: entrypoint.args, kind: 'executable' };
 let p;
 try {
   p = spawn(spec.command, spec.args, {
