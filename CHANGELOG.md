@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Operator diagnostics and vector recovery**: Invalid runtime-policy numbers now report sanitized fallback warnings. `doctor-mcp` accepts an explicit host entrypoint and reports current-shell credential presence. Vector calls fast-fail during a per-stage cooldown after qualifying authentication or connection failures. Empty two-term FTS5 searches report missing term positions in the active search scope.
+- **Operator diagnostics and vector recovery**: Invalid runtime-policy numbers now report sanitized fallback warnings. `doctor-mcp` accepts an explicit host entrypoint and reports current-shell credential presence. Vector calls fast-fail during a per-stage cooldown after qualifying authentication or connection failures. Two-term FTS5 searches with no hits report missing term positions when the bounded diagnostic can determine them in the active search scope.
 
 ## [2.0.5] - 2026-11-29
 

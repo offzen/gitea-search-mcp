@@ -181,8 +181,7 @@ test('explicit entrypoint failure does not forward wrapper stderr', (t) => {
   assert.ok(!(result.stdout + result.stderr).includes(canary));
 });
 
-test('explicit bare .mjs command resolves via PATH without running cwd file, and leading-dash or empty query fails/passes cleanly', (t) => {
-  if (process.platform === 'win32') return;
+test('explicit POSIX commands resolve via PATH and doctor preserves query arguments', { skip: process.platform === 'win32' }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-bare-mjs-'));
   const pathDir = path.join(dir, 'bin');
   const cwdDir = path.join(dir, 'cwd');
@@ -190,32 +189,40 @@ test('explicit bare .mjs command resolves via PATH without running cwd file, and
   fs.mkdirSync(cwdDir, { recursive: true });
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  const makeExeServer = (filePath, marker) => {
-    fs.writeFileSync(filePath, `#!/usr/bin/env node
+  const server = makeServer(dir, `
 import { createInterface } from 'node:readline';
 for await (const line of createInterface({ input: process.stdin })) {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
   if (id === undefined) continue;
   let result;
-  if (method === 'initialize') result = { serverInfo: { name: '${marker}' } };
+  if (method === 'initialize') result = { serverInfo: { name: 'fixture' } };
   if (method === 'tools/list') result = { tools: ['search_code', 'search_docs', 'list_repositories', 'read_file', 'sync_mirror'].map((name) => ({ name })) };
-  if (method === 'tools/call') result = { content: [{ text: '全库命中 0 条 ${marker}' }] };
+  if (method === 'tools/call') {
+    if (params.arguments.query !== 'gitea') process.exit(24);
+    result = { content: [{ text: '全库命中 0 条' }] };
+  }
   console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
 }
 `);
-    fs.chmodSync(filePath, 0o755);
+  const makeExeServer = (filePath) => {
+    fs.writeFileSync(filePath, '#!/bin/sh\nexec node "$GS_PROBE_FIXTURE_PATH"\n', { mode: 0o755 });
   };
 
-  makeExeServer(path.join(pathDir, 'host.mjs'), 'PATH_TARGET_OK');
-  makeExeServer(path.join(cwdDir, 'host.mjs'), 'WRONG_CWD_TARGET');
-  makeExeServer(path.join(pathDir, '-fixture'), 'DASH_NAME_OK');
-
-  const pathEnv = { ...process.env, PATH: [pathDir, path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
-  const bareRes = spawnSync(process.execPath, [PROBE, '--entrypoint', 'host.mjs'], {
-    encoding: 'utf8', timeout: 5000, cwd: cwdDir, env: pathEnv,
-  });
-  assert.equal(bareRes.status, 0, bareRes.stderr);
-  assert.match(bareRes.stdout, /7 绿 \/ 0 红/);
+  const pathEnv = {
+    ...process.env,
+    GS_PROBE_FIXTURE_PATH: server,
+    PATH: [pathDir, path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+  };
+  for (const command of ['host.mjs', 'x:host.mjs', 'host\\fixture.mjs']) {
+    makeExeServer(path.join(pathDir, command));
+    fs.writeFileSync(path.join(cwdDir, command), 'process.exit(23);\n');
+    const bareRes = spawnSync(process.execPath, [PROBE, '--entrypoint', command], {
+      encoding: 'utf8', timeout: 5000, cwd: cwdDir, env: pathEnv,
+    });
+    assert.equal(bareRes.status, 0, `${command}: ${bareRes.stderr}`);
+    assert.match(bareRes.stdout, /7 绿 \/ 0 红/);
+  }
+  makeExeServer(path.join(pathDir, '-fixture'));
 
   // Verify wrong cwd target was NOT executed when PATH has no matching bare .mjs
   const missEnv = { ...process.env, PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
@@ -231,13 +238,13 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.equal(dashDoc.status, 0, dashDoc.stderr);
   assert.match(dashDoc.stdout, /7 绿 \/ 0 红/);
 
-  const emptyStdin = Buffer.from(JSON.stringify([path.join(pathDir, 'host.mjs'), '']), 'utf8').toString('base64');
+  const emptyStdin = Buffer.from(JSON.stringify([server, '']), 'utf8').toString('base64');
   const emptyRes = spawnSync(process.execPath, [PROBE, '--entrypoint-stdin'], {
     encoding: 'utf8', timeout: 5000, input: emptyStdin,
   });
   assert.equal(emptyRes.status, 2);
   const emptyDoc = spawnSync('bash', [
-    path.join(ROOT, 'scripts', 'doctor-mcp.sh'), '--entrypoint', path.join(pathDir, 'host.mjs'), '--query', '   ',
+    path.join(ROOT, 'scripts', 'doctor-mcp.sh'), '--entrypoint', server, '--query', '   ',
   ], { encoding: 'utf8', timeout: 5000, env: pathEnv });
   assert.equal(emptyDoc.status, 2);
 });

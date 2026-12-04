@@ -64,7 +64,8 @@ const CMD = entrypoint.command;
 const QUERY = entrypoint.query === undefined ? 'gitea' : entrypoint.query;
 const MAX_OUT_BYTES = 131072;
 const CALL_TIMEOUT_MS = 90_000;
-const pathLike = !explicit || /[\\/]/.test(CMD) || /^(\.\.?$|[a-z]:)/i.test(CMD);
+const windowsPath = process.platform === 'win32' && (CMD.includes('\\') || /^[a-z]:/i.test(CMD));
+const pathLike = !explicit || CMD.includes('/') || windowsPath || CMD === '.' || CMD === '..';
 
 if (pathLike && !existsSync(CMD)) {
   console.error(explicit ? '入口不存在：指定的入口路径' : `入口不存在：${CMD}`);
