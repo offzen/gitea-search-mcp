@@ -633,7 +633,7 @@ test('parseCodexSession extracts JS-mode exec tools.mcp__gitea_search__* calls a
         type: 'custom_tool_call',
         call_id: 'ex1',
         name: 'exec',
-        input: 'const note = "tools.mcp__gitea_search__search_code({repo:\\"fake\\"})"; await Promise.allSettled([tools.mcp__gitea_search__search_docs({query:"repo: \'other/repo\' sync: true", nested: tools.mcp__gitea_search__read_file({repo:"zaoz/kb",path:"a.md"})})])',
+        input: 'const note = "tools.mcp__gitea_search__search_code({repo:\\"fake\\"})"; await Promise.allSettled([tools.mcp__gitea_search__search_docs({query:"repo: \'other/repo\' sync: true" + String({ ignored: 1, repo: "other/docs", sync: true }), nested: tools.mcp__gitea_search__read_file({repo:"zaoz/kb",path:"a.md"})})])',
       },
     }),
     JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:00:03Z', payload: { type: 'custom_tool_call_output', call_id: 'ex1', output: 'ok' } }),

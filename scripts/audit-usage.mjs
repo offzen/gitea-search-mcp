@@ -208,6 +208,7 @@ function parseTopLevelJsObjectArgs(argSlice) {
   };
   const readTopLevelValue = () => {
     i = skipWsAndComments(argSlice, i);
+    const lookNextTop = (pos) => argSlice[skipWsAndComments(argSlice, pos)];
     if (argSlice[i] === '"' || argSlice[i] === "'") {
       const q = argSlice[i];
       i += 1;
@@ -218,11 +219,18 @@ function parseTopLevelJsObjectArgs(argSlice) {
         i += 1;
       }
       if (argSlice[i] === q) i += 1;
-      return { kind: 'string', value: s };
+      const nxt = lookNextTop(i);
+      if (nxt === ',' || nxt === '}' || nxt === undefined) {
+        return { kind: 'string', value: s };
+      }
+    } else if (/^true\b/.test(argSlice.slice(i, i + 5)) && (lookNextTop(i + 4) === ',' || lookNextTop(i + 4) === '}' || lookNextTop(i + 4) === undefined)) {
+      i += 4;
+      return { kind: 'bool', value: true };
+    } else if (/^false\b/.test(argSlice.slice(i, i + 6)) && (lookNextTop(i + 5) === ',' || lookNextTop(i + 5) === '}' || lookNextTop(i + 5) === undefined)) {
+      i += 5;
+      return { kind: 'bool', value: false };
     }
-    if (/^true\b/.test(argSlice.slice(i, i + 5))) { i += 4; return { kind: 'bool', value: true }; }
-    if (/^false\b/.test(argSlice.slice(i, i + 6))) { i += 5; return { kind: 'bool', value: false }; }
-    // Skip arbitrary nested expression until top-level ',' or '}'
+    // Skip arbitrary/compound expression until top-level ',' or '}' at depth === 1
     while (i < argSlice.length) {
       const sk = skipJsNonCode(argSlice, i);
       if (sk !== -1) { i = sk; continue; }
@@ -264,10 +272,11 @@ function parseTopLevelJsObjectArgs(argSlice) {
       const sk = skipJsNonCode(argSlice, i);
       if (sk !== -1) { i = sk; continue; }
       const ch = argSlice[i];
-      if (ch === '}') { depth -= 1; i += 1; break; }
-      if (ch === ',') { i += 1; break; }
       if (ch === '{' || ch === '[' || ch === '(') depth += 1;
-      else if (ch === ']' || ch === ')') depth -= 1;
+      else if (ch === '}' || ch === ']' || ch === ')') {
+        depth -= 1;
+        if (depth <= 0) { i += 1; break; }
+      } else if (ch === ',' && depth === 1) { i += 1; break; }
       i += 1;
     }
   }
