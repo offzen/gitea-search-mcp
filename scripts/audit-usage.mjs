@@ -591,6 +591,7 @@ function parseAuditLogs(pathsOrDirs, sinceMs = null) {
         embedMs: typeof rec.embed_ms === 'number' ? rec.embed_ms : null,
         vectorMs: typeof rec.vector_ms === 'number' ? rec.vector_ms : null,
         hits: typeof rec.hits === 'number' ? rec.hits : null,
+        returnedCount: Number.isFinite(rec.returned_count) ? rec.returned_count : null,
         isZeroHit: tool !== 'read_file' && tool !== 'sync_mirror' && rec.hits === 0,
         isError,
         truncated: guardrailTruncated,
@@ -1215,6 +1216,7 @@ function analyzeSessions(sessions, opts = {}) {
   let searchCalls = 0;
   let validSearchCalls = 0;
   let zeroHitCalls = 0;
+  let zeroReturnedWithHitsCalls = 0;
   let errorCalls = 0;
   let truncatedCalls = 0;
   let paginatedCalls = 0;
@@ -1256,9 +1258,12 @@ function analyzeSessions(sessions, opts = {}) {
       byServer[srv] = (byServer[srv] || 0) + 1;
       if (isSearchTool(c.tool)) {
         searchCalls += 1;
-        if (!c.isError) validSearchCalls += 1;
+        if (!c.isError) {
+          validSearchCalls += 1;
+          if (c.isZeroHit) zeroHitCalls += 1;
+          if (c.hits > 0 && c.returnedCount === 0) zeroReturnedWithHitsCalls += 1;
+        }
       }
-      if (isSearchTool(c.tool) && !c.isError && c.isZeroHit) zeroHitCalls += 1;
       if (c.isError) errorCalls += 1;
       if (c.truncated) truncatedCalls += 1;
       if (c.paginated) paginatedCalls += 1;
@@ -1333,6 +1338,7 @@ function analyzeSessions(sessions, opts = {}) {
       search_calls: searchCalls,
       valid_search_calls: validSearchCalls,
       zero_hit_calls: zeroHitCalls,
+      zero_returned_with_hits_calls: zeroReturnedWithHitsCalls,
       zero_hit_rate_pct: allCalls.length > 0 ? Number(((zeroHitCalls * 100) / allCalls.length).toFixed(1)) : 0,
       search_zero_hit_rate_pct: validSearchCalls > 0 ? Number(((zeroHitCalls * 100) / validSearchCalls).toFixed(1)) : 0,
       error_calls: errorCalls,
@@ -1607,6 +1613,7 @@ function formatTextReport(report) {
       : `${s.lazy_schema_sessions}`;
     lines.push(
       `  Quality: zero_hit=${q.zero_hit_calls} (search=${q.search_zero_hit_rate_pct}%, all=${q.zero_hit_rate_pct}%), errors=${q.error_calls}, `
+      + `zero_returned_with_hits=${q.zero_returned_with_hits_calls}, `
       + `guardrail_truncated=${q.truncated_calls}${q.paginated_calls ? `, paginated=${q.paginated_calls}` : ''}, `
       + `lazy_schema_sessions=${lazyInfo}${latBits.length ? ` | ${latBits.join(' | ')}` : ''}`,
     );
@@ -1649,8 +1656,8 @@ function formatMarkdownReport(report) {
   lines.push('');
   lines.push(`- 生成时间：\`${report.generated_at}\`${report.since ? `（时间起点：\`${report.since}\`）` : ''}`);
   lines.push('');
-  lines.push('| 数据源 | 活跃/总会话 | 覆盖率 | 总调用 | 工具调用次数 | 同步调用 | 均次/活跃会话 | 首轮开场触发 | 0 命中率 | 检索簇 (E1/E2/E3) | 净省时（保守 / 基线 / 乐观） |');
-  lines.push('|---|---:|---:|---:|---|---:|---:|---:|---:|---|---|');
+  lines.push('| 数据源 | 活跃/总会话 | 覆盖率 | 总调用 | 工具调用次数 | 同步调用 | 均次/活跃会话 | 首轮开场触发 | 0 命中率 | 有命中但 0 返回 | 检索簇 (E1/E2/E3) | 净省时（保守 / 基线 / 乐观） |');
+  lines.push('|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---|---|');
   for (const [key, s] of Object.entries(report.sources)) {
     const fc = s.phase.first_call_timing;
     const fcKnown = fc.turn1_opening + fc.turn1_mid_late + fc.turn2_plus;
@@ -1662,6 +1669,7 @@ function formatMarkdownReport(report) {
       `| \`${key}\` | ${s.sessions_active}/${s.sessions_total} | ${s.adoption_rate_pct}% | ${s.calls_total} `
       + `| ${tools} | ${s.savings.sync_calls} `
       + `| ${s.avg_calls_per_active_session} | ${openStr} | ${s.quality.zero_hit_rate_pct}% `
+      + `| ${s.quality.zero_returned_with_hits_calls} `
       + `| ${s.savings.total_episodes} (${ep.E1_docs_session}/${ep.E2_code_search}/${ep.E3_direct_read}) `
       + `| ${t.conservative.net_saved_min}m / **${t.baseline.net_saved_min}m** / ${t.optimistic.net_saved_min}m |`,
     );

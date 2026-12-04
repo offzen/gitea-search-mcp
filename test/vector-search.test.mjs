@@ -183,6 +183,7 @@ function makeFixture(t) {
   addRepo('team-a', 'app-docs', {
     'docs/oom.md': '# OOM Recovery Guide\n\nMemory cgroup out of memory troubleshooting guide.\n',
     'docs/caddy.md': '# Caddy Proxy\n\nReverse proxy certificate renewal notes.\n',
+    '.env': 'BATCH_A_SENSITIVE_HIT=fixture\n',
   });
   addRepo('team-a', 'shared-docs', {
     'docs/shared.md': '# Team A Shared Name\n\nOwned by team-a.\n',
@@ -239,6 +240,147 @@ async function withMcpClient(env, fn) {
     await client.close().catch(() => {});
   }
 }
+
+test('MCP reports unmatched code repos, ranks scoped suggestions, and explains eligible zero hits', { timeout: 30000 }, async (t) => {
+  const fx = makeFixture(t);
+  for (const name of ['app-dox', 'unrelated']) {
+    fs.mkdirSync(path.join(fx.mirror, 'team-a', `${name}.git`));
+  }
+  await withMcpClient(fx.env, async (client) => {
+    async function call(args, name = 'search_code') {
+      const result = await client.callTool({ name, arguments: args });
+      assert.notEqual(result.isError, true, result.content[0].text);
+      return result.content[0].text;
+    }
+
+    const hexSecret = 'deadbeef0123456789abcdef01234567';
+    const unmatched = await call({ query: 'missing phrase', repo: `app-docz, team-b/shared-docs, ${hexSecret}` });
+    assert.match(unmatched, /REPO_NOT_IN_MIRROR: .*gts --repos/);
+    assert.match(unmatched, /未匹配任何镜像仓；.*list_repositories/);
+    assert.doesNotMatch(unmatched, /app-docz|team-b\/shared-docs|deadbeef0123456789abcdef01234567/);
+    const suggestions = unmatched.match(/^Did you mean: (.+)$/m)?.[1].split(', ');
+    assert.equal(suggestions?.length, 3);
+    assert.ok(suggestions.every((repo) => repo.startsWith('team-a/')));
+    const bare = await call({ query: 'missing phrase', repo: 'app-docz' });
+    assert.match(bare, /^Did you mean: team-a\/app-docs,/m);
+    assert.doesNotMatch(unmatched, /search_docs|区分度/);
+
+    const manyFilters = await call({ query: 'missing phrase', repo: 'x1, x2, x3, x4, x5, app-docz' });
+    assert.match(manyFilters, /REPO_NOT_IN_MIRROR/);
+    assert.match(manyFilters, /^Did you mean: /m);
+
+    const glob = await call({ query: 'missing phrase', repo: 'team-b/*' });
+    assert.match(glob, /REPO_NOT_IN_MIRROR/);
+    assert.doesNotMatch(glob, /Did you mean|search_docs/);
+
+    const args = { query: 'MissingKeyword', repo: 'team-a/app-docs' };
+    const single = await call({ ...args, branch: 'HEAD' });
+    assert.match(single, /更短的关键词.*search_docs/);
+    assert.doesNotMatch(single, /去掉 branch|区分度/);
+    const multiple = await call({ ...args, branch: 'release', query: 'MissingKeyword MissingToo' });
+    assert.match(multiple, /去掉 branch.*全部 heads.*区分度.*search_docs/);
+    for (const opts of [{ regex: true }, { mode: 'path' }, { mode: 'message' }]) {
+      const zero = await call({ ...args, ...opts, branch: 'release' });
+      assert.match(zero, /无命中/);
+      assert.doesNotMatch(zero, /search_docs|去掉 branch|关键词/);
+    }
+    const blocked = await call({ ...args, query: 'BATCH_A_SENSITIVE_HIT' });
+    assert.match(blocked, /已屏蔽 1 条敏感路径命中/);
+    assert.doesNotMatch(blocked, /BATCH_A_SENSITIVE_HIT|search_docs|关键词/);
+
+    const docs = await call(args, 'search_docs');
+    assert.match(docs, /search_code 搜全部 heads.*search_code\(branch=\.\.\.\).*read_file\(ref=\.\.\.\)/);
+  });
+});
+
+test('vector adapters expose safe transport codes and HTTP status while discarding upstream diagnostics', async (t) => {
+  const secret = 'fixture-private-diagnostic';
+  const upstreamMessage = `https://user:${secret}@example.invalid/path?token=${secret}\nAuthorization: Bearer ${secret}`;
+  const url = 'http://example.invalid/';
+  const mirrorInv = { matchedSet: new Set(['team-a/app-docs']), matchedRepos: ['team-a/app-docs'] };
+  const searches = [
+    ['EMBED', 'embed', () => embedQuery('test', { embedding: { query_url: url } })],
+    ...['qdrant', 'http'].map((provider) => [
+      'VECTOR', 'vector', () => createVectorStore({ store: { provider, url } }).search({ vector: [1], mirrorInv }),
+    ]),
+  ];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => {});
+  for (const [prefix, stage, search] of searches) {
+    for (const [networkCode, error] of [
+      ['ECONNREFUSED', Object.assign(new Error(`${prefix}_BAD_AUTH: ${upstreamMessage}`), {
+        code: 'ETIMEDOUT', cause: Object.assign(new Error(upstreamMessage), { code: 'ECONNREFUSED' }),
+      })],
+      ['ENOTFOUND', Object.assign(new Error(upstreamMessage), { code: 'ENOTFOUND' })],
+      [undefined, Object.assign(new Error(upstreamMessage), { code: 'CUSTOM_PRIVATE_CODE' })],
+    ]) {
+      fetchMock.mock.mockImplementation(async () => { throw error; });
+      await assert.rejects(search, (err) => {
+        assert.equal(err.stage, stage);
+        assert.equal(err.code, `${prefix}_NETWORK_ERROR`);
+        assert.equal(err.networkCode, networkCode);
+        assert.equal(err.cause, undefined);
+        assert.ok(err.message.startsWith(networkCode ? `${err.code} [${networkCode}]:` : `${err.code}:`));
+        assert.doesNotMatch(err.message, /fixture-private-diagnostic|example\.invalid|Authorization|CUSTOM_PRIVATE_CODE/);
+        return true;
+      });
+    }
+
+    fetchMock.mock.mockImplementation(async () => new Response(upstreamMessage, {
+      status: 503,
+      headers: { 'X-Debug': secret },
+    }));
+    await assert.rejects(search, (err) => {
+      assert.equal(err.stage, stage);
+      assert.equal(err.status, 503);
+      assert.equal(err.code, `${prefix}_HTTP_503`);
+      assert.match(err.message, /returned HTTP 503/);
+      assert.doesNotMatch(err.message, /fixture-private-diagnostic|example\.invalid|Authorization/);
+      return true;
+    });
+  }
+
+  const qdrantSearch = () => createVectorStore({ store: { provider: 'qdrant', url } }).search({ vector: [1], mirrorInv });
+  for (const [body, expectedCode] of [
+    ['not-json', 'VECTOR_BAD_JSON'],
+    [JSON.stringify({}), 'VECTOR_BAD_RESPONSE'],
+    [JSON.stringify({ result: { groups: 'bad' } }), 'VECTOR_BAD_RESPONSE'],
+    [JSON.stringify({ result: { groups: [null] } }), 'VECTOR_BAD_RESPONSE'],
+    [JSON.stringify({ result: { groups: [{ hits: null }] } }), 'VECTOR_BAD_RESPONSE'],
+    [JSON.stringify({ result: { groups: [{ hits: [null] }] } }), 'VECTOR_BAD_RESPONSE'],
+  ]) {
+    fetchMock.mock.mockImplementation(async () => new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    await assert.rejects(qdrantSearch, (err) => {
+      assert.equal(err.stage, 'vector');
+      assert.equal(err.code, expectedCode);
+      return true;
+    });
+  }
+
+  const validGroup = JSON.stringify({
+    result: {
+      groups: [{ id: 'g1', hits: [{ id: 1, score: 0.9, payload: { doc_key: 'g1', repo: 'team-a/app-docs', ref: 'main', path: 'docs/oom.md', text: 'ok' } }] }],
+    },
+  });
+  for (const [suppBody, expectedCode] of [
+    ['not-json', 'VECTOR_BAD_JSON'],
+    [JSON.stringify({}), 'VECTOR_BAD_RESPONSE'],
+    [JSON.stringify({ result: 'bad' }), 'VECTOR_BAD_RESPONSE'],
+    [JSON.stringify({ result: [null] }), 'VECTOR_BAD_RESPONSE'],
+  ]) {
+    fetchMock.mock.mockImplementation(async (reqUrl) => new Response(
+      String(reqUrl).endsWith('/points/search/groups') ? validGroup : suppBody,
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ));
+    await assert.rejects(qdrantSearch, (err) => {
+      assert.equal(err.stage, 'vector');
+      assert.equal(err.code, expectedCode);
+      return true;
+    });
+  }
+});
 
 test('fuseRrf merges by 3D key (owner/repo\\0ref\\0path), separates refs, and demotes backup repos/paths', () => {
   const fts = [

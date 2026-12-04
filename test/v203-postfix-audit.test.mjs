@@ -67,9 +67,19 @@ test('N1 indexer._mask_private_key_blocks is linear and masks PGP blocks', () =>
 import sys, time
 sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'lib'))})
 import indexer
-raw = '-----BEGIN ' 'PRIVATE KEY-----\\n' * 120000
-t = time.time(); indexer._mask_private_key_blocks(raw); dt = time.time() - t
-assert dt < 5, dt
+line = '-----BEGIN ' 'PRIVATE KEY-----\\n'
+indexer._mask_private_key_blocks(line * 1000)
+raw1, raw4 = line * 30000, line * 120000
+def measure(raw):
+    start = time.process_time()
+    indexer._mask_private_key_blocks(raw)
+    return (time.process_time() - start) * 1000
+samples = [(measure(raw1), measure(raw4)) for _ in range(5)]
+t1 = min(one for one, _ in samples)
+t4 = min(four for _, four in samples)
+floor = 16 if sys.platform == 'win32' else 2
+ratio = t4 / max(t1, floor)
+assert ratio < 10, f'expected linear scaling (ratio={ratio:.2f}, t1={t1:.1f}ms, t4={t4:.1f}ms)'
 pgp = 'a\\n-----BEGIN PGP PRIVATE KEY BLOCK-----\\nlQcYBGabc123abc123abc123\\n-----END PGP PRIVATE KEY BLOCK-----\\nz'
 assert indexer._mask_private_key_blocks(pgp) == 'a\\n[SECRET_REDACTED:private_key]\\nz', indexer._mask_private_key_blocks(pgp)
 for p in ('.aws/credentials', 'x/.pgpass', 'a/terraform.tfstate', 'k/kubeconfig', 'a/.docker/config.json', 'a/.kube/config'):

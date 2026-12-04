@@ -651,6 +651,32 @@ test('parseCodexSession extracts JS-mode exec tools.mcp__gitea_search__* calls a
   assert.equal(parsedSess.calls[0].elapsedMs, null, 'batch exec must not duplicate elapsedMs across parallel calls');
 });
 
+test('audit usage reports searches with matches but no returned rows separately from zero hits', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-returned-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const auditFile = path.join(dir, 'audit-2026-12.jsonl');
+  const events = [
+    { hits: 3, returned_count: 0, guardrail_truncated: true },
+    { hits: 0, returned_count: 0 },
+    { hits: 2, returned_count: 1 },
+    { hits: 4 },
+    { hits: 2, returned_count: '0' },
+    { hits: 3, returned_count: 0, tool: 'read_file' },
+    { hits: 3, returned_count: 0, is_error: true },
+  ];
+  fs.writeFileSync(auditFile, events.map((event) => JSON.stringify({
+    schema: 1, ts: '2026-12-01T01:00:00Z', proc_session_id: 's1', tool: 'search_code', ...event,
+  })).join('\n') + '\n');
+
+  const { sessions } = parseAuditLogs([auditFile]);
+  assert.deepEqual(sessions[0].calls.map((call) => call.returnedCount), [0, 0, 1, null, null, 0, 0]);
+  const { quality } = analyzeSessions(sessions);
+  assert.equal(quality.zero_returned_with_hits_calls, 1);
+  assert.equal(quality.zero_hit_calls, 1);
+  assert.equal(quality.valid_search_calls, 5);
+  assert.equal(quality.search_zero_hit_rate_pct, 20);
+});
+
 test('analyzeSessions separates by_server, excludes list_repositories/isError from zero_hit, and scopes token_estimate to effective search episodes', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-srv-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

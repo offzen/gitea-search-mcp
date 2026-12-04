@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests for H-4: explicit -r not in mirror returns structured zero-hit instead of failing."""
 from pathlib import Path
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -11,7 +13,41 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[1]
 
 
+def _load_gts_module():
+    loader = importlib.machinery.SourceFileLoader('gts_mod', str(SOURCE / 'bin' / 'gts'))
+    spec = importlib.util.spec_from_loader('gts_mod', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 class RepoZeroHitTest(unittest.TestCase):
+    def test_suggest_repos_respects_dist_and_strict_cell_budget(self):
+        gts_mod = _load_gts_module()
+        self.assertEqual(
+            gts_mod.suggest_repos(['a' * 20], ['o/' + ('a' * 4 + 'b' * 16), 'o/' + ('a' * 3 + 'b' * 17)]),
+            ['o/' + ('a' * 4 + 'b' * 16)],
+        )
+
+        # 128-char filter against 120 128-char repos must never exceed _SUGGEST_MAX_CELLS (250,000)
+        filt = 'o/' + ('x' * 126)
+        inv = [f'o/{i:03d}' + ('y' * 123) for i in range(120)]
+        total_cells = 0
+        orig_ed = gts_mod._edit_distance_bounded
+
+        def counting_ed(a, b, limit, budget):
+            nonlocal total_cells
+            res = orig_ed(a, b, limit, budget)
+            total_cells += res[1]
+            return res
+
+        gts_mod._edit_distance_bounded = counting_ed
+        try:
+            gts_mod.suggest_repos([filt], inv)
+        finally:
+            gts_mod._edit_distance_bounded = orig_ed
+        self.assertLessEqual(total_cells, gts_mod._SUGGEST_MAX_CELLS)
+
     def test_doc_search_with_nonexistent_repo_returns_zero_hit_json(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

@@ -334,12 +334,95 @@ def resolve_repo(repo):
     return repo_id, os.path.join(ROOT, owner, name + ".git")
 
 
-def pick_repos(patterns):
+_SUGGEST_MAX_FILTERS = 5
+_SUGGEST_MAX_LEN = 128
+_SUGGEST_MAX_REPOS = 2000
+_SUGGEST_MAX_DIST = 16
+_SUGGEST_MAX_CELLS = 250_000
+_SUGGEST_LITERAL_RE = re.compile(r"^[a-z0-9._-]+(?:/[a-z0-9._-]+)?$")
+
+
+def _edit_distance_bounded(a, b, limit, budget):
+    if abs(len(a) - len(b)) > limit or budget < len(b):
+        return limit + 1, 0, budget >= len(b)
+    prev = list(range(len(b) + 1))
+    cells = 0
+    for i, ca in enumerate(a, 1):
+        if cells + len(b) > budget:
+            return limit + 1, cells, False
+        curr = [i]
+        row_min = i
+        for j, cb in enumerate(b, 1):
+            cost = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + (ca != cb))
+            curr.append(cost)
+            if cost < row_min:
+                row_min = cost
+        cells += len(b)
+        if row_min > limit:
+            return limit + 1, cells, True
+        prev = curr
+    return prev[-1], cells, True
+
+
+def suggest_repos(patterns, inventory):
+    if not patterns or not inventory:
+        return []
+    literals = []
+    for chunk in patterns:
+        for p in chunk.split(","):
+            raw = p.strip()
+            norm = (raw.replace("\\", "/") if IS_WINDOWS else raw).lower()
+            if not norm or len(norm) > _SUGGEST_MAX_LEN or not _SUGGEST_LITERAL_RE.match(norm):
+                continue
+            literals.append(norm)
+            if len(literals) >= _SUGGEST_MAX_FILTERS:
+                break
+        if len(literals) >= _SUGGEST_MAX_FILTERS:
+            break
+    if not literals:
+        return []
+    best = []
+    cutoff = _SUGGEST_MAX_DIST + 1
+    budget = _SUGGEST_MAX_CELLS
+    for repo in inventory[:_SUGGEST_MAX_REPOS]:
+        if budget <= 0:
+            break
+        if "/" not in repo:
+            continue
+        ql = repo.lower()
+        if len(ql) > _SUGGEST_MAX_LEN:
+            continue
+        name = ql.rsplit("/", 1)[1]
+        dist = cutoff
+        exhausted = False
+        for lit in literals:
+            target = ql if "/" in lit else name
+            d, used, ok = _edit_distance_bounded(lit, target, dist - 1, budget)
+            budget -= used
+            if not ok:
+                exhausted = True
+                break
+            if d < dist:
+                dist = d
+        if dist < cutoff:
+            best.append((dist, repo))
+            best.sort(key=lambda item: (item[0], item[1]))
+            if len(best) > 3:
+                best.pop()
+            if len(best) == 3:
+                cutoff = min(cutoff, best[2][0] + 1)
+        if exhausted:
+            break
+    return [repo for _, repo in best]
+
+
+def pick_repos(patterns, return_inventory=False):
     repos = all_repos()
     if not patterns:
-        return repos
+        return (repos, repos) if return_inventory else repos
     pats = [p.strip() for chunk in patterns for p in chunk.split(",") if p.strip()]
-    return [repo_id for repo_id in repos if any(fnmatch_any(repo_id, p) for p in pats)]
+    matched = [repo_id for repo_id in repos if any(fnmatch_any(repo_id, p) for p in pats)]
+    return (matched, repos) if return_inventory else matched
 
 
 def fnmatch_any(name, pat):
@@ -1409,7 +1492,7 @@ def main():
         except re.error as e:
             die(f"正则不合法：{e}")
 
-    repos = pick_repos(a.repo)
+    repos, inventory = pick_repos(a.repo, return_inventory=True)
     if not repos:
         # 显式给了 -r/--repo 但没有任何镜像仓匹配时，遵守“0 命中不是失败”契约返回 rc=0 与结构化提示，
         # 避免 die() 只写 stderr 无 JSON 导致上层 MCP 解析失败误报 UNKNOWN_FAILURE。
@@ -1422,6 +1505,7 @@ def main():
                     "repos_hit": 0,
                     "repos_scanned": 0,
                     "repo_unmatched": list(a.repo),
+                    "repo_suggestions": suggest_repos(a.repo, inventory),
                     "note": note_msg,
                 }, ensure_ascii=False, indent=1))
             else:
