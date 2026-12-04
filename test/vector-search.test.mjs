@@ -9,6 +9,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonicalDocKey, fuseRrf } from '../lib/vector-rrf.mjs';
+import { createVectorCircuit } from '../lib/vector-circuit.mjs';
 import { createVectorStore, matchLocalMirrorRepos } from '../lib/vector-store.mjs';
 import { embedQuery } from '../lib/vector-embed.mjs';
 
@@ -106,6 +107,7 @@ async function startMockServers(t, state) {
         return true;
       });
       if (req.url.endsWith('/points/search/groups')) {
+        if (typeof state.onGroupsRequest === 'function') state.onGroupsRequest();
         if (state.qdrantMode === 'no_groups') {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ status: { error: 'not supported' } }));
@@ -606,8 +608,10 @@ test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation
   };
   const { embedPort, qdrantPort } = await startMockServers(t, state);
 
+  const auditLogPath = path.join(fx.dir, 'audit-test.jsonl');
   const envEnabled = {
     ...fx.env,
+    GITEA_AUDIT_LOG: auditLogPath,
     GITEA_VECTOR_ENABLED: '1',
     GITEA_EMBED_PROVIDER: 'tei',
     GITEA_EMBED_QUERY_URL: `http://127.0.0.1:${embedPort}/embed`,
@@ -662,6 +666,19 @@ test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation
     assert.equal(badMode.isError, true);
     assert.match(badMode.content[0].text, /INVALID_MODE/);
 
+    const lexicalEmpty = await client.callTool({
+      name: 'search_docs', arguments: { query: 'OOM absentfixtureword', mode: 'lexical' },
+    });
+    assert.notEqual(lexicalEmpty.isError, true);
+    assert.match(lexicalEmpty.content[0].text, /FTS5：第 2 个分词在当前搜索范围内没有命中/);
+    assert.doesNotMatch(lexicalEmpty.content[0].text, /absentfixtureword/);
+
+    const auditLines = fs.readFileSync(auditLogPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const missRepoAudit = auditLines.find((e) => e.tool === 'search_docs' && e.search_mode === 'semantic' && e.hits === 0);
+    const lexicalZeroAudit = auditLines.find((e) => e.tool === 'search_docs' && e.search_mode === 'lexical' && e.hits === 0);
+    assert.equal(missRepoAudit?.zero_hit_reason, 'repo_unmatched');
+    assert.equal(lexicalZeroAudit?.zero_hit_reason, 'no_match');
+
     // 6. Qdrant outage -> hybrid gracefully degrades to lexical, semantic returns VECTOR_UNAVAILABLE
     state.qdrantMode = 'http_500';
     const deg = await client.callTool({ name: 'search_gitea_hybrid', arguments: { query: 'OOM' } });
@@ -672,6 +689,22 @@ test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation
     const semFail = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
     assert.equal(semFail.isError, true);
     assert.match(semFail.content[0].text, /VECTOR_UNAVAILABLE/);
+
+    state.qdrantMode = 'normal';
+    state.expectedQdrantKey = 'rotated-fixture-key';
+    const authFail = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
+    assert.equal(authFail.isError, true);
+    assert.match(authFail.content[0].text, /VECTOR_UNAVAILABLE.*VECTOR_HTTP_401/);
+    const callsAtTrip = state.qdrantCalls.length;
+    const circuitHybrid = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'hybrid' } });
+    assert.notEqual(circuitHybrid.isError, true);
+    assert.match(circuitHybrid.content[0].text, /VECTOR_DEGRADED.*VECTOR_CIRCUIT_OPEN/);
+    assert.match(circuitHybrid.content[0].text, /docs\/oom\.md/);
+    const circuitSemantic = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
+    assert.equal(circuitSemantic.isError, true);
+    assert.match(circuitSemantic.content[0].text, /VECTOR_UNAVAILABLE.*VECTOR_CIRCUIT_OPEN/);
+    assert.equal(state.qdrantCalls.length, callsAtTrip);
+    state.expectedQdrantKey = envEnabled.GITEA_VECTOR_API_KEY;
   });
 
   // 7. Disabled vector -> hybrid degrades cleanly, semantic returns VECTOR_DISABLED (without --embed-sync)
@@ -771,4 +804,33 @@ test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation
     fs.readdirSync = origReaddirSync;
     fs.rmSync(unreadOwner, { recursive: true, force: true });
   }
+
+  //    f) Mid-stage credential rotation between Qdrant /points/search/groups and /points/search keeps snapshotted key
+  const origVecKey = process.env.GITEA_VECTOR_API_KEY;
+  t.after(() => {
+    if (origVecKey === undefined) delete process.env.GITEA_VECTOR_API_KEY;
+    else process.env.GITEA_VECTOR_API_KEY = origVecKey;
+  });
+  process.env.GITEA_VECTOR_API_KEY = 'qdr-old';
+  state.qdrantCalls.length = 0;
+  state.qdrantMode = 'normal';
+  state.expectedQdrantKey = 'qdr-old';
+  state.qdrantHits = [
+    { id: 501, score: 0.9, payload: { doc_key: 'grp-snap', repo: 'team-a/app-docs', ref: 'main', path: 'docs/oom.md', kind: 'doc', text: 'ok' } },
+  ];
+  state.onGroupsRequest = () => {
+    process.env.GITEA_VECTOR_API_KEY = 'qdr-new';
+  };
+  const stageRun = createVectorCircuit({ now: () => 0 });
+  const snapCfg = {
+    embedding: { query_url: `http://127.0.0.1:${embedPort}/embed`, provider: 'tei' },
+    store: { provider: 'qdrant', url: `http://127.0.0.1:${qdrantPort}`, collection: 'snap_col', timeout_ms: 5000 },
+  };
+  const snapRes = await stageRun('store', snapCfg, ({ env }) => (
+    createVectorStore(snapCfg, { env }).search({ vector: [0.5, 0.5, 0.5, 0.5], limit: 2, mirrorInv: freshInv })
+  ));
+  assert.equal(snapRes.results.length, 1);
+  assert.equal(state.qdrantCalls.length, 2);
+  assert.deepEqual(state.qdrantCalls.map((c) => c.apiKey), ['qdr-old', 'qdr-old']);
+  state.onGroupsRequest = null;
 });

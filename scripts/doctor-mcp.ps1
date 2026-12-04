@@ -2,7 +2,9 @@
 param(
   [string]$Query = 'gitea',
   [switch]$Verify,
-  [switch]$Help
+  [switch]$Help,
+  [string]$Entrypoint,
+  [string[]]$EntrypointArgs = @()
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -10,10 +12,19 @@ $RootDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if ($Help) {
   @'
 Usage: powershell -File scripts/doctor-mcp.ps1 [-Query WORD] [-Verify]
-Checks the standalone MCP stdio server and performs a read-only SQLite FTS5 user_version check;
+       [-Entrypoint CMD [-EntrypointArgs ARG,...]]
+Checks the standalone or operator-specified MCP stdio entrypoint and performs a read-only SQLite FTS5 user_version check;
 it never modifies config or rebuilds indexes, and cannot inspect the host's registered tools.
 '@ | Write-Output
   exit 0
+}
+if ($PSBoundParameters.ContainsKey('Query') -and [string]::IsNullOrWhiteSpace($Query)) {
+  [Console]::Error.WriteLine('-Query requires a non-empty value')
+  exit 2
+}
+if (($PSBoundParameters.ContainsKey('Entrypoint') -or $EntrypointArgs.Count -gt 0) -and [string]::IsNullOrWhiteSpace($Entrypoint)) {
+  [Console]::Error.WriteLine('-Entrypoint requires a command or path')
+  exit 2
 }
 function Expand-HomePath([string]$Raw) {
   if (-not $Raw) { return '' }
@@ -93,17 +104,23 @@ $hasExpCli = [bool]($env:GITEA_SEARCH_CLI -or $env:GTS_BIN -or $env:GITQ_BIN)
 $hasExpVenv = (Test-Path Env:GITEA_VENV_PATH) -or (Test-Path Env:GITQ_VENV_PATH)
 $gts = Resolve-GtsCli $RootDir
 $autoVenv = Test-TrustedRepoVenv $RootDir
-if (-not $hasExpCli -and -not $hasExpVenv -and $autoVenv) {
-  $env:GITEA_VENV_PATH = $autoVenv
-}
-if ($gts) {
-  $env:GITEA_SEARCH_CLI = $gts
-  $env:GTS_BIN = $gts
+if (-not $Entrypoint) {
+  if (-not $hasExpCli -and -not $hasExpVenv -and $autoVenv) {
+    $env:GITEA_VENV_PATH = $autoVenv
+  }
+  if ($gts) {
+    $env:GITEA_SEARCH_CLI = $gts
+    $env:GTS_BIN = $gts
+  }
 }
 Write-Output 'MCP bare tool names: search_code, search_docs, read_file, list_repositories, sync_mirror'
 Write-Output 'Legacy tool aliases accepted on tools/call: search_gitea*, search_gitorca*'
 Write-Output 'Host naming example (not guaranteed): mcp__gitea-search__search_code'
-Write-Output "Checking standalone server; this does not verify host registration. Query=$Query"
+if ($Entrypoint) {
+  Write-Output 'Checking operator-specified entrypoint; local config and credential checks use the current shell environment, before wrapper injection.'
+} else {
+  Write-Output "Checking standalone server; this does not verify host registration. Query=$Query"
+}
 
 # Read-only SQLite FTS5 index PRAGMA user_version precheck (never mutates files).
 $rawMirror = if ($env:GITEA_MIRROR_ROOT) { $env:GITEA_MIRROR_ROOT } elseif ($env:GITEA_MIRROR_PATH) { $env:GITEA_MIRROR_PATH } elseif ($env:GITQ_MIRROR_ROOT) { $env:GITQ_MIRROR_ROOT } else { '' }
@@ -256,7 +273,15 @@ except Exception as exc:
   Write-Output 'SQLite FTS5 index check: no local index found (read-only check skipped).'
 }
 
-& node (Join-Path $RootDir 'scripts\probe-stdio.mjs') (Join-Path $RootDir 'bin\mcp-server') $Query
+$probe = Join-Path $RootDir 'scripts\probe-stdio.mjs'
+if ($Entrypoint) {
+  $values = @($Entrypoint, $Query) + $EntrypointArgs
+  $json = ConvertTo-Json -InputObject $values -Compress
+  $encoded = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
+  $encoded | & node $probe --entrypoint-stdin
+} else {
+  & node $probe (Join-Path $RootDir 'bin\mcp-server') $Query
+}
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Read-only vector health probe when vector.enabled=true (zero output when disabled; secrets read only from os.environ).
@@ -286,6 +311,10 @@ vec = cfg.get('vector') or {}
 if not vec.get('enabled'):
     sys.exit(0)
 print('Vector query adapter (opt-in) read-only health check:')
+ekey = (os.environ.get('GITEA_EMBED_API_KEY') or '').strip()
+skey = (os.environ.get('GITEA_VECTOR_API_KEY') or '').strip()
+print(f"  Credentials (current shell): GITEA_EMBED_API_KEY={'set' if ekey else 'unset'}, "
+      f"GITEA_VECTOR_API_KEY={'set' if skey else 'unset'}")
 if not cfg.get('valid'):
     print('  WARN: config invalid: ' + '; '.join(cfg.get('errors') or []))
     sys.exit(0)
@@ -304,7 +333,6 @@ store = vec['store']
 ping_vec = None
 try:
     headers = {'Content-Type': 'application/json'}
-    ekey = (os.environ.get('GITEA_EMBED_API_KEY') or '').strip()
     if any(ch in ekey for ch in ('\r', '\n', '\x00')):
         print(f"  WARN: Embedding ({emb['provider']}) probe failed: invalid GITEA_EMBED_API_KEY header characters")
     else:
@@ -322,7 +350,6 @@ try:
 except Exception as exc:
     print(f"  WARN: Embedding ({emb['provider']}) probe failed: {_safe_err(exc)}")
 try:
-    skey = (os.environ.get('GITEA_VECTOR_API_KEY') or '').strip()
     if any(ch in skey for ch in ('\r', '\n', '\x00')):
         print(f"  WARN: VectorStore ({store.get('provider')}) probe failed: invalid GITEA_VECTOR_API_KEY header characters")
     elif store.get('provider') == 'http':

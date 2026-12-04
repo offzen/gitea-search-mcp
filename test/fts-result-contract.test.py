@@ -21,12 +21,12 @@ class FtsResultContractTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
-    def insert_doc(self, repo, path, body, blob_sha, *, mtime=1700000000):
+    def insert_doc(self, repo, path, body, blob_sha, *, mtime=1700000000, kind="doc"):
         with self.conn:
             cur = self.conn.execute(
                 "INSERT INTO docs_fts(repo, ref, path, title, body, kind, mtime, body_raw) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (repo, "main", path, path, body, "doc", mtime, body),
+                (repo, "main", path, path, body, kind, mtime, body),
             )
             self.conn.execute(
                 "INSERT INTO doc_rowid(repo, ref, path, rowid) VALUES (?, ?, ?, ?)",
@@ -36,6 +36,77 @@ class FtsResultContractTest(unittest.TestCase):
                 "INSERT INTO file_blobs(repo, ref, path, blob_sha, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (repo, "main", path, blob_sha, mtime),
             )
+
+    def test_two_term_diagnostics_reuse_strict_scope_and_keep_zero_hits(self):
+        self.insert_doc("team/a", "a.md", "circuit configuration", "one")
+        self.insert_doc("team/a", "b.md", "timeout", "two", kind="config")
+        self.insert_doc("team/b", "c.md", "timeout", "three")
+        self.insert_doc("other/a", "d.md", "circuit timeout", "four")
+        self.conn.close()
+
+        cases = [
+            ("circu* timeout", {"owners": ["team"]}, []),
+            ("circu* timeout", {"owners": ["team"], "repo": "a", "kind": "doc"}, [2]),
+            ("circuit absentword", {"owners": ["team"], "repo": "b"}, [1, 2]),
+            ("circuit absentword", {"owners": []}, [1, 2]),
+            ("absentword timeout", {"owners": ["team"]}, [1]),
+        ]
+        for query, scope, missing in cases:
+            with self.subTest(query=query, scope=scope):
+                result = indexer.search_fts(self.root, query, **scope)
+                self.assertEqual(result["results"], [])
+                self.assertEqual(result["match_mode"], "all_terms_and")
+                self.assertEqual(result["missing_term_positions"], missing)
+
+        matching = indexer.search_fts(self.root, "circuit timeout")
+        self.assertEqual(matching["total"], 1)
+        self.assertNotIn("missing_term_positions", matching)
+        one_term = indexer.search_fts(self.root, "absentword")
+        self.assertNotIn("missing_term_positions", one_term)
+
+    def test_two_term_diagnostics_respect_sensitive_path_filter(self):
+        self.insert_doc("team/a", ".env", "SensitiveDiagOnlyToken NormalDocToken", "sec-blob")
+        self.insert_doc("team/a", "README.md", "NormalDocToken", "pub-blob")
+        self.conn.close()
+
+        import os
+        prev = os.environ.get("GITEA_BLOCK_SENSITIVE_PATHS")
+        try:
+            os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            blocked_pair = indexer.search_fts(self.root, "SensitiveDiagOnlyToken AbsentDiagToken", owners=["team"])
+            self.assertEqual(blocked_pair["results"], [])
+            self.assertEqual(blocked_pair["missing_term_positions"], [1, 2])
+
+            both_in_env = indexer.search_fts(self.root, "SensitiveDiagOnlyToken NormalDocToken", owners=["team"])
+            self.assertEqual(both_in_env["results"], [])
+            self.assertEqual(both_in_env["missing_term_positions"], [1])
+
+            os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = "0"
+            unblocked = indexer.search_fts(self.root, "SensitiveDiagOnlyToken AbsentDiagToken", owners=["team"])
+            self.assertEqual(unblocked["missing_term_positions"], [2])
+        finally:
+            if prev is None:
+                os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            else:
+                os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = prev
+
+    def test_two_term_diagnostics_bound_sensitive_scan(self):
+        for i in range(260):
+            self.insert_doc("team/a", f"dir_{i:03d}/.env", "BoundedSensitiveToken", f"sec-{i}")
+        self.conn.close()
+
+        import os
+        prev = os.environ.get("GITEA_BLOCK_SENSITIVE_PATHS")
+        try:
+            os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            result = indexer.search_fts(self.root, "BoundedSensitiveToken AbsentDiagToken", owners=["team"])
+            self.assertEqual(result["results"], [])
+            self.assertNotIn("missing_term_positions", result)
+        finally:
+            if prev is None:
+                os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            else:
+                os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = prev
 
     def test_c6_identical_blob_remains_visible_in_each_repository(self):
         body = "CrossRepoDuplicateSentinel shared runbook"

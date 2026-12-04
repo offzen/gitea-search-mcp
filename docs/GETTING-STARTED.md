@@ -1,4 +1,4 @@
-# 新用户零门槛入门手册（Getting Started · v2.0.5）
+# 新用户零门槛入门手册（Getting Started · v2.0.6）
 
 欢迎使用 **`gitea-search-mcp`**！本手册专为**第一次接触本项目的新用户**编写，不假设你熟悉裸镜像（bare mirror）或内部架构，带你用 **3～10 分钟**在自己的电脑和 AI 客户端里跑通第一次跨仓库搜索。
 
@@ -44,7 +44,7 @@
 #### Linux / macOS
 
 ```bash
-git clone --branch v2.0.5 https://github.com/offzen/gitea-search-mcp.git
+git clone --branch v2.0.6 https://github.com/offzen/gitea-search-mcp.git
 cd gitea-search-mcp
 
 # 1) 安装 Node 侧 MCP SDK
@@ -66,7 +66,7 @@ python3 -m pip install '.[fts]'
 #### Windows（原生 PowerShell）
 
 ```powershell
-git clone --branch v2.0.5 https://github.com/offzen/gitea-search-mcp.git
+git clone --branch v2.0.6 https://github.com/offzen/gitea-search-mcp.git
 cd gitea-search-mcp
 
 # 先安装 MCP SDK 与生成原生 Scripts\gts.exe（-SkipIndex 表示稍后再建索引）
