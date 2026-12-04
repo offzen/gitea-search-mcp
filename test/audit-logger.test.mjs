@@ -306,3 +306,60 @@ test('read_file normal limit pagination records paginated=true and truncated=fal
   assert.equal(lines[1].args_meta.query_has_whitespace, true);
   assert.equal(lines[1].zero_hit_reason, 'no_match');
 });
+
+test('search_code records accurate post-guardrail returned_count when GITEA_MAX_SEARCH_BYTES drops trailing rows', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-cap-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const work = path.join(dir, 'work');
+  const mirror = path.join(dir, 'mirror');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(path.join(mirror, 'acme'), { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  const git = (args, cwd) => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  git(['init', '-q', '-b', 'main', work]);
+  git(['config', 'user.name', 'Cap Test'], work);
+  git(['config', 'user.email', 'cap@example.invalid'], work);
+  fs.writeFileSync(path.join(work, 'a.txt'), 'CapNeedle ' + 'x'.repeat(120) + '\n');
+  fs.writeFileSync(path.join(work, 'b.txt'), 'CapNeedle ' + 'y'.repeat(120) + '\n');
+  fs.writeFileSync(path.join(work, 'c.txt'), 'CapNeedle ' + 'z'.repeat(120) + '\n');
+  git(['add', '.'], work);
+  git(['commit', '-qm', 'init'], work);
+  git(['clone', '-q', '--bare', work, path.join(mirror, 'acme', 'cap.git')]);
+
+  const auditPath = path.join(dir, 'cap-audit.jsonl');
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    XDG_STATE_HOME: path.join(home, '.local', 'state'),
+    GITEA_MIRROR_ROOT: mirror,
+    GITEA_OWNERS: 'acme',
+    GITEA_SEARCH_CLI: IS_WIN ? path.join(dir, 'gts.cmd') : path.join(ROOT, 'bin', 'gts'),
+    GITEA_AUDIT_LOG: auditPath,
+    GITEA_MAX_SEARCH_BYTES: '380',
+  };
+  if (IS_WIN) {
+    fs.writeFileSync(env.GITEA_SEARCH_CLI, `@echo off\r\npython "${path.join(ROOT, 'bin', 'gts')}" %*\r\n`);
+  }
+  const client = new Client({ name: 'audit-cap-client', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(ROOT, 'bin', 'mcp-server')],
+    env,
+    stderr: 'pipe',
+  });
+  await client.connect(transport);
+  try {
+    await client.callTool({ name: 'search_code', arguments: { query: 'CapNeedle', max_results: 10 } });
+  } finally {
+    await client.close();
+  }
+  const rec = JSON.parse(fs.readFileSync(auditPath, 'utf8').trim());
+  assert.equal(rec.matched_total, 3);
+  assert.equal(rec.guardrail_truncated, true);
+  assert.ok(rec.returned_count < 3, `expected returned_count < 3 after capSearchLines drop, got ${rec.returned_count}`);
+});

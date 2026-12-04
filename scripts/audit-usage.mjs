@@ -116,25 +116,83 @@ function detectMcpServer(rawName, serverHint = '') {
   return 'gitea_search';
 }
 
+function skipJsNonCode(src, i) {
+  const ch = src[i];
+  if (ch === "'" || ch === '"' || ch === '`') {
+    const q = ch;
+    i += 1;
+    while (i < src.length) {
+      if (src[i] === '\\') { i += 2; continue; }
+      if (src[i] === q) return i + 1;
+      i += 1;
+    }
+    return i;
+  }
+  if (ch === '/' && src[i + 1] === '/') {
+    const nl = src.indexOf('\n', i + 2);
+    return nl === -1 ? src.length : nl + 1;
+  }
+  if (ch === '/' && src[i + 1] === '*') {
+    const end = src.indexOf('*/', i + 2);
+    return end === -1 ? src.length : end + 2;
+  }
+  return -1;
+}
+
+function readBalancedParenSlice(src, openParenIdx) {
+  let depth = 0;
+  let i = openParenIdx;
+  while (i < src.length) {
+    const skipped = skipJsNonCode(src, i);
+    if (skipped !== -1) {
+      i = skipped;
+      continue;
+    }
+    if (src[i] === '(') depth += 1;
+    else if (src[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return src.slice(openParenIdx + 1, i);
+    }
+    i += 1;
+  }
+  return src.slice(openParenIdx + 1);
+}
+
 function extractCodexExecToolCalls(scriptText) {
   if (typeof scriptText !== 'string' || !scriptText) return [];
   const results = [];
-  const re = /\btools\.(mcp__(?:gitea|gitorca)[-_]?search__([a-z0-9_]+))\s*\(/gi;
-  let m;
-  while ((m = re.exec(scriptText)) !== null) {
-    const rawTool = m[1];
-    const normalized = normalizeToolName(rawTool, '');
-    if (!normalized) continue;
-    const tail = scriptText.slice(m.index + m[0].length, m.index + m[0].length + 400);
-    const repoMatch = /\brepo\s*:\s*["']([^"']+)["']/.exec(tail);
-    const syncMatch = /\bsync\s*:\s*(true|false)/.exec(tail);
-    results.push({
-      rawTool,
-      tool: normalized,
-      server: detectMcpServer(rawTool, ''),
-      args: syncMatch ? { sync: syncMatch[1] === 'true' } : {},
-      repo: repoMatch ? repoMatch[1] : '',
-    });
+  const prefixRe = /\btools\.(mcp__(?:gitea|gitorca)[-_]?search__([a-z0-9_]+))\s*\(/iy;
+  let i = 0;
+  while (i < scriptText.length) {
+    const skipped = skipJsNonCode(scriptText, i);
+    if (skipped !== -1) {
+      i = skipped;
+      continue;
+    }
+    if (scriptText[i] === 't' && (i === 0 || !/[A-Za-z0-9_$]/.test(scriptText[i - 1]))) {
+      prefixRe.lastIndex = i;
+      const m = prefixRe.exec(scriptText);
+      if (m) {
+        const rawTool = m[1];
+        const normalized = normalizeToolName(rawTool, '');
+        if (normalized) {
+          const openParen = m.index + m[0].length - 1;
+          const argSlice = readBalancedParenSlice(scriptText, openParen);
+          const repoMatch = /\brepo\s*:\s*["']([^"']+)["']/.exec(argSlice);
+          const syncMatch = /\bsync\s*:\s*(true|false)/.exec(argSlice);
+          results.push({
+            rawTool,
+            tool: normalized,
+            server: detectMcpServer(rawTool, ''),
+            args: syncMatch ? { sync: syncMatch[1] === 'true' } : {},
+            repo: repoMatch ? repoMatch[1] : '',
+          });
+        }
+        i = m.index + m[0].length;
+        continue;
+      }
+    }
+    i += 1;
   }
   return results;
 }
@@ -811,19 +869,20 @@ function parseCodexSession(filePath, sinceMs = null) {
         pending.delete(callId);
         const outStr = toolOutputText(payload.output);
         const single = entries.length === 1;
-        for (const { rec, startMs, args, argsMeta } of entries) {
+        if (single) {
+          const { rec, startMs, args, argsMeta } = entries[0];
           if (tsMs && startMs && tsMs >= startMs && tsMs - startMs < 600_000) {
             rec.elapsedMs = tsMs - startMs;
           }
-          if (single) {
-            rec.sync = isSyncCall(rec.tool, args, argsMeta, outStr);
-            rec.internalMs = detectInternalMsFromText(outStr);
-            rec.isZeroHit = rec.tool !== 'read_file' && rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);
-            if (rec.isZeroHit) rec.hits = 0;
-            if (detectErrorFromText(outStr)) rec.isError = true;
-            if (/输出护栏/.test(outStr)) rec.truncated = true;
-          }
+          rec.sync = isSyncCall(rec.tool, args, argsMeta, outStr);
+          rec.internalMs = detectInternalMsFromText(outStr);
+          rec.isZeroHit = rec.tool !== 'read_file' && rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);
+          if (rec.isZeroHit) rec.hits = 0;
+          if (detectErrorFromText(outStr)) rec.isError = true;
+          if (/输出护栏/.test(outStr)) rec.truncated = true;
         }
+        // For multi-call JS exec batches, leave per-call elapsedMs null and per-call error/zero-hit
+        // unset unless individually attributable, avoiding duplicate batch timing and cross-call bleed.
       }
       prevEventTs = tsMs;
     }
@@ -935,7 +994,13 @@ function estimateSavings(sessions, opts = {}) {
   }
 
   const episodeCounts = { E1_docs_session: 0, E2_code_search: 0, E3_direct_read: 0 };
-  for (const ep of allEpisodes) episodeCounts[ep.kind] += 1;
+  let effectiveSearchEpisodes = 0;
+  for (const ep of allEpisodes) {
+    episodeCounts[ep.kind] += 1;
+    if (ep.effectiveCount > 0 && (ep.kind === 'E1_docs_session' || ep.kind === 'E2_code_search')) {
+      effectiveSearchEpisodes += 1;
+    }
+  }
 
   const activeSessionCount = sessions.filter((s) => s.calls.length > 0).length;
   const tiers = {};
@@ -997,6 +1062,7 @@ function estimateSavings(sessions, opts = {}) {
       : (observedMedian !== null ? 'observed_session_median' : 'default_fallback'),
     episode_gap: episodeGap,
     total_episodes: allEpisodes.length,
+    effective_search_episodes: effectiveSearchEpisodes,
     episodes_by_kind: episodeCounts,
     zero_hit_calls: totalZeroHitCalls,
     lazy_schema_sessions: lazyOverheadSessions,
@@ -1021,6 +1087,7 @@ function analyzeSessions(sessions, opts = {}) {
   const relativePosition = { opening_0_20: 0, early_20_50: 0, late_50_80: 0, wrapup_80_100: 0, unknown: 0 };
   let turn2PlusCalls = 0;
   let searchCalls = 0;
+  let validSearchCalls = 0;
   let zeroHitCalls = 0;
   let errorCalls = 0;
   let truncatedCalls = 0;
@@ -1061,7 +1128,10 @@ function analyzeSessions(sessions, opts = {}) {
       byTool[c.tool] = (byTool[c.tool] || 0) + 1;
       const srv = c.server || detectMcpServer(c.rawTool || c.tool, '');
       byServer[srv] = (byServer[srv] || 0) + 1;
-      if (isSearchTool(c.tool)) searchCalls += 1;
+      if (isSearchTool(c.tool)) {
+        searchCalls += 1;
+        if (!c.isError) validSearchCalls += 1;
+      }
       if (isSearchTool(c.tool) && !c.isError && c.isZeroHit) zeroHitCalls += 1;
       if (c.isError) errorCalls += 1;
       if (c.truncated) truncatedCalls += 1;
@@ -1100,7 +1170,7 @@ function analyzeSessions(sessions, opts = {}) {
   }
 
   const savings = estimateSavings(activeSessions, opts);
-  const searchEpisodes = savings.episodes_by_kind.E1_docs_session + savings.episodes_by_kind.E2_code_search;
+  const searchEpisodes = savings.effective_search_episodes ?? 0;
   const discoveryTokensEst = Math.round(discoveryBytes / 3.0);
   const tokenEstimate = respByteSamples > 0 ? {
     bytes_per_token: 3.0,
@@ -1135,9 +1205,10 @@ function analyzeSessions(sessions, opts = {}) {
     },
     quality: {
       search_calls: searchCalls,
+      valid_search_calls: validSearchCalls,
       zero_hit_calls: zeroHitCalls,
       zero_hit_rate_pct: allCalls.length > 0 ? Number(((zeroHitCalls * 100) / allCalls.length).toFixed(1)) : 0,
-      search_zero_hit_rate_pct: searchCalls > 0 ? Number(((zeroHitCalls * 100) / searchCalls).toFixed(1)) : 0,
+      search_zero_hit_rate_pct: validSearchCalls > 0 ? Number(((zeroHitCalls * 100) / validSearchCalls).toFixed(1)) : 0,
       error_calls: errorCalls,
       truncated_calls: truncatedCalls,
       paginated_calls: paginatedCalls,

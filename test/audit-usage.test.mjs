@@ -633,20 +633,24 @@ test('parseCodexSession extracts JS-mode exec tools.mcp__gitea_search__* calls a
         type: 'custom_tool_call',
         call_id: 'ex1',
         name: 'exec',
-        input: 'await Promise.allSettled([tools.mcp__gitea_search__search_docs({query:"quota"}), tools.mcp__gitea_search__read_file({repo:"zaoz/kb",path:"a.md"})])',
+        input: 'const note = "tools.mcp__gitea_search__search_code({repo:\\"fake\\"})"; await Promise.allSettled([tools.mcp__gitea_search__search_docs({query:"quota"}), tools.mcp__gitea_search__read_file({repo:"zaoz/kb",path:"a.md"})])',
       },
     }),
-    JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:00:02.500Z', payload: { type: 'custom_tool_call_output', call_id: 'ex1', output: 'ok' } }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:00:03Z', payload: { type: 'custom_tool_call_output', call_id: 'ex1', output: 'ok' } }),
   ].join('\n') + '\n');
 
   const rep = runAudit({ noAuto: true, source: 'codex', codexHomes: [dir] });
   assert.equal(rep.sources.codex.sessions_active, 1);
-  assert.equal(rep.sources.codex.calls_total, 2);
+  assert.equal(rep.sources.codex.calls_total, 2, 'string-literal tool mention must be ignored');
   assert.equal(rep.sources.codex.by_tool.search_docs, 1);
   assert.equal(rep.sources.codex.by_tool.read_file, 1);
+  const parsedSess = parseCodexSession(rollout);
+  assert.equal(parsedSess.calls[0].repo, '', 'next call repo must not bleed into previous call');
+  assert.equal(parsedSess.calls[1].repo, 'zaoz/kb');
+  assert.equal(parsedSess.calls[0].elapsedMs, null, 'batch exec must not duplicate elapsedMs across parallel calls');
 });
 
-test('analyzeSessions separates by_server, excludes list_repositories/isError from zero_hit, and scopes token_estimate to search episodes', (t) => {
+test('analyzeSessions separates by_server, excludes list_repositories/isError from zero_hit, and scopes token_estimate to effective search episodes', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-srv-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const auditFile = path.join(dir, 'audit-2026-12.jsonl');
@@ -660,8 +664,11 @@ test('analyzeSessions separates by_server, excludes list_repositories/isError fr
   const parsed = parseAuditLogs([auditFile]);
   const summary = analyzeSessions(parsed.sessions);
   assert.equal(summary.quality.zero_hit_calls, 1, 'only search_code hits=0 non-error should be zero_hit');
+  assert.equal(summary.quality.valid_search_calls, 1, 'error search must be excluded from valid_search_calls denominator');
+  assert.equal(summary.quality.search_zero_hit_rate_pct, 100, '1 error + 1 non-error zero-hit = 100% search_zero_hit_rate_pct');
   assert.equal(summary.quality.paginated_calls, 1);
   assert.equal(summary.quality.truncated_calls, 0);
   assert.deepEqual(summary.by_server, { gitea_search: 3, gitorca_search: 1 });
-  assert.equal(summary.token_estimate.search_episodes, 1, 'E3_direct_read must NOT inflate search_episodes');
+  assert.equal(summary.token_estimate.search_episodes, 0, 'failed/all-zero-hit search episode must earn 0 avoided token credit');
+  assert.equal(summary.token_estimate.net_avoided_tokens_est.baseline, 0);
 });
