@@ -126,3 +126,27 @@ test('half-open probe releases its slot on timeout or abort and reopens on a qua
   time = 2000;
   assert.equal(await attempt(ok), 'ok');
 });
+
+test('in-flight credential rotation keeps the stage snapshot aligned with the circuit key', async (t) => {
+  const original = process.env.GITEA_VECTOR_API_KEY;
+  t.after(() => {
+    if (original === undefined) delete process.env.GITEA_VECTOR_API_KEY;
+    else process.env.GITEA_VECTOR_API_KEY = original;
+  });
+  process.env.GITEA_VECTOR_API_KEY = 'fixture-old';
+  const run = createVectorCircuit({ now: () => 0 });
+  const observedKeys = [];
+  await assert.rejects(
+    run('store', config, async ({ env }) => {
+      observedKeys.push(env.GITEA_VECTOR_API_KEY);
+      process.env.GITEA_VECTOR_API_KEY = 'fixture-new';
+      observedKeys.push(env.GITEA_VECTOR_API_KEY);
+      throw new VectorAdapterError('VECTOR_HTTP_401', 'fixture', { status: 401 });
+    }),
+    { status: 401 },
+  );
+  assert.deepEqual(observedKeys, ['fixture-old', 'fixture-old']);
+  assert.equal(await run('store', config, ok), 'ok', '401 on old snapshot must not trip new credential circuit');
+  process.env.GITEA_VECTOR_API_KEY = 'fixture-old';
+  await assert.rejects(run('store', config, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+});

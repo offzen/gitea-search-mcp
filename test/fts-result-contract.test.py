@@ -64,6 +64,32 @@ class FtsResultContractTest(unittest.TestCase):
         one_term = indexer.search_fts(self.root, "absentword")
         self.assertNotIn("missing_term_positions", one_term)
 
+    def test_two_term_diagnostics_respect_sensitive_path_filter(self):
+        self.insert_doc("team/a", ".env", "SensitiveDiagOnlyToken NormalDocToken", "sec-blob")
+        self.insert_doc("team/a", "README.md", "NormalDocToken", "pub-blob")
+        self.conn.close()
+
+        import os
+        prev = os.environ.get("GITEA_BLOCK_SENSITIVE_PATHS")
+        try:
+            os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            blocked_pair = indexer.search_fts(self.root, "SensitiveDiagOnlyToken AbsentDiagToken", owners=["team"])
+            self.assertEqual(blocked_pair["results"], [])
+            self.assertEqual(blocked_pair["missing_term_positions"], [1, 2])
+
+            both_in_env = indexer.search_fts(self.root, "SensitiveDiagOnlyToken NormalDocToken", owners=["team"])
+            self.assertEqual(both_in_env["results"], [])
+            self.assertEqual(both_in_env["missing_term_positions"], [1])
+
+            os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = "0"
+            unblocked = indexer.search_fts(self.root, "SensitiveDiagOnlyToken AbsentDiagToken", owners=["team"])
+            self.assertEqual(unblocked["missing_term_positions"], [2])
+        finally:
+            if prev is None:
+                os.environ.pop("GITEA_BLOCK_SENSITIVE_PATHS", None)
+            else:
+                os.environ["GITEA_BLOCK_SENSITIVE_PATHS"] = prev
+
     def test_c6_identical_blob_remains_visible_in_each_repository(self):
         body = "CrossRepoDuplicateSentinel shared runbook"
         self.insert_doc("team/a", "RUNBOOK.md", body, "same-blob-sha")

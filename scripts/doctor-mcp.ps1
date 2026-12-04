@@ -100,12 +100,14 @@ $hasExpCli = [bool]($env:GITEA_SEARCH_CLI -or $env:GTS_BIN -or $env:GITQ_BIN)
 $hasExpVenv = (Test-Path Env:GITEA_VENV_PATH) -or (Test-Path Env:GITQ_VENV_PATH)
 $gts = Resolve-GtsCli $RootDir
 $autoVenv = Test-TrustedRepoVenv $RootDir
-if (-not $hasExpCli -and -not $hasExpVenv -and $autoVenv) {
-  $env:GITEA_VENV_PATH = $autoVenv
-}
-if ($gts) {
-  $env:GITEA_SEARCH_CLI = $gts
-  $env:GTS_BIN = $gts
+if (-not $Entrypoint) {
+  if (-not $hasExpCli -and -not $hasExpVenv -and $autoVenv) {
+    $env:GITEA_VENV_PATH = $autoVenv
+  }
+  if ($gts) {
+    $env:GITEA_SEARCH_CLI = $gts
+    $env:GTS_BIN = $gts
+  }
 }
 Write-Output 'MCP bare tool names: search_code, search_docs, read_file, list_repositories, sync_mirror'
 Write-Output 'Legacy tool aliases accepted on tools/call: search_gitea*, search_gitorca*'

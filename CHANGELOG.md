@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Operator diagnostics and vector recovery**: Invalid runtime-policy numbers now report sanitized fallback warnings. `doctor-mcp` accepts an explicit host entrypoint and reports current-shell credential presence. Vector calls fast-fail during a per-stage cooldown after qualifying authentication or connection failures. Empty two-term FTS5 searches report missing term positions in the active search scope.
+
 ## [2.0.5] - 2026-11-29
 
 ### Added
@@ -17,7 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Windows verified-Python `bin/gts` fallback & GitHub collaboration templates (`E3`)**: when native `gts.exe` is not installed on Windows, `lib/server.mjs` now automatically locates and validates a trusted Python ≥ 3.10 `.exe` interpreter (preferring trusted repo-local `.venv\Scripts\python.exe`, rejecting relative `PATH` entries and Microsoft Store `WindowsApps` stubs) to execute `<pkgRoot>\bin\gts` directly with `shell: false`, enabling zero-wrapper `npx <.tgz>` execution across Linux, macOS, and Windows; calibrated `docs/BOUNDARIES.md` and added `.github/ISSUE_TEMPLATE/` & `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ### Fixed
-- **Operator diagnostics and vector recovery**: Invalid runtime-policy numbers now report sanitized fallback warnings. `doctor-mcp` accepts an explicit host entrypoint and reports current-shell credential presence. Vector calls fast-fail during a per-stage cooldown after qualifying authentication or connection failures. Empty two-term FTS5 searches report missing term positions in the active search scope.
 - **Pre-drop module import in privilege-drop test & CPU-ratio regex linearity assertions (`F1`, `F2`)**: `test/gs204-audit.test.mjs` now imports `lib/indexer.py` prior to `os.setgid(65534)` / `os.setuid(65534)` so Python runtimes installed under `0700` `/root` directories never fail `import argparse` after dropping privileges; linear-time redaction/regex checks in `test/v203-postfix-audit.test.mjs`, `test/gs204-audit.test.mjs`, and `test/property-invariants.test.mjs` now assert warmed CPU-time scaling ratios `T(4N)/max(T(N), floor_ms)` instead of brittle wall-clock thresholds; `lib/indexer.py` `_get_jieba()` suppresses upstream `pkg_resources` `UserWarning` noise; static invariants (`INV-01..INV-23`, including unique target-match checks across all 62 targeted mutants) lock the v2.0.5 vector/config/Windows-fallback guards (`V205-M01..V205-M04` and `SA-M13`).
 
 ## [2.0.4] - 2026-11-28

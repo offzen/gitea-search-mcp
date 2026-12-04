@@ -117,6 +117,44 @@ test('explicit probe and doctor preserve literal arguments and keep wrapper outp
     assert.match(doctor.stdout, /before wrapper injection/);
     assert.match(doctor.stdout, /Credentials \(current shell\): GITEA_EMBED_API_KEY=set, GITEA_VECTOR_API_KEY=unset/);
     assert.ok(!(doctor.stdout + doctor.stderr).includes(canary));
+
+    const envProbeServer = makeServer(dir, `
+      import assert from 'node:assert/strict';
+      import { createInterface } from 'node:readline';
+      assert.deepEqual(process.argv.slice(2), ['--', 'after']);
+      assert.equal(process.env.GITEA_SEARCH_CLI, undefined);
+      assert.equal(process.env.GTS_BIN, undefined);
+      assert.equal(process.env.GITEA_VENV_PATH, undefined);
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        let result;
+        if (method === 'initialize') result = { serverInfo: { name: 'env-probe' } };
+        if (method === 'tools/list') result = {
+          tools: ['search_code', 'search_docs', 'list_repositories', 'read_file', 'sync_mirror'].map(name => ({ name })),
+        };
+        if (method === 'tools/call') {
+          assert.equal(params.arguments.query, '--');
+          result = { content: [{ text: '全库命中 0 条' }] };
+        }
+        console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+      }
+    `);
+    const cleanEnv = { ...options.env };
+    delete cleanEnv.GITEA_SEARCH_CLI;
+    delete cleanEnv.GTS_BIN;
+    delete cleanEnv.GITEA_VENV_PATH;
+    delete cleanEnv.GITQ_BIN;
+    delete cleanEnv.GITQ_VENV_PATH;
+    const dashDoc = spawnSync('bash', [
+      path.join(ROOT, 'scripts', 'doctor-mcp.sh'),
+      '--entrypoint', envProbeServer,
+      '--query', '--',
+      '--entrypoint-arg', '--',
+      '--entrypoint-arg', 'after',
+    ], { ...options, env: cleanEnv });
+    assert.equal(dashDoc.status, 0, dashDoc.stderr);
+    assert.match(dashDoc.stdout, /7 绿 \/ 0 红/);
   }
 });
 

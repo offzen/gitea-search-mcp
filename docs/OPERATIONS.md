@@ -260,7 +260,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 - **容错构建（v2.0.3）**：空仓库（零 ref）被跳过并清理其旧索引行；`HEAD` 悬空时回退到第一个本地分支；单仓读取失败只隔离该仓，其余照常索引，整轮结束后以 `INDEX_READ_FAILED: N 个仓索引失败…` 非零退出。`gts --reindex --full` 先写 `gitea-fts.sqlite.new` 再原子替换，失败或被中断时旧索引原样保留、搜索不中断。
 - **四表 1:1 一致性自检**：健康索引满足 `file_blobs == docs_fts == docs_fts_docsize == doc_rowid`。随时可通过 `gts --fts-stats` 或 `gts --doctor --json` 检查；若异常或从 `≤ v1.2.2` 升级触发 `INDEX_REBUILD_REQUIRED`，执行 `gts --reindex --full` 即可全量重建。
 
-- **双词查询零命中诊断**：`search_docs` 对双词保留 AND。零命中时，FTS5 在相同 owner、repo 和 kind 范围内检查两个分词，显示缺失词项的位置，或提示两个词分别命中但没有共同出现。CLI JSON 的 `missing_term_positions` 使用从 1 开始的位置，空数组表示两个词各自都有命中。
+- **双词查询零命中诊断**：`search_docs` 对**分词后为 2 个有效词项**的查询保留 AND。零命中时，FTS5 在相同 owner、repo 和 kind 范围内检查这两个有效词项，显示缺失词项的位置，或提示两个分词各自命中但没有共同出现（若 2 个原始词经 jieba 分词后达到 ≥ 3 个有效词项，仍按既有有界 OR 回退处理）。CLI JSON 的 `missing_term_positions` 使用从 1 开始的词项位置，空数组表示两个分词各自都有命中。
 
 - **向量服务熔断**：向量检索按调用阶段、端点、Qdrant 集合及当前凭据隔离故障。HTTP 401、嵌入或 Qdrant 的 403 立即打开熔断。通用 HTTP 向量存储连续 3 次 403，或任一阶段连续 2 次连接被拒绝，也会打开熔断。60 秒后允许一次探测，成功后恢复。熔断期间，`hybrid` 会报告 `VECTOR_DEGRADED` 并使用 FTS5，`semantic` 会返回 `VECTOR_UNAVAILABLE`。
 

@@ -3149,17 +3149,6 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                                 used_or_fallback = True
                                 or_window_saturated = len(cand_rows) >= or_limit
 
-                term_diagnostic = {}
-                if not rows and len(strict_parts) == 2:
-                    # Reuse the strict predicates and snapshot, without ranking or retrieving documents.
-                    # Positions identify terms without copying potentially sensitive query text to output.
-                    term_sql = "SELECT 1 FROM docs_fts" + match_scope + " LIMIT 1"
-                    term_diagnostic["missing_term_positions"] = [
-                        position
-                        for position, term in enumerate(strict_parts, start=1)
-                        if cursor.execute(term_sql, [term, *params[1:-1]]).fetchone() is None
-                    ]
-
                 results = []
                 seen_blobs = set()
                 has_more_seen = False
@@ -3253,6 +3242,31 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         rec_item["redacted_count"] = red_cnt
                         rec_item["redacted_rules"] = red_rules
                     results.append(rec_item)
+
+                term_diagnostic = {}
+                if not results and not has_more_seen and len(strict_parts) == 2:
+                    # Reuse the strict predicates, sensitive-path filter, and snapshot, without ranking or retrieving documents.
+                    # Positions identify terms without copying potentially sensitive query text to output.
+                    sens_on = _sensitive_paths_enabled()
+                    term_sql = ("SELECT docs_fts.path FROM docs_fts" if sens_on else "SELECT 1 FROM docs_fts") + match_scope + ("" if sens_on else " LIMIT 1")
+
+                    def _term_exists(term):
+                        cursor.execute(term_sql, [term, *params[1:-1]])
+                        if not sens_on:
+                            return cursor.fetchone() is not None
+                        while True:
+                            batch = cursor.fetchmany(64)
+                            if not batch:
+                                return False
+                            for (cand_path,) in batch:
+                                if not (cand_path and is_sensitive_path(cand_path)):
+                                    return True
+
+                    term_diagnostic["missing_term_positions"] = [
+                        position
+                        for position, term in enumerate(strict_parts, start=1)
+                        if not _term_exists(term)
+                    ]
     except RuntimeError as exc:
         return {"total": 0, "results": [], "error": str(exc)}
     except sqlite3.Error as exc:

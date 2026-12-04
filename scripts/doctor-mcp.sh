@@ -65,12 +65,14 @@ else
 fi
 # shellcheck disable=SC2088
 if [[ "$GTS" == "~" ]]; then GTS="$HOME"; elif [[ "$GTS" == "~/"* ]]; then GTS="$HOME/${GTS:2}"; fi
-if [[ -n "$VENV_DIR_AUTO" ]]; then
-  export GITEA_VENV_PATH="$VENV_DIR_AUTO"
-fi
-if [[ -n "$EXPLICIT_CLI" ]] || [[ -x "$GTS" ]]; then
-  export GITEA_SEARCH_CLI="$GTS"
-  export GTS_BIN="$GTS"
+if [[ -z "$ENTRYPOINT" ]]; then
+  if [[ -n "$VENV_DIR_AUTO" ]]; then
+    export GITEA_VENV_PATH="$VENV_DIR_AUTO"
+  fi
+  if [[ -n "$EXPLICIT_CLI" ]] || [[ -x "$GTS" ]]; then
+    export GITEA_SEARCH_CLI="$GTS"
+    export GTS_BIN="$GTS"
+  fi
 fi
 printf 'MCP bare tool names:\n  search_code\n  search_docs\n  read_file\n  list_repositories\n  sync_mirror\n'
 printf 'Legacy tool aliases accepted on tools/call: search_gitea*, search_gitorca*\n'
@@ -222,7 +224,9 @@ else
 fi
 
 if [[ -n "$ENTRYPOINT" ]]; then
-  node "$ROOT_DIR/scripts/probe-stdio.mjs" --entrypoint "$ENTRYPOINT" "$QUERY" -- ${ENTRYPOINT_ARGS[@]+"${ENTRYPOINT_ARGS[@]}"}
+  node -e 'process.stdout.write(Buffer.from(JSON.stringify(process.argv.slice(1)), "utf8").toString("base64"));' \
+    "$ENTRYPOINT" "$QUERY" ${ENTRYPOINT_ARGS[@]+"${ENTRYPOINT_ARGS[@]}"} \
+    | node "$ROOT_DIR/scripts/probe-stdio.mjs" --entrypoint-stdin
 else
   node "$ROOT_DIR/scripts/probe-stdio.mjs" "$ROOT_DIR/bin/mcp-server" "$QUERY"
 fi
