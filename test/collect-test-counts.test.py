@@ -89,7 +89,7 @@ class CollectCountsTest(unittest.TestCase):
         self.assertFalse(records[0]["ran"])
 
     def test_main_runs_without_output_and_writes_schema2_when_requested(self) -> None:
-        node = {"total": 124, "pass": 120, "fail": 0, "cancelled": 0, "skipped": 4, "todo": 0}
+        node = {"total": mod.MIN_NODE_PASS + 4, "pass": mod.MIN_NODE_PASS, "fail": 0, "cancelled": 0, "skipped": 4, "todo": 0}
         python = [{"suite": f"suite-{i}", "ran": True, "ok": True, "tests": i + 1} for i in range(len(mod.PYTHON_SUITES))]
         with mock.patch.object(mod, "node_counts", return_value=(node, "tap", True)), \
              mock.patch.object(mod, "python_suites", return_value=(python, True)), \

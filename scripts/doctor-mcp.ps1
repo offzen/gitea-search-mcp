@@ -274,14 +274,15 @@ except Exception as exc:
 }
 
 $probe = Join-Path $RootDir 'scripts\probe-stdio.mjs'
+$probeMode = '--positional-stdin'
+$values = @((Join-Path $RootDir 'bin\mcp-server'), $Query)
 if ($Entrypoint) {
+  $probeMode = '--entrypoint-stdin'
   $values = @($Entrypoint, $Query) + $EntrypointArgs
-  $json = ConvertTo-Json -InputObject $values -Compress
-  $encoded = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
-  $encoded | & node $probe --entrypoint-stdin
-} else {
-  & node $probe (Join-Path $RootDir 'bin\mcp-server') $Query
 }
+$json = ConvertTo-Json -InputObject $values -Compress
+$encoded = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
+$encoded | & node $probe $probeMode
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Read-only vector health probe when vector.enabled=true (zero output when disabled; secrets read only from os.environ).

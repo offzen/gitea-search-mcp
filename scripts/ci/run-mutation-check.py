@@ -50,6 +50,22 @@ class Mutant:
 
 
 MUTANTS: tuple[Mutant, ...] = (
+    Mutant(
+        id="GS206-FTS",
+        rel_path="lib/indexer.py",
+        target='if scanned > diag_scan_limit:',
+        replacement='if False:',
+        test_cmd=(PY, "test/fts-result-contract.test.py", "FtsResultContractTest.test_two_term_diagnostics_bound_sensitive_scan"),
+        description="Treat truncated sensitive-path diagnostics as definitive",
+    ),
+    Mutant(
+        id="GS206-CIRCUIT",
+        rel_path="lib/vector-circuit.mjs",
+        target="(halfOpen && started < state.openUntil)",
+        replacement="false",
+        test_cmd=("node", "--test", "--test-name-pattern=401 opens immediately", "test/vector-circuit.test.mjs"),
+        description="Allow new attempts during vector cooldown",
+    ),
     # ── lib/security.mjs ──
     Mutant(
         id="SEC-01",

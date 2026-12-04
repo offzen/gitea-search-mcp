@@ -40,6 +40,25 @@ test('probe reports child stderr and request phase when MCP child exits before r
   assert.match(result.stderr, /子进程退出：code=23/);
 });
 
+test('a missing positional entrypoint does not fall back to another server', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-missing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const result = runProbe(path.join(dir, 'missing.mjs'));
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /入口不存在/);
+});
+
+test('probe rejects oversized unterminated stdout promptly', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-frame-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = makeServer(dir, `
+    process.stdin.once('data', () => process.stdout.write(Buffer.alloc(2 * 1024 * 1024, 65)));
+  `);
+  const result = runProbe(server);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /stdout frame exceeds byte limit/);
+});
+
 test('Node reports spawn ENOENT via the error event without an unhandled exception', () => {
   const result = spawnSync(process.execPath, ['-e', `
     const { spawn } = require('node:child_process');
@@ -60,7 +79,7 @@ test('explicit probe and doctor preserve literal arguments and keep wrapper outp
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const args = ['arg with spaces', '', '引号 "literal" & | %'];
   const canary = 'fixture-wrapper-output-canary';
-  const query = 'fixture docs';
+  const query = 'fixture "docs"';
   const server = makeServer(dir, `
     import assert from 'node:assert/strict';
     import { createInterface } from 'node:readline';
@@ -108,7 +127,19 @@ test('explicit probe and doctor preserve literal arguments and keep wrapper outp
     assert.match(result.stdout, /7 绿 \/ 0 红/);
     assert.ok(!(result.stdout + result.stderr).includes(canary));
   }
-  if (process.platform !== 'win32') {
+  if (process.platform === 'win32') {
+    const quote = (value) => "'" + value.replaceAll("'", "''") + "'";
+    const doctorPath = path.join(ROOT, 'scripts', 'doctor-mcp.ps1');
+    const script = [
+      `& ${quote(doctorPath)} -Verify -Entrypoint ${quote(server)} -Query ${quote(query)}`,
+      `-EntrypointArgs @(${args.map(quote).join(',')}); exit $LASTEXITCODE`,
+    ].join(' ');
+    const doctor = spawnSync('powershell.exe', [
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64'),
+    ], { ...options, timeout: 20000 });
+    assert.equal(doctor.status, 0, doctor.stderr || doctor.error?.message);
+    assert.ok(!(doctor.stdout + doctor.stderr).includes(canary));
+  } else {
     const doctor = spawnSync('bash', [
       path.join(ROOT, 'scripts', 'doctor-mcp.sh'), '--entrypoint', server, '--query', query,
       ...args.flatMap((arg) => ['--entrypoint-arg', arg]),

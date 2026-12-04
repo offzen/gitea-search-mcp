@@ -121,8 +121,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          NOTES_FILE="$(mktemp)"
-          python3 - "$GITHUB_REF_NAME" "$NOTES_FILE" <<'PY'
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          notes_file="$scratch/notes"
+          tag="$GITHUB_REF_NAME"
+          source_commit="$(git rev-parse HEAD)"
+          tag_refs="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")"
+          tag_commit="$(awk '$2 ~ /\^\{\}$/ { peeled = $1 } NR == 1 { first = $1 } END { print peeled ? peeled : first }' <<< "$tag_refs")"
+          [[ "$tag_commit" == "$source_commit" ]]
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          if ! grep -Fxq -- "$tag" <<< "$releases"; then
+            python3 - "$GITHUB_REF_NAME" "$notes_file" <<'PY'
           import pathlib, re, sys
           ver = sys.argv[1].lstrip("v")
           text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
@@ -130,11 +139,40 @@ jobs:
           body = m.group(1).strip() if m else ""
           pathlib.Path(sys.argv[2]).write_text((body + "\n") if body else f"Release {sys.argv[1]}\n", encoding="utf-8")
           PY
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE"
+            gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file "$notes_file"
           fi
-          rm -f "$NOTES_FILE"
-          gh release upload "$GITHUB_REF_NAME" release-dist/* --clobber
+          draft="$(gh release view "$tag" --json isDraft --jq '.isDraft')"
+          remote_names="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+          if [[ "$draft" == true ]]; then
+            for asset in release-dist/*; do
+              if ! grep -Fxq -- "${asset##*/}" <<< "$remote_names"; then
+                gh release upload "$tag" "$asset"
+              fi
+            done
+          fi
+          asset_state="$(gh release view "$tag" --json assets --jq '.assets | map([.id,.name,.digest,.state]) | sort')"
+          mkdir "$scratch/assets"
+          gh release download "$tag" --dir "$scratch/assets"
+          diff -u <(cd release-dist && printf '%s\n' * | sort) \
+                  <(cd "$scratch/assets" && printf '%s\n' * | sort)
+          if [[ "$draft" == true ]]; then
+            diff -qr --no-dereference -- release-dist "$scratch/assets"
+          fi
+          (
+            cd "$scratch/assets"
+            sha256sum *.whl *.tar.gz *.tgz > "$scratch/expected-sums"
+            cmp SHA256SUMS "$scratch/expected-sums"
+          )
+          for asset in "$scratch/assets"/*; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$source_commit"
+          done
+          if [[ "$draft" == true ]]; then
+            [[ "$(gh release view "$tag" --json isDraft --jq '.isDraft')" == true ]]
+            [[ "$(gh release view "$tag" --json assets --jq '.assets | map([.id,.name,.digest,.state]) | sort')" == "$asset_state" ]]
+            gh release edit "$tag" --draft=false --verify-tag
+          fi
 
       - name: Report private release candidate verification
         if: ${{ github.event.repository.private == true }}

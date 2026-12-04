@@ -100,7 +100,7 @@ flowchart TD
 | 优先顺序与位置 | 当前行为及影响 | 改进的验收条件 |
 |---|---|---|
 | 1 · 同步缺索引器提示，`sync.sh` / `syncMirror` | 索引脚本缺失时记录 `index_status=skipped`，完成提示可能让调用者以为文档可立即搜到。 | 用临时部署缺件的用例同时比较退出码、CLI JSON、MCP 文案和上次可用索引。先决定“仅 Git 更新成功”如何对调用方呈现，再修改状态映射。[同步失败回归](../../test/sync-index-failure.test.mjs) |
-| 2 · 代码搜索仓库筛选提示，`searchCode` / `searchDocs` | CLI 返回 `repo_unmatched` 和 `note`。文档搜索会显示该原因，代码搜索的零命中路径给出通用提示。仓名拼错容易被理解为查询词不存在。 | 在非空镜像中比较“未知仓”和“已知仓无关键词”两次调用。前者应能指出仓名问题，两者都保持普通零命中语义。[CLI 范围测试](../../test/repo-zero-hit.test.py) |
+| 2 · 代码搜索仓库筛选提示，`searchCode` / `searchDocs` | CLI 返回 `repo_unmatched` 和 `note`。文档搜索会显示该原因。代码搜索会传递未匹配仓提示，并在可用时提供仓名建议。 | 在非空镜像中比较“未知仓”和“已知仓无关键词”两次调用。前者应能指出仓名问题，两者都保持普通零命中语义。[CLI 范围测试](../../test/repo-zero-hit.test.py) |
 | 3 · 多分支搜索内存，`search_repo` | 同一 tip 的 Git 调用已复用，但内容与路径模式仍把各 ref 的命中追加到 `recs`。相同 tip 的分支增多时，返回前的中间列表也会增大。 | 固定文件和提交，只改变共享 tip 的分支数。记录 Git 调用数、峰值内存、返回顺序和 `capped`。延迟展开结果的改动必须保留 ref、计数和截断含义。[同 tip 回归](../../test/audit-203-core.test.mjs) |
 | 4 · FTS 重复文档较多的仓，`search_fts` | 有界窗口限制 SQL 候选量，也可能漏看窗外的唯一文档。增大窗口会增加排序、扫描和读事务的成本。 | 使用同仓重复 blob、跨仓副本和大正文三组样本。比较返回的唯一结果、`total_relation`、耗时及读取量，再决定是否按需扩窗。[分页展示测试](../../test/fts-pagination-metadata.test.mjs) |
 

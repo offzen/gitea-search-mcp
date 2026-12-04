@@ -15,6 +15,7 @@
 | `bin/gts` & `gts_cli.py` | 跨仓 `git grep` / SQLite FTS5 CLI；`gts_cli.py` 为 setuptools console-script 包装器，优先查 `share/gitea-search-mcp` 并回退旧 `share/dsh-gitea-search`。 |
 | `lib/config.mjs` / `lib/config.py` | Node/Python 字节等价的配置与策略解析器：覆盖 `mirror_root`、`owners`、`gitea.{url,remote,git_user}`、只读 `vector.*` 与 `runtime_policy`（密钥仅输出布尔标记）；显式 `--config` / `GITEA_SEARCH_CONFIG` 缺失必报错（禁静默回落）。 |
 | `lib/vector-embed.mjs` / `lib/vector-store.mjs` / `lib/vector-rrf.mjs` | 可选只读向量查询协议适配（`tei`/`openai` + `qdrant`/`http`，`redirect: 'error'`）、本地裸镜像仓名白名单归一化（兼容 `owner/repo` 与裸仓名集合）及三维 `owner/repo\0ref\0path` RRF 融合（故障自动降级词法检索）。 |
+| `lib/vector-circuit.mjs` / `lib/vector-errors.mjs` | 按阶段隔离向量冷却状态，输出脱敏的适配器错误分类。 |
 | `lib/indexer.py` | SQLite FTS5 + `jieba` 索引构建与检索（`PRAGMA user_version = 2`）、单仓 savepoint 原子写入、可信枚举下的消失仓清理（R2）与 `--doctor` 诊断。 |
 | `lib/mirror-state.mjs` / `lib/mirror_state.py` & `lib/next-actions.mjs` | 同步成功（`state/last_ok`）与失败尝试（`last_sync` / `state/last_status`）状态区分及 MCP 结构化错误归因。 |
 | `scripts/sync.sh` | Gitea / Forgejo 裸镜像增量同步（支持多 owner 与 `-r` 局部同步）、远端 `ls-remote --symref` + 本地 OID 验证的默认分支 `HEAD` 收敛，以及带降级保护的索引触发。 |

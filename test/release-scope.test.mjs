@@ -84,13 +84,15 @@ test('private release candidates share verification and only public tags attest 
   const preflightSteps = preflightJob.split(/\n      - name: /).slice(1);
   const releaseSteps = releaseJob.split(/\n      - name: /).slice(1);
   const allSteps = [...preflightSteps, ...releaseSteps];
-  const verification = allSteps.filter((step) => /check-public-hygiene\.py|sha256sum/.test(step));
+  const verification = allSteps.filter((step) => /check-public-hygiene\.py|sha256sum[^\n]*> SHA256SUMS/.test(step));
   assert.equal(verification.length, 2);
   for (const step of verification) assert.doesNotMatch(step, /^ {8}if:/m);
   const publicSteps = releaseSteps.filter((step) => /repository\.private == false/.test(step));
   assert.equal(publicSteps.length, 2);
   assert.match(publicSteps[0], /uses: actions\/attest-build-provenance@v2/);
-  assert.match(publicSteps[1], /gh release upload/);
+  assert.match(publicSteps[1], /gh release create[^\n]*--draft/);
+  assert.match(publicSteps[1], /gh release upload[\s\S]*gh release download[\s\S]*cmp SHA256SUMS[\s\S]*gh attestation verify[\s\S]*gh release edit[^\n]*--draft=false/);
+  assert.doesNotMatch(publicSteps[1], /--clobber/);
   assert.match(releaseWorkflow, /uses:\s*\.\/\.github\/workflows\/ci\.yml/);
   assert.match(releaseWorkflow, /uses:\s*\.\/\.github\/workflows\/windows-ci\.yml/);
   assert.match(releaseWorkflow, /needs: \[preflight, ci, windows-ci\]/);

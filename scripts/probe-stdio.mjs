@@ -6,7 +6,7 @@
  * 退出码：0=断言通过；1=协议/断言失败；2=用法或进程启动错误。
  */
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -16,7 +16,6 @@ import { launchSpec } from './launch-spec.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 function resolveDefaultCmd() {
   const cands = [
-    process.argv[2],
     join(__dirname, '..', 'bin', 'mcp-server'),
     join(__dirname, 'bin', 'mcp-server-gitea-search'),
     join(homedir(), 'gitea-search', 'bin', 'mcp-server-gitea-search'),
@@ -24,17 +23,26 @@ function resolveDefaultCmd() {
   for (const c of cands) {
     if (existsSync(c)) return c;
   }
-  return process.argv[2] || cands[0];
+  return cands[0];
 }
 
 function parseEntrypoint(argv) {
-  if (argv[0] === '--entrypoint-stdin') {
+  if (argv[0] === '--entrypoint-stdin' || argv[0] === '--positional-stdin') {
     // Windows PowerShell 5.1 native argv can strip quotes and empty strings.
     if (argv.length !== 1) throw new Error('invalid entrypoint input');
-    const values = JSON.parse(Buffer.from(readFileSync(0, 'utf8').trim(), 'base64').toString('utf8'));
+    const input = Buffer.alloc(1024 * 1024 + 1);
+    let bytes = 0;
+    while (bytes < input.length) {
+      const count = readSync(0, input, bytes, input.length - bytes, null);
+      if (count === 0) break;
+      bytes += count;
+    }
+    if (bytes === input.length) throw new Error('entrypoint input exceeds byte limit');
+    const values = JSON.parse(Buffer.from(input.toString('utf8', 0, bytes).trim(), 'base64').toString('utf8'));
     if (!Array.isArray(values) || values.length < 2 || values.some((value) => typeof value !== 'string')) {
       throw new Error('invalid entrypoint input');
     }
+    if (argv[0] === '--positional-stdin' && values.length !== 2) throw new Error('invalid positional input');
     const [command, query, ...args] = values;
     return { command, query, args };
   }
@@ -47,12 +55,16 @@ function parseEntrypoint(argv) {
 
 const argv = process.argv.slice(2);
 const explicit = argv[0] === '--entrypoint' || argv[0] === '--entrypoint-stdin';
+const positionalStdin = argv[0] === '--positional-stdin';
 let entrypoint;
 try {
-  entrypoint = explicit ? parseEntrypoint(argv) : { command: resolveDefaultCmd(), query: argv[1], args: [] };
+  if (!explicit && !positionalStdin && argv.length > 2) throw new Error('invalid positional input');
+  entrypoint = explicit || positionalStdin
+    ? parseEntrypoint(argv)
+    : { command: argv[0] ?? resolveDefaultCmd(), query: argv[1], args: [] };
   if (!entrypoint.command?.trim()
     || (entrypoint.query !== undefined && !entrypoint.query.trim())
-    || (explicit && entrypoint.args.some((arg) => arg.includes('\0')))) {
+    || [entrypoint.command, entrypoint.query, ...entrypoint.args].some((arg) => arg?.includes('\0'))) {
     throw new Error('invalid entrypoint input');
   }
 } catch {
@@ -63,6 +75,7 @@ try {
 const CMD = entrypoint.command;
 const QUERY = entrypoint.query === undefined ? 'gitea' : entrypoint.query;
 const MAX_OUT_BYTES = 131072;
+const MAX_FRAME_BYTES = 8 * MAX_OUT_BYTES;
 const CALL_TIMEOUT_MS = 90_000;
 const windowsPath = process.platform === 'win32' && (CMD.includes('\\') || /^[a-z]:/i.test(CMD));
 const pathLike = !explicit || CMD.includes('/') || windowsPath || CMD === '.' || CMD === '..';
@@ -73,7 +86,7 @@ if (pathLike && !existsSync(CMD)) {
 }
 
 const spec = (!explicit || pathLike)
-  ? launchSpec(explicit ? resolve(CMD) : CMD, entrypoint.args)
+  ? launchSpec(resolve(CMD), entrypoint.args)
   : { command: CMD, args: entrypoint.args, kind: 'executable' };
 let p;
 try {
@@ -87,10 +100,12 @@ try {
   console.error('spawn error: invalid entrypoint');
   process.exit(2);
 }
-let acc = Buffer.alloc(0);
+const frame = Buffer.alloc(MAX_FRAME_BYTES);
+let frameBytes = 0;
 const stderrDecoder = new StringDecoder('utf8');
 let stderrText = '';
 let spawnError;
+let frameError;
 let closeInfo;
 let activeMethod = '启动';
 let pass = 0;
@@ -121,11 +136,25 @@ p.stderr?.on('data', (chunk) => {
   stderrText = (stderrText + stderrDecoder.write(chunk)).slice(-8192);
 });
 p.stdout.on('data', (chunk) => {
-  acc = Buffer.concat([acc, chunk]);
-  let newline;
-  while ((newline = acc.indexOf(0x0a)) >= 0) {
-    const line = acc.subarray(0, newline).toString('utf8');
-    acc = acc.subarray(newline + 1);
+  if (frameError) return;
+  for (let offset = 0; offset < chunk.length;) {
+    const newline = chunk.indexOf(0x0a, offset);
+    const end = newline < 0 ? chunk.length : newline;
+    if (frameBytes + end - offset > MAX_FRAME_BYTES) {
+      frameError = new Error('MCP stdout frame exceeds byte limit');
+      frameBytes = 0;
+      for (const [id, resolveWaiter] of waiters) {
+        waiters.delete(id);
+        resolveWaiter({ __frameError: frameError });
+      }
+      return;
+    }
+    chunk.copy(frame, frameBytes, offset, end);
+    frameBytes += end - offset;
+    if (newline < 0) return;
+    const line = frame.toString('utf8', 0, frameBytes);
+    frameBytes = 0;
+    offset = newline + 1;
     if (!line.trim()) continue;
     let message;
     try { message = JSON.parse(line); } catch { continue; }
@@ -139,6 +168,7 @@ p.stdout.on('data', (chunk) => {
 
 function call(id, method, params) {
   activeMethod = method;
+  if (frameError) return Promise.reject(frameError);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       waiters.delete(id);
@@ -147,6 +177,7 @@ function call(id, method, params) {
     waiters.set(id, (message) => {
       clearTimeout(timer);
       if (message?.__spawnError) reject(message.__spawnError);
+      else if (message?.__frameError) reject(message.__frameError);
       else if (message?.__closed) reject(new Error(`${method} 子进程提前退出 (code=${message.code}, signal=${message.signal || 'none'})`));
       else resolve(message);
     });
@@ -228,6 +259,8 @@ try {
   const aliasResult = await call(4, 'tools/call', { name: 'search_gitea', arguments: { query: QUERY } });
   const aliasText = aliasResult.result?.content?.[0]?.text ?? '';
   ok(parseHitSummary(aliasResult).ok, '旧别名 search_gitea 仍可透明转发并返回成功（命中统计与标准名同口径）');
+  p.stdin.end();
+  await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 100))]);
 } catch (error) {
   fail += 1;
   if (spawnError) activeMethod = '启动';
@@ -243,6 +276,11 @@ try {
     ]);
     if (!terminated) p.kill('SIGKILL');
   }
+}
+
+if (frameError && fail === 0) {
+  fail += 1;
+  console.error(`  ✗ 探针异常（阶段=${activeMethod}）：${frameError.message}`);
 }
 
 if (closeInfo && (closeInfo.code !== 0 || closeInfo.signal)) {

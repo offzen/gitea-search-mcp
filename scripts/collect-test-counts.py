@@ -45,7 +45,7 @@ E2E_FAIL_SUMMARY = re.compile(r"验收汇总:\s*\d+\s*绿[^/]*/\s*(\d+)\s*红")
 E2E_PASS_LINE = re.compile(r"^\s*✓ \[PASS\]", re.MULTILINE)
 E2E_FAIL_LINE = re.compile(r"^\s*\S+ \[FAIL\]", re.MULTILINE)
 
-MIN_NODE_PASS = 100
+MIN_NODE_PASS = 250 if sys.platform == "win32" else 370
 MIN_E2E_PASS = 31
 
 PYTHON_SUITES = (

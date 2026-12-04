@@ -344,7 +344,7 @@ jobs:
       - name: npm test 并断言 Windows 专属用例没有被静默跳过
         shell: pwsh
         run: |
-          $out = (npm test 2>&1 | Out-String)
+          $out = (npm test -- --test-reporter=tap 2>&1 | Out-String)
           $code = $LASTEXITCODE
           Write-Host $out
           if ($code -ne 0) { throw "npm test 失败: $code" }
@@ -353,6 +353,9 @@ jobs:
           if ($out -match 'W8-8.*# ') { throw "W8-8 在 Windows 上被跳过了 —— 已知限制未被实测固定" }
           if ($out -match 'W8-9.*# ') { throw "W8-9 在 Windows 上被跳过了 —— 尾部反斜杠回归未获验证" }
           if ($out -match 'W7-2.*# ') { throw "W7-2 在 Windows 上被跳过了 —— 锁排他性未获验证" }
+          if ($out -notmatch '(?m)^ok \d+ - explicit probe and doctor preserve literal arguments and keep wrapper output private\s*$') {
+            throw 'Windows PowerShell 5.1 explicit entrypoint test did not pass'
+          }
           Write-Host "✅ Windows 专属用例均已真实执行"
 
   windows-git-bash:

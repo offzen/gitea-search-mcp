@@ -54,4 +54,4 @@ npm run test:hygiene
      git tag -a vX.Y.Z -m "Release vX.Y.Z"
      git push origin vX.Y.Z
      ```
-   - `.github/workflows/release.yml` 会在同一工作流内完成 `preflight → (ci + windows-ci) → release` 闭环，调用官方 `actions/attest-build-provenance@v2` 生成第三方可独立验签的 Sigstore 构建证明，并将制品与 `SHA256SUMS` 挂载至对应的 GitHub Release。已发布的公开 Tag 永久不可移动或删除。
+   - `.github/workflows/release.yml` 会在同一工作流内完成 `preflight → (ci + windows-ci) → release` 闭环，调用官方 `actions/attest-build-provenance@v2` 生成第三方可独立验签的 Sigstore 构建证明，先将制品与 `SHA256SUMS` 上传至对应的草稿 Release。工作流下载全部附件，复算摘要，验证构建证明绑定当前标签、提交和工作流后公开发布。重跑只补传草稿中缺失的附件。若部分草稿附件与本次构建不一致，须核对草稿资产后再重试。已发布的公开 Tag 永久不可移动或删除。
