@@ -361,5 +361,5 @@ test('search_code records accurate post-guardrail returned_count when GITEA_MAX_
   const rec = JSON.parse(fs.readFileSync(auditPath, 'utf8').trim());
   assert.equal(rec.matched_total, 3);
   assert.equal(rec.guardrail_truncated, true);
-  assert.ok(rec.returned_count < 3, `expected returned_count < 3 after capSearchLines drop, got ${rec.returned_count}`);
+  assert.equal(rec.returned_count, 0, 'all oversized rows dropped while header/footer kept must report returned_count=0');
 });

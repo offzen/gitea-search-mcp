@@ -633,7 +633,7 @@ test('parseCodexSession extracts JS-mode exec tools.mcp__gitea_search__* calls a
         type: 'custom_tool_call',
         call_id: 'ex1',
         name: 'exec',
-        input: 'const note = "tools.mcp__gitea_search__search_code({repo:\\"fake\\"})"; await Promise.allSettled([tools.mcp__gitea_search__search_docs({query:"quota"}), tools.mcp__gitea_search__read_file({repo:"zaoz/kb",path:"a.md"})])',
+        input: 'const note = "tools.mcp__gitea_search__search_code({repo:\\"fake\\"})"; await Promise.allSettled([tools.mcp__gitea_search__search_docs({query:"repo: \'other/repo\' sync: true", nested: tools.mcp__gitea_search__read_file({repo:"zaoz/kb",path:"a.md"})})])',
       },
     }),
     JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:00:03Z', payload: { type: 'custom_tool_call_output', call_id: 'ex1', output: 'ok' } }),
@@ -645,7 +645,8 @@ test('parseCodexSession extracts JS-mode exec tools.mcp__gitea_search__* calls a
   assert.equal(rep.sources.codex.by_tool.search_docs, 1);
   assert.equal(rep.sources.codex.by_tool.read_file, 1);
   const parsedSess = parseCodexSession(rollout);
-  assert.equal(parsedSess.calls[0].repo, '', 'next call repo must not bleed into previous call');
+  assert.equal(parsedSess.calls[0].repo, '', 'string-literal and nested-call repo must not bleed into outer search_docs');
+  assert.equal(parsedSess.calls[0].sync, false, 'string-literal sync:true must not mark outer search_docs as sync');
   assert.equal(parsedSess.calls[1].repo, 'zaoz/kb');
   assert.equal(parsedSess.calls[0].elapsedMs, null, 'batch exec must not duplicate elapsedMs across parallel calls');
 });
@@ -658,7 +659,8 @@ test('analyzeSessions separates by_server, excludes list_repositories/isError fr
     JSON.stringify({ schema: 1, ts: '2026-12-01T01:00:00Z', proc_session_id: 's1', client: 'dsh', tool: 'list_repositories', raw_tool: 'list_repositories', hits: 0, resp_bytes: 52, elapsed_ms: 20, is_error: false }),
     JSON.stringify({ schema: 1, ts: '2026-12-01T01:00:05Z', proc_session_id: 's1', client: 'dsh', tool: 'search_docs', raw_tool: 'search_gitorca_hybrid', hits: 0, resp_bytes: 120, elapsed_ms: 30, is_error: true }),
     JSON.stringify({ schema: 1, ts: '2026-12-01T01:00:10Z', proc_session_id: 's1', client: 'dsh', tool: 'search_code', raw_tool: 'search_code', hits: 0, resp_bytes: 200, elapsed_ms: 40, is_error: false }),
-    JSON.stringify({ schema: 1, ts: '2026-12-01T01:05:00Z', proc_session_id: 's1', client: 'dsh', tool: 'read_file', raw_tool: 'read_file', hits: 1, resp_bytes: 3000, elapsed_ms: 15, paginated: true, truncated: false, is_error: false }),
+    // Successful read_file within 90s of the failed search_code must NOT grant search token savings
+    JSON.stringify({ schema: 1, ts: '2026-12-01T01:00:20Z', proc_session_id: 's1', client: 'dsh', tool: 'read_file', raw_tool: 'read_file', hits: 1, resp_bytes: 3000, elapsed_ms: 15, paginated: true, truncated: false, is_error: false }),
   ].join('\n') + '\n');
 
   const parsed = parseAuditLogs([auditFile]);

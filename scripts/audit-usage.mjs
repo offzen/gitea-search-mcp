@@ -158,6 +158,122 @@ function readBalancedParenSlice(src, openParenIdx) {
   return src.slice(openParenIdx + 1);
 }
 
+function skipWsAndComments(src, i) {
+  while (i < src.length) {
+    if (/\s/.test(src[i])) { i += 1; continue; }
+    if (src[i] === '/' && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i + 2);
+      i = nl === -1 ? src.length : nl + 1;
+      continue;
+    }
+    if (src[i] === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end === -1 ? src.length : end + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function parseTopLevelJsObjectArgs(argSlice) {
+  let i = skipWsAndComments(argSlice, 0);
+  if (argSlice[i] !== '{') return { repo: '', sync: undefined };
+  i += 1;
+  let depth = 1;
+  let repo = '';
+  let sync;
+  const readIdentOrStringKey = () => {
+    while (i < argSlice.length) {
+      i = skipWsAndComments(argSlice, i);
+      if (argSlice[i] === ',') { i += 1; continue; }
+      break;
+    }
+    if (i >= argSlice.length || argSlice[i] === '}') return null;
+    if (argSlice[i] === '"' || argSlice[i] === "'") {
+      const q = argSlice[i];
+      i += 1;
+      let s = '';
+      while (i < argSlice.length && argSlice[i] !== q) {
+        if (argSlice[i] === '\\') { i += 1; if (i < argSlice.length) s += argSlice[i]; }
+        else s += argSlice[i];
+        i += 1;
+      }
+      if (argSlice[i] === q) i += 1;
+      return s;
+    }
+    const start = i;
+    while (i < argSlice.length && /[A-Za-z0-9_$]/.test(argSlice[i])) i += 1;
+    return argSlice.slice(start, i);
+  };
+  const readTopLevelValue = () => {
+    i = skipWsAndComments(argSlice, i);
+    if (argSlice[i] === '"' || argSlice[i] === "'") {
+      const q = argSlice[i];
+      i += 1;
+      let s = '';
+      while (i < argSlice.length && argSlice[i] !== q) {
+        if (argSlice[i] === '\\') { i += 1; if (i < argSlice.length) s += argSlice[i]; }
+        else s += argSlice[i];
+        i += 1;
+      }
+      if (argSlice[i] === q) i += 1;
+      return { kind: 'string', value: s };
+    }
+    if (/^true\b/.test(argSlice.slice(i, i + 5))) { i += 4; return { kind: 'bool', value: true }; }
+    if (/^false\b/.test(argSlice.slice(i, i + 6))) { i += 5; return { kind: 'bool', value: false }; }
+    // Skip arbitrary nested expression until top-level ',' or '}'
+    while (i < argSlice.length) {
+      const sk = skipJsNonCode(argSlice, i);
+      if (sk !== -1) { i = sk; continue; }
+      const ch = argSlice[i];
+      if (ch === '{' || ch === '[' || ch === '(') depth += 1;
+      else if (ch === '}' || ch === ']' || ch === ')') {
+        depth -= 1;
+        if (depth <= 0) return { kind: 'other' };
+      } else if (ch === ',' && depth === 1) {
+        return { kind: 'other' };
+      }
+      i += 1;
+    }
+    return { kind: 'other' };
+  };
+
+  while (i < argSlice.length && depth > 0) {
+    const key = readIdentOrStringKey();
+    if (key === null) break;
+    i = skipWsAndComments(argSlice, i);
+    if (argSlice[i] !== ':') {
+      // Shorthand or non-key: skip to next top-level ',' or '}'
+      while (i < argSlice.length && depth > 0) {
+        const sk = skipJsNonCode(argSlice, i);
+        if (sk !== -1) { i = sk; continue; }
+        const ch = argSlice[i];
+        if (ch === '{' || ch === '[' || ch === '(') depth += 1;
+        else if (ch === '}' || ch === ']' || ch === ')') { depth -= 1; if (depth <= 0) break; }
+        else if (ch === ',' && depth === 1) { i += 1; break; }
+        i += 1;
+      }
+      continue;
+    }
+    i += 1; // skip ':'
+    const val = readTopLevelValue();
+    if (key === 'repo' && val.kind === 'string') repo = val.value;
+    if (key === 'sync' && val.kind === 'bool') sync = val.value;
+    while (i < argSlice.length && depth > 0) {
+      const sk = skipJsNonCode(argSlice, i);
+      if (sk !== -1) { i = sk; continue; }
+      const ch = argSlice[i];
+      if (ch === '}') { depth -= 1; i += 1; break; }
+      if (ch === ',') { i += 1; break; }
+      if (ch === '{' || ch === '[' || ch === '(') depth += 1;
+      else if (ch === ']' || ch === ')') depth -= 1;
+      i += 1;
+    }
+  }
+  return { repo, sync };
+}
+
 function extractCodexExecToolCalls(scriptText) {
   if (typeof scriptText !== 'string' || !scriptText) return [];
   const results = [];
@@ -178,14 +294,13 @@ function extractCodexExecToolCalls(scriptText) {
         if (normalized) {
           const openParen = m.index + m[0].length - 1;
           const argSlice = readBalancedParenSlice(scriptText, openParen);
-          const repoMatch = /\brepo\s*:\s*["']([^"']+)["']/.exec(argSlice);
-          const syncMatch = /\bsync\s*:\s*(true|false)/.exec(argSlice);
+          const parsed = parseTopLevelJsObjectArgs(argSlice);
           results.push({
             rawTool,
             tool: normalized,
             server: detectMcpServer(rawTool, ''),
-            args: syncMatch ? { sync: syncMatch[1] === 'true' } : {},
-            repo: repoMatch ? repoMatch[1] : '',
+            args: parsed.sync !== undefined ? { sync: parsed.sync } : {},
+            repo: parsed.repo,
           });
         }
         i = m.index + m[0].length;
@@ -941,6 +1056,7 @@ function clusterEpisodes(calls, episodeGap = 3) {
   return episodes.map((ep) => {
     const toolSet = new Set(ep.calls.map((c) => c.tool));
     const effectiveCalls = ep.calls.filter((c) => !c.isZeroHit && !c.isError);
+    const effectiveSearchCount = ep.calls.filter((c) => isSearchTool(c.tool) && !c.isZeroHit && !c.isError).length;
     let kind = 'E3_direct_read';
     if (toolSet.has('search_docs') || toolSet.has('search_hybrid') || toolSet.has('search_semantic')) {
       kind = 'E1_docs_session';
@@ -954,6 +1070,7 @@ function clusterEpisodes(calls, episodeGap = 3) {
       kind,
       callCount: ep.calls.length,
       effectiveCount: effectiveCalls.length,
+      effectiveSearchCount,
       zeroHitCalls,
       syncCalls,
       distinctRepos: Math.max(1, ep.repos.size),
@@ -997,7 +1114,7 @@ function estimateSavings(sessions, opts = {}) {
   let effectiveSearchEpisodes = 0;
   for (const ep of allEpisodes) {
     episodeCounts[ep.kind] += 1;
-    if (ep.effectiveCount > 0 && (ep.kind === 'E1_docs_session' || ep.kind === 'E2_code_search')) {
+    if (ep.effectiveSearchCount > 0 && (ep.kind === 'E1_docs_session' || ep.kind === 'E2_code_search')) {
       effectiveSearchEpisodes += 1;
     }
   }
