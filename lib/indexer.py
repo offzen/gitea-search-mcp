@@ -1598,7 +1598,7 @@ def _tokenize_fts_query_terms(raw_query, split_hyphens=False):
     return out
 
 
-def build_fts_query(raw_query):
+def _build_fts_query_parts(raw_query):
     """
     将用户输入转化为安全的 FTS5 MATCH 表达式与用于摘要高亮的词项列表：
     1. 过滤掉分词后纯标点/连字符 token（避免 `docker-compose` 变成 `docker AND - AND compose` 抛语法错）；
@@ -1607,7 +1607,7 @@ def build_fts_query(raw_query):
     """
     q = (raw_query or "").strip()
     if not q:
-        return '""', []
+        return ['""'], []
 
     clean_tokens = []
     fts_parts = []
@@ -1618,9 +1618,14 @@ def build_fts_query(raw_query):
 
     if not fts_parts:
         esc = q.replace('"', '""')
-        return f'"{esc}"', [q]
+        return [f'"{esc}"'], [q]
 
-    return ' AND '.join(fts_parts), clean_tokens
+    return fts_parts, clean_tokens
+
+
+def build_fts_query(raw_query):
+    parts, tokens = _build_fts_query_parts(raw_query)
+    return ' AND '.join(parts), tokens
 
 
 def _extract_fts_or_parts(raw_query):
@@ -3008,7 +3013,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
             cursor = conn.cursor()
 
             # 清洗/规范化 query 为 FTS5 合法表达式
-            clean_query, qtok = build_fts_query(raw_query)
+            strict_parts, qtok = _build_fts_query_parts(raw_query)
             cols = {r[1] for r in cursor.execute("PRAGMA table_info(docs_fts)")}
             has_kind = "kind" in cols
             has_mtime = "mtime" in cols
@@ -3036,23 +3041,23 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                   ON fb.repo = docs_fts.repo
                  AND fb.ref = docs_fts.ref
                  AND fb.path = docs_fts.path
-                WHERE docs_fts MATCH ?
             """ % (sel_snip, sel_kind, sel_mtime)
-            params = [clean_query]
+            match_scope = " WHERE docs_fts MATCH ?"
+            params = [' AND '.join(strict_parts)]
             owner_scope = None
             if owners is not None:
                 if isinstance(owners, str):
                     owners = [o.strip() for o in owners.split(",") if o.strip()]
                 owner_scope = sorted({str(o) for o in owners if str(o)})
                 if not owner_scope:
-                    sql += " AND 0"
+                    match_scope += " AND 0"
                 else:
                     # 2.0.3 审计 #1：共享索引库不得返回已移出本宿主 owner 范围的行（owner 前缀精确比较，避免 LIKE 通配）。
                     clauses = []
                     for o in owner_scope:
                         clauses.append("substr(docs_fts.repo, 1, %d) = ?" % (len(o) + 1))
                         params.append(o + "/")
-                    sql += " AND (%s)" % " OR ".join(clauses)
+                    match_scope += " AND (%s)" % " OR ".join(clauses)
             if repo:
                 repo_pats = [_normalize_repo_pattern(p) for p in str(repo).split(",") if _normalize_repo_pattern(p)]
                 if repo_pats:
@@ -3061,16 +3066,17 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         known = [r for r in known if r.partition("/")[0] in owner_scope]
                     matched = sorted(r for r in known if _match_repo_any(r, repo_pats))
                     if matched:
-                        sql += " AND docs_fts.repo IN (%s)" % ",".join("?" * len(matched))
+                        match_scope += " AND docs_fts.repo IN (%s)" % ",".join("?" * len(matched))
                         params.extend(matched)
                     else:
-                        sql += " AND 0"
+                        match_scope += " AND 0"
             if kind:
                 kinds = [k.strip() for k in str(kind).split(',') if k.strip()]
                 if kinds and has_kind:
-                    sql += " AND docs_fts.kind IN (%s)" % ','.join('?' * len(kinds))
+                    match_scope += " AND docs_fts.kind IN (%s)" % ','.join('?' * len(kinds))
                     params.extend(kinds)
 
+            sql += match_scope
             if has_mtime:
                 sql += " ORDER BY is_backup ASC, rank ASC, mtime DESC LIMIT ?"
             else:
@@ -3142,6 +3148,17 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                                 qtok = core_tokens
                                 used_or_fallback = True
                                 or_window_saturated = len(cand_rows) >= or_limit
+
+                term_diagnostic = {}
+                if not rows and len(strict_parts) == 2:
+                    # Reuse the strict predicates and snapshot, without ranking or retrieving documents.
+                    # Positions identify terms without copying potentially sensitive query text to output.
+                    term_sql = "SELECT 1 FROM docs_fts" + match_scope + " LIMIT 1"
+                    term_diagnostic["missing_term_positions"] = [
+                        position
+                        for position, term in enumerate(strict_parts, start=1)
+                        if cursor.execute(term_sql, [term, *params[1:-1]]).fetchone() is None
+                    ]
 
                 results = []
                 seen_blobs = set()
@@ -3260,6 +3277,7 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
         "total_relation": total_relation,
         "match_mode": "partial_or_fallback" if used_or_fallback else "all_terms_and",
         "results": results,
+        **term_diagnostic,
         "perf": {
             "status": judgment["status"],
             "elapsed_ms": tracker.metrics.get("elapsed_ms", 0.0),

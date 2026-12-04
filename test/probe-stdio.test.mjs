@@ -54,3 +54,91 @@ test('Node reports spawn ENOENT via the error event without an unhandled excepti
   assert.match(result.stderr, /spawn error: ENOENT/);
   assert.doesNotMatch(result.stderr, /Unhandled 'error' event/);
 });
+
+test('explicit probe and doctor preserve literal arguments and keep wrapper output private', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'probe entrypoint '));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const args = ['arg with spaces', '', '引号 "literal" & | %'];
+  const canary = 'fixture-wrapper-output-canary';
+  const query = 'fixture docs';
+  const server = makeServer(dir, `
+    import assert from 'node:assert/strict';
+    import { createInterface } from 'node:readline';
+    assert.deepEqual(process.argv.slice(2), ${JSON.stringify(args)});
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) continue;
+      let result;
+      if (method === 'initialize') result = { serverInfo: { name: '${canary}' } };
+      if (method === 'tools/list') result = {
+        tools: ['search_code', 'search_docs', 'list_repositories', 'read_file', 'sync_mirror'].map(name => ({ name })),
+      };
+      if (method === 'tools/call') {
+        assert.equal(params.arguments.query, ${JSON.stringify(query)});
+        result = { content: [{ text: '全库命中 0 条 ${canary}' }] };
+      }
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    }
+  `);
+  const configPath = path.join(dir, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    storage: { mirror_root: dir }, gitea: { owners: ['fixture'] }, vector: { enabled: true },
+  }));
+  const options = {
+    encoding: 'utf8',
+    timeout: 8000,
+    env: {
+      ...process.env,
+      PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+      GITEA_MIRROR_ROOT: dir,
+      GITEA_SEARCH_CONFIG: configPath,
+      GITEA_VECTOR_ENABLED: '1',
+      GITEA_EMBED_QUERY_URL: 'invalid',
+      GITEA_EMBED_API_KEY: canary,
+      GITEA_VECTOR_API_KEY: ' ',
+    },
+  };
+  const encoded = Buffer.from(JSON.stringify([server, query, ...args]), 'utf8').toString('base64');
+  for (const result of [
+    spawnSync(process.execPath, [PROBE, '--entrypoint', server, query, '--', ...args], options),
+    spawnSync(process.execPath, [PROBE, '--entrypoint', path.basename(process.execPath), query, '--', server, ...args], options),
+    spawnSync(process.execPath, [PROBE, '--entrypoint-stdin'], { ...options, input: encoded + '\r\n' }),
+  ]) {
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /7 绿 \/ 0 红/);
+    assert.ok(!(result.stdout + result.stderr).includes(canary));
+  }
+  if (process.platform !== 'win32') {
+    const doctor = spawnSync('bash', [
+      path.join(ROOT, 'scripts', 'doctor-mcp.sh'), '--entrypoint', server, '--query', query,
+      ...args.flatMap((arg) => ['--entrypoint-arg', arg]),
+    ], options);
+    assert.equal(doctor.status, 0, doctor.stderr);
+    assert.match(doctor.stdout, /before wrapper injection/);
+    assert.match(doctor.stdout, /Credentials \(current shell\): GITEA_EMBED_API_KEY=set, GITEA_VECTOR_API_KEY=unset/);
+    assert.ok(!(doctor.stdout + doctor.stderr).includes(canary));
+  }
+});
+
+test('explicit launch fails with status 2 for missing paths and PATH commands', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-missing-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const missing = 'fixture-missing-stdio-345805';
+  for (const [command, diagnostic] of [[path.join(dir, missing), /入口不存在/], [missing, /spawn error: ENOENT/]]) {
+    const result = spawnSync(process.execPath, [PROBE, '--entrypoint', command], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, diagnostic);
+    assert.ok(!result.stderr.includes(command));
+  }
+});
+
+test('explicit entrypoint failure does not forward wrapper stderr', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-wrapper-stderr-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const canary = 'fixture-wrapper-stderr-canary';
+  const server = makeServer(dir, `process.stderr.write('${canary}'); process.exit(23);`);
+  const result = spawnSync(process.execPath, [PROBE, '--entrypoint', server], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /阶段=initialize.*code=23/);
+  assert.ok(!(result.stdout + result.stderr).includes(canary));
+});

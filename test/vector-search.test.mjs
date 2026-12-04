@@ -662,6 +662,13 @@ test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation
     assert.equal(badMode.isError, true);
     assert.match(badMode.content[0].text, /INVALID_MODE/);
 
+    const lexicalEmpty = await client.callTool({
+      name: 'search_docs', arguments: { query: 'OOM absentfixtureword', mode: 'lexical' },
+    });
+    assert.notEqual(lexicalEmpty.isError, true);
+    assert.match(lexicalEmpty.content[0].text, /FTS5：第 2 个分词在当前搜索范围内没有命中/);
+    assert.doesNotMatch(lexicalEmpty.content[0].text, /absentfixtureword/);
+
     // 6. Qdrant outage -> hybrid gracefully degrades to lexical, semantic returns VECTOR_UNAVAILABLE
     state.qdrantMode = 'http_500';
     const deg = await client.callTool({ name: 'search_gitea_hybrid', arguments: { query: 'OOM' } });
@@ -672,6 +679,22 @@ test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation
     const semFail = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
     assert.equal(semFail.isError, true);
     assert.match(semFail.content[0].text, /VECTOR_UNAVAILABLE/);
+
+    state.qdrantMode = 'normal';
+    state.expectedQdrantKey = 'rotated-fixture-key';
+    const authFail = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
+    assert.equal(authFail.isError, true);
+    assert.match(authFail.content[0].text, /VECTOR_UNAVAILABLE.*VECTOR_HTTP_401/);
+    const callsAtTrip = state.qdrantCalls.length;
+    const circuitHybrid = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'hybrid' } });
+    assert.notEqual(circuitHybrid.isError, true);
+    assert.match(circuitHybrid.content[0].text, /VECTOR_DEGRADED.*VECTOR_CIRCUIT_OPEN/);
+    assert.match(circuitHybrid.content[0].text, /docs\/oom\.md/);
+    const circuitSemantic = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic' } });
+    assert.equal(circuitSemantic.isError, true);
+    assert.match(circuitSemantic.content[0].text, /VECTOR_UNAVAILABLE.*VECTOR_CIRCUIT_OPEN/);
+    assert.equal(state.qdrantCalls.length, callsAtTrip);
+    state.expectedQdrantKey = envEnabled.GITEA_VECTOR_API_KEY;
   });
 
   // 7. Disabled vector -> hybrid degrades cleanly, semantic returns VECTOR_DISABLED (without --embed-sync)

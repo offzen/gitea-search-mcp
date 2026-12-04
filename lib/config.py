@@ -864,32 +864,40 @@ def _resolve_gitea_connection(loaded_data, file_source, resolved_mirror_root, er
     }
 
 
-def _parse_policy_pos_int(primary_key, legacy_key, default_val, clamp_max=None):
-    raw = os.environ.get(primary_key)
-    if raw is None or raw == "":
-        raw = os.environ.get(legacy_key) if legacy_key else None
-    if raw is None:
-        return default_val, "default"
-    trimmed = str(raw).strip()
-    if not _ASCII_DIGITS_RE.fullmatch(trimmed):
-        return default_val, "default"
-    num = int(trimmed, 10)
-    if num < 1 or num > _MAX_SAFE_INT:
-        return default_val, "default"
-    return (min(num, clamp_max) if clamp_max is not None else num), "env"
+# Match JavaScript String.trim() rather than Python's broader str.strip().
+_POLICY_NUMERIC_WHITESPACE = (
+    "\t\n\v\f\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 
-def _parse_policy_pos_number(key, default_val):
+def _parse_policy_pos_int(warnings, primary_key, legacy_key, default_val, clamp_max=None):
+    used_key = primary_key if os.environ.get(primary_key) else legacy_key
+    raw = os.environ.get(used_key) if used_key else None
+    if not raw:
+        return default_val, "default"
+    trimmed = raw.strip(_POLICY_NUMERIC_WHITESPACE)
+    digits = trimmed.lstrip("0")
+    # Bound conversion before int() to avoid Python's digit limit on huge env values.
+    if _ASCII_DIGITS_RE.fullmatch(trimmed) and 0 < len(digits) <= len(str(_MAX_SAFE_INT)):
+        num = int(digits, 10)
+        if num <= _MAX_SAFE_INT:
+            return (min(num, clamp_max) if clamp_max is not None else num), "env"
+    warnings.append(f"invalid env {used_key}: expected positive integer; falling back to default")
+    return default_val, "default"
+
+
+def _parse_policy_pos_number(warnings, key, default_val):
     raw = os.environ.get(key)
-    if raw is None:
+    if not raw:
         return default_val, "default"
-    trimmed = str(raw).strip()
-    if not _POS_NUM_RE.fullmatch(trimmed):
-        return default_val, "default"
-    num = float(trimmed)
-    if not math.isfinite(num) or num <= 0 or num > _MAX_SAFE_INT:
-        return default_val, "default"
-    return (int(num) if num.is_integer() else num), "env"
+    trimmed = raw.strip(_POLICY_NUMERIC_WHITESPACE)
+    if _POS_NUM_RE.fullmatch(trimmed):
+        num = float(trimmed)
+        if 0 < num <= _MAX_SAFE_INT:
+            return (int(num) if num.is_integer() else num), "env"
+    warnings.append(f"invalid env {key}: expected positive number; falling back to default")
+    return default_val, "default"
 
 
 def _parse_policy_opt_out_bool(key):
@@ -965,7 +973,7 @@ def _resolve_effective_session_paths():
     return (extra if replace_defaults else [*_DEFAULT_SESSION_PATHS, *extra]), "env"
 
 
-def _resolve_runtime_policy():
+def _resolve_runtime_policy(warnings):
     sources = {}
     redact_secrets, s_redact = _parse_policy_opt_out_bool("GITEA_REDACT_SECRETS")
     sources["redact_secrets"] = s_redact
@@ -974,23 +982,23 @@ def _resolve_runtime_policy():
     compact_tool_desc, s_compact = _parse_policy_opt_in_bool("GITEA_COMPACT_TOOL_DESC")
     sources["compact_tool_desc"] = s_compact
 
-    max_results, s_max_res = _parse_policy_pos_int("GITEA_MAX_RESULTS", "GITQ_MAX_RESULTS", 200, 1000)
+    max_results, s_max_res = _parse_policy_pos_int(warnings, "GITEA_MAX_RESULTS", "GITQ_MAX_RESULTS", 200, 1000)
     sources["max_results"] = s_max_res
-    max_search_bytes, s_max_search = _parse_policy_pos_int("GITEA_MAX_SEARCH_BYTES", "GITQ_MAX_SEARCH_BYTES", 131072)
+    max_search_bytes, s_max_search = _parse_policy_pos_int(warnings, "GITEA_MAX_SEARCH_BYTES", "GITQ_MAX_SEARCH_BYTES", 131072)
     sources["max_search_bytes"] = s_max_search
-    max_line_bytes, s_max_line = _parse_policy_pos_int("GITEA_MAX_LINE_BYTES", "GITQ_MAX_LINE_BYTES", 2000)
+    max_line_bytes, s_max_line = _parse_policy_pos_int(warnings, "GITEA_MAX_LINE_BYTES", "GITQ_MAX_LINE_BYTES", 2000)
     sources["max_line_bytes"] = s_max_line
-    max_read_bytes, s_max_read = _parse_policy_pos_int("GITEA_MAX_READ_BYTES", "GITQ_MAX_READ_BYTES", 60000)
+    max_read_bytes, s_max_read = _parse_policy_pos_int(warnings, "GITEA_MAX_READ_BYTES", "GITQ_MAX_READ_BYTES", 60000)
     sources["max_read_bytes"] = s_max_read
-    read_default_lines, s_read_lines = _parse_policy_pos_int("GITEA_READ_DEFAULT_LINES", "GITQ_READ_DEFAULT_LINES", 400)
+    read_default_lines, s_read_lines = _parse_policy_pos_int(warnings, "GITEA_READ_DEFAULT_LINES", "GITQ_READ_DEFAULT_LINES", 400)
     sources["read_default_lines"] = s_read_lines
-    max_blob_bytes, s_max_blob = _parse_policy_pos_int("GITEA_MAX_BLOB_BYTES", None, 33554432)
+    max_blob_bytes, s_max_blob = _parse_policy_pos_int(warnings, "GITEA_MAX_BLOB_BYTES", None, 33554432)
     sources["max_blob_bytes"] = s_max_blob
-    max_child_output_bytes, s_max_child = _parse_policy_pos_int("GITEA_MAX_CHILD_OUTPUT_BYTES", None, 67108864)
+    max_child_output_bytes, s_max_child = _parse_policy_pos_int(warnings, "GITEA_MAX_CHILD_OUTPUT_BYTES", None, 67108864)
     sources["max_child_output_bytes"] = s_max_child
-    max_concurrency, s_max_conc = _parse_policy_pos_int("GITEA_MAX_CONCURRENCY", None, 4, 64)
+    max_concurrency, s_max_conc = _parse_policy_pos_int(warnings, "GITEA_MAX_CONCURRENCY", None, 4, 64)
     sources["max_concurrency"] = s_max_conc
-    sync_timeout_sec, s_sync_timeout = _parse_policy_pos_number("GITEA_SYNC_TIMEOUT", 900)
+    sync_timeout_sec, s_sync_timeout = _parse_policy_pos_number(warnings, "GITEA_SYNC_TIMEOUT", 900)
     sources["sync_timeout_sec"] = s_sync_timeout
 
     index_exts, s_index_exts = _resolve_effective_index_exts(block_sensitive_paths)
@@ -1092,7 +1100,7 @@ def resolve_config(cli_root=None, cli_owners=None, config_path=None, project_dir
     abs_mirror_root = os.path.abspath(os.path.expanduser(str(root)))
     gitea_conn = _resolve_gitea_connection(cfg, file_source, abs_mirror_root, errors)
     vector = _resolve_vector_config(cfg, file_source, errors)
-    runtime_policy = _resolve_runtime_policy()
+    runtime_policy = _resolve_runtime_policy(warnings)
 
     return {
         "mirror_root": abs_mirror_root,

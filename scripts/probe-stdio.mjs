@@ -6,9 +6,9 @@
  * 退出码：0=断言通过；1=协议/断言失败；2=用法或进程启动错误。
  */
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { launchSpec } from './launch-spec.mjs';
@@ -27,18 +27,62 @@ function resolveDefaultCmd() {
   return process.argv[2] || cands[0];
 }
 
-const CMD = resolveDefaultCmd();
-const QUERY = process.argv[3] || 'gitea';
-const MAX_OUT_BYTES = 131072;
-const CALL_TIMEOUT_MS = 90_000;
+function parseEntrypoint(argv) {
+  if (argv[0] === '--entrypoint-stdin') {
+    // Windows PowerShell 5.1 native argv can strip quotes and empty strings.
+    if (argv.length !== 1) throw new Error('invalid entrypoint input');
+    const values = JSON.parse(Buffer.from(readFileSync(0, 'utf8').trim(), 'base64').toString('utf8'));
+    if (!Array.isArray(values) || values.length < 2 || values.some((value) => typeof value !== 'string')) {
+      throw new Error('invalid entrypoint input');
+    }
+    const [command, query, ...args] = values;
+    return { command, query, args };
+  }
+  const [, command, ...rest] = argv;
+  const separator = rest.indexOf('--');
+  const query = separator < 0 ? rest : rest.slice(0, separator);
+  if (query.length > 1) throw new Error('invalid entrypoint input');
+  return { command, query: query[0], args: separator < 0 ? [] : rest.slice(separator + 1) };
+}
 
-if (!existsSync(CMD)) {
-  console.error(`入口不存在：${CMD}`);
+const argv = process.argv.slice(2);
+const explicit = argv[0] === '--entrypoint' || argv[0] === '--entrypoint-stdin';
+let entrypoint;
+try {
+  entrypoint = explicit ? parseEntrypoint(argv) : { command: resolveDefaultCmd(), query: argv[1], args: [] };
+  if (!entrypoint.command?.trim() || (explicit && entrypoint.args.some((arg) => arg.includes('\0')))) {
+    throw new Error('invalid entrypoint input');
+  }
+} catch {
+  console.error('Usage: probe-stdio.mjs [CMD] [QUERY] | --entrypoint CMD [QUERY] [-- ARGS...]');
   process.exit(2);
 }
 
-const spec = launchSpec(CMD);
-const p = spawn(spec.command, spec.args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env }, windowsHide: true });
+const CMD = entrypoint.command;
+const QUERY = entrypoint.query || 'gitea';
+const MAX_OUT_BYTES = 131072;
+const CALL_TIMEOUT_MS = 90_000;
+const pathLike = !explicit || /[\\/]/.test(CMD) || /^(\.\.?$|[a-z]:)/i.test(CMD)
+  || ['.js', '.mjs', '.cjs'].includes(extname(CMD).toLowerCase());
+
+if (pathLike && !existsSync(CMD)) {
+  console.error(explicit ? '入口不存在：指定的入口路径' : `入口不存在：${CMD}`);
+  process.exit(2);
+}
+
+const spec = launchSpec(explicit && pathLike ? resolve(CMD) : CMD, entrypoint.args);
+let p;
+try {
+  p = spawn(spec.command, spec.args, {
+    stdio: ['pipe', 'pipe', explicit ? 'ignore' : 'pipe'],
+    env: { ...process.env },
+    shell: false,
+    windowsHide: true,
+  });
+} catch {
+  console.error('spawn error: invalid entrypoint');
+  process.exit(2);
+}
 let acc = Buffer.alloc(0);
 const stderrDecoder = new StringDecoder('utf8');
 let stderrText = '';
@@ -69,7 +113,7 @@ p.on('error', (error) => {
     resolve({ __spawnError: error });
   }
 });
-p.stderr.on('data', (chunk) => {
+p.stderr?.on('data', (chunk) => {
   stderrText = (stderrText + stderrDecoder.write(chunk)).slice(-8192);
 });
 p.stdout.on('data', (chunk) => {
@@ -145,15 +189,16 @@ const ok = (condition, message) => {
 
 try {
   await started;
-  console.log(`探针目标：${CMD}`);
-  console.log(`cwd=${process.cwd()}  mirror=${process.env.GITEA_MIRROR_ROOT || process.env.GITEA_MIRROR_PATH || process.env.GITQ_MIRROR_ROOT || '(未设)'}\n`);
+  console.log(explicit ? '探针目标：操作员指定的入口' : `探针目标：${CMD}`);
+  if (!explicit) console.log(`cwd=${process.cwd()}  mirror=${process.env.GITEA_MIRROR_ROOT || process.env.GITEA_MIRROR_PATH || process.env.GITQ_MIRROR_ROOT || '(未设)'}\n`);
 
   const init = await call(1, 'initialize', {
     protocolVersion: '2024-11-05',
     capabilities: {},
     clientInfo: { name: 'probe-stdio', version: '1.0.0' },
   });
-  ok(!!init.result, `initialize 有响应（server=${init.result?.serverInfo?.name ?? '?'} v${init.result?.serverInfo?.version ?? '?'}）`);
+  const serverLabel = explicit ? '' : `（server=${init.result?.serverInfo?.name ?? '?'} v${init.result?.serverInfo?.version ?? '?'}）`;
+  ok(!!init.result, `initialize 有响应${serverLabel}`);
   p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
   const list = await call(2, 'tools/list');
@@ -161,7 +206,7 @@ try {
   const expectedNames = ['list_repositories', 'read_file', 'search_code', 'search_docs', 'sync_mirror'];
   ok(
     JSON.stringify(names) === JSON.stringify(expectedNames),
-    `tools/list 仅暴露 5 个中性工具名：${names.join(', ') || '(空)'}`,
+    `tools/list 仅暴露 5 个中性工具名${explicit ? '' : `：${names.join(', ') || '(空)'}`}`,
   );
 
   const result = await call(3, 'tools/call', { name: 'search_code', arguments: { query: QUERY } });
@@ -169,7 +214,7 @@ try {
   const bytes = Buffer.byteLength(text, 'utf8');
   const replacements = (text.match(/\uFFFD/g) ?? []).length;
   const firstLine = text.split('\n')[0] ?? '';
-  console.log(`      查询 "${QUERY}" ⇒ ${bytes}B / ${text.split('\n').length} 行；首行：${firstLine.slice(0, 120)}`);
+  if (!explicit) console.log(`      查询 "${QUERY}" ⇒ ${bytes}B / ${text.split('\n').length} 行；首行：${firstLine.slice(0, 120)}`);
   ok(text.length > 0 && !result.result?.isError, 'search_code 返回了有效内容');
   const hit = parseHitSummary(result);
   ok(hit.ok, '首行是「命中 N 条 / ≥ N 条」统计（走的是真实检索路径，不是空壳）');
@@ -182,8 +227,8 @@ try {
 } catch (error) {
   fail += 1;
   if (spawnError) activeMethod = '启动';
-  console.error(`  ✗ 探针异常（阶段=${activeMethod}）：${error.message}`);
-  if (spawnError) console.error(`      spawn error: ${spawnError.code || ''} ${spawnError.message}`);
+  console.error(`  ✗ 探针异常（阶段=${activeMethod}）：${spawnError && explicit ? '无法启动指定的入口' : error.message}`);
+  if (spawnError) console.error(`      spawn error: ${spawnError.code || ''}${explicit ? '' : ` ${spawnError.message}`}`);
   if (stderrText) console.error(`      子进程 stderr（尾部最多 8KB）：\n${stderrText}`);
 } finally {
   if (p.exitCode === null && p.signalCode === null) {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -479,4 +479,55 @@ test('v2.0 legacy GITQ_* env vars work as fallback with one-time stderr warning;
   const o = bothSides(t, {}, overrideEnv);
   assert.equal(o.mirror_root, newMirror);
   assert.deepEqual(o.owners, ['new-org']);
+});
+
+test('invalid runtime-policy numbers warn without echoing values and preserve source parity', { skip: !HAVE_PY }, (t) => {
+  const home = mkdtempSync(path.join(tmpdir(), 'gts-policy-warnings-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const configPath = path.join(home, 'config.json');
+  writeFileSync(configPath, JSON.stringify({
+    storage: { mirror_root: path.join(home, 'mirror') }, gitea: { owners: ['fixture'] },
+  }));
+  const canary = 'invalid-policy-value-canary';
+  const env = isolatedEnv(home, {
+    GITEA_MAX_RESULTS: '1e2',
+    GITQ_MAX_RESULTS: '42',
+    GITEA_MAX_SEARCH_BYTES: '',
+    GITQ_MAX_SEARCH_BYTES: canary,
+    GITEA_MAX_LINE_BYTES: ' \t ',
+    GITQ_MAX_LINE_BYTES: '12',
+    GITEA_MAX_READ_BYTES: '0',
+    GITEA_READ_DEFAULT_LINES: '-1',
+    GITEA_MAX_BLOB_BYTES: '9'.repeat(5000),
+    GITEA_MAX_CHILD_OUTPUT_BYTES: '\ufeff32\u00a0',
+    GITEA_MAX_CONCURRENCY: '\u00854',
+    GITEA_SYNC_TIMEOUT: canary,
+  });
+  const expected = [
+    'GITEA_MAX_RESULTS', 'GITQ_MAX_SEARCH_BYTES', 'GITEA_MAX_LINE_BYTES',
+    'GITEA_MAX_READ_BYTES', 'GITEA_READ_DEFAULT_LINES', 'GITEA_MAX_BLOB_BYTES', 'GITEA_MAX_CONCURRENCY',
+  ].map((key) => `invalid env ${key}: expected positive integer; falling back to default`);
+  expected.push('invalid env GITEA_SYNC_TIMEOUT: expected positive number; falling back to default');
+  const js = jsSide({ configPath }, env);
+  const gts = spawnSync(PY, [path.join(ROOT, 'bin', 'gts'), '--config', configPath, '--show-effective-config'], {
+    env, encoding: 'utf8',
+  });
+  assert.equal(gts.status, 0, gts.stderr);
+  const py = JSON.parse(gts.stdout);
+  assert.deepEqual(js.runtime_policy, py.runtime_policy);
+  assert.deepEqual(js.warnings, expected);
+  assert.deepEqual(py.warnings, expected);
+  assert.equal(js.runtime_policy.sources.max_results, 'default');
+  assert.equal(js.runtime_policy.max_results, 200);
+  assert.equal(js.runtime_policy.max_child_output_bytes, 32);
+  assert.deepEqual(gts.stderr.split(/\r?\n/).filter((line) => line.startsWith('CONFIG_WARNING:')),
+    expected.map((warning) => `CONFIG_WARNING: ${warning}`));
+  assert.ok(!gts.stdout.includes(canary) && !gts.stderr.includes(canary));
+
+  const empty = { ...env, GITEA_MAX_RESULTS: '', GITQ_MAX_SEARCH_BYTES: '', GITEA_SYNC_TIMEOUT: '' };
+  const clean = jsSide({ configPath }, empty);
+  assert.deepEqual(clean.warnings, expected.slice(2, -1));
+  assert.equal(clean.runtime_policy.max_results, 42);
+  assert.equal(clean.runtime_policy.sources.max_results, 'env');
+  assert.deepEqual(clean.warnings, pySide({ configPath }, empty).warnings);
 });

@@ -4,19 +4,28 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 usage() {
   cat <<'EOF'
 Usage: bash scripts/doctor-mcp.sh [--verify] [--query WORD]
-Checks the standalone MCP stdio server and performs a read-only SQLite FTS5 user_version check;
+       [--entrypoint CMD [--entrypoint-arg ARG]...]
+Checks the standalone or operator-specified MCP stdio entrypoint and performs a read-only SQLite FTS5 user_version check;
 it never modifies config or rebuilds indexes, and cannot inspect the host's registered tools.
 EOF
 }
 QUERY=gitea
+ENTRYPOINT=''
+ENTRYPOINT_ARGS=()
 while (($#)); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --verify) shift ;;
     --query) (($# >= 2)) || { echo '--query requires a value' >&2; exit 2; }; QUERY="$2"; shift 2 ;;
+    --entrypoint) [[ ${2:-} ]] || { echo '--entrypoint requires a command or path' >&2; exit 2; }; ENTRYPOINT="$2"; shift 2 ;;
+    --entrypoint-arg) (($# >= 2)) || { echo '--entrypoint-arg requires a value' >&2; exit 2; }; ENTRYPOINT_ARGS+=("$2"); shift 2 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
+if [[ -z "$ENTRYPOINT" && -n "${ENTRYPOINT_ARGS[0]+x}" ]]; then
+  echo '--entrypoint-arg requires --entrypoint' >&2
+  exit 2
+fi
 HAS_EXPLICIT_CLI=0
 if [[ -n "${GITEA_SEARCH_CLI:-${GTS_BIN:-${GITQ_BIN:-}}}" ]]; then HAS_EXPLICIT_CLI=1; fi
 HAS_EXPLICIT_VENV=0
@@ -66,7 +75,11 @@ fi
 printf 'MCP bare tool names:\n  search_code\n  search_docs\n  read_file\n  list_repositories\n  sync_mirror\n'
 printf 'Legacy tool aliases accepted on tools/call: search_gitea*, search_gitorca*\n'
 printf 'Host naming examples (not guaranteed): mcp__gitea-search__search_code\n'
-printf 'Checking standalone server; this does not verify host registration.\n'
+if [[ -n "$ENTRYPOINT" ]]; then
+  printf 'Checking operator-specified entrypoint; local config and credential checks use the current shell environment, before wrapper injection.\n'
+else
+  printf 'Checking standalone server; this does not verify host registration.\n'
+fi
 
 # Read-only SQLite FTS5 index PRAGMA user_version precheck (never mutates files).
 MIRROR_ROOT_CHECK="${GITEA_MIRROR_ROOT:-${GITEA_MIRROR_PATH:-${GITQ_MIRROR_ROOT:-}}}"
@@ -208,7 +221,11 @@ else
   printf 'SQLite FTS5 index check: no local index found (read-only check skipped).\n'
 fi
 
-node "$ROOT_DIR/scripts/probe-stdio.mjs" "$ROOT_DIR/bin/mcp-server" "$QUERY"
+if [[ -n "$ENTRYPOINT" ]]; then
+  node "$ROOT_DIR/scripts/probe-stdio.mjs" --entrypoint "$ENTRYPOINT" "$QUERY" -- ${ENTRYPOINT_ARGS[@]+"${ENTRYPOINT_ARGS[@]}"}
+else
+  node "$ROOT_DIR/scripts/probe-stdio.mjs" "$ROOT_DIR/bin/mcp-server" "$QUERY"
+fi
 
 # Read-only vector health probe when vector.enabled=true (zero output when disabled; secrets read only from os.environ).
 python3 - "$ROOT_DIR/lib" <<'PY'
@@ -226,6 +243,10 @@ vec = cfg.get("vector") or {}
 if not vec.get("enabled"):
     sys.exit(0)
 print("Vector query adapter (opt-in) read-only health check:")
+ekey = (os.environ.get('GITEA_EMBED_API_KEY') or '').strip()
+skey = (os.environ.get('GITEA_VECTOR_API_KEY') or '').strip()
+print(f"  Credentials (current shell): GITEA_EMBED_API_KEY={'set' if ekey else 'unset'}, "
+      f"GITEA_VECTOR_API_KEY={'set' if skey else 'unset'}")
 if not cfg.get("valid"):
     print("  WARN: config invalid: " + "; ".join(cfg.get("errors") or []))
     sys.exit(0)
@@ -244,7 +265,6 @@ store = vec["store"]
 ping_vec = None
 try:
     headers = {"Content-Type": "application/json"}
-    ekey = (os.environ.get("GITEA_EMBED_API_KEY") or "").strip()
     if any(ch in ekey for ch in ("\r", "\n", "\x00")):
         print(f"  WARN: Embedding ({emb['provider']}) probe failed: invalid GITEA_EMBED_API_KEY header characters")
     else:
@@ -262,7 +282,6 @@ try:
 except Exception as exc:
     print(f"  WARN: Embedding ({emb['provider']}) probe failed: {_safe_err(exc)}")
 try:
-    skey = (os.environ.get("GITEA_VECTOR_API_KEY") or "").strip()
     if any(ch in skey for ch in ("\r", "\n", "\x00")):
         print(f"  WARN: VectorStore ({store.get('provider')}) probe failed: invalid GITEA_VECTOR_API_KEY header characters")
     elif store.get("provider") == "http":

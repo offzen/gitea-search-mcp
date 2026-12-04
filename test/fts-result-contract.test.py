@@ -21,12 +21,12 @@ class FtsResultContractTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
-    def insert_doc(self, repo, path, body, blob_sha, *, mtime=1700000000):
+    def insert_doc(self, repo, path, body, blob_sha, *, mtime=1700000000, kind="doc"):
         with self.conn:
             cur = self.conn.execute(
                 "INSERT INTO docs_fts(repo, ref, path, title, body, kind, mtime, body_raw) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (repo, "main", path, path, body, "doc", mtime, body),
+                (repo, "main", path, path, body, kind, mtime, body),
             )
             self.conn.execute(
                 "INSERT INTO doc_rowid(repo, ref, path, rowid) VALUES (?, ?, ?, ?)",
@@ -36,6 +36,33 @@ class FtsResultContractTest(unittest.TestCase):
                 "INSERT INTO file_blobs(repo, ref, path, blob_sha, updated_at) VALUES (?, ?, ?, ?, ?)",
                 (repo, "main", path, blob_sha, mtime),
             )
+
+    def test_two_term_diagnostics_reuse_strict_scope_and_keep_zero_hits(self):
+        self.insert_doc("team/a", "a.md", "circuit configuration", "one")
+        self.insert_doc("team/a", "b.md", "timeout", "two", kind="config")
+        self.insert_doc("team/b", "c.md", "timeout", "three")
+        self.insert_doc("other/a", "d.md", "circuit timeout", "four")
+        self.conn.close()
+
+        cases = [
+            ("circu* timeout", {"owners": ["team"]}, []),
+            ("circu* timeout", {"owners": ["team"], "repo": "a", "kind": "doc"}, [2]),
+            ("circuit absentword", {"owners": ["team"], "repo": "b"}, [1, 2]),
+            ("circuit absentword", {"owners": []}, [1, 2]),
+            ("absentword timeout", {"owners": ["team"]}, [1]),
+        ]
+        for query, scope, missing in cases:
+            with self.subTest(query=query, scope=scope):
+                result = indexer.search_fts(self.root, query, **scope)
+                self.assertEqual(result["results"], [])
+                self.assertEqual(result["match_mode"], "all_terms_and")
+                self.assertEqual(result["missing_term_positions"], missing)
+
+        matching = indexer.search_fts(self.root, "circuit timeout")
+        self.assertEqual(matching["total"], 1)
+        self.assertNotIn("missing_term_positions", matching)
+        one_term = indexer.search_fts(self.root, "absentword")
+        self.assertNotIn("missing_term_positions", one_term)
 
     def test_c6_identical_blob_remains_visible_in_each_repository(self):
         body = "CrossRepoDuplicateSentinel shared runbook"
