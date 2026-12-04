@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.6] - 2026-12-04
+
+### Fixed
+- **`search_code` unmatched-repo pass-through, `Did you mean` suggestions & zero-hit hints**: `bin/gts` now computes up to 3 bounded Levenshtein `repo_suggestions` (at most 5 literal filters, length `<= 128`, up to 2,000 repositories, edit distance `<= 16`, total DP cell budget `<= 250,000`) while reusing the single mirror inventory scan; `lib/server.mjs` surfaces sanitized `j.note` and valid `owner/repo` suggestions without echoing raw unmatched filter inputs, and adds concise `branch`/rewrite guidance on healthy literal zero-hit `content` queries.
+- **Structured non-leaking vector adapter errors (`lib/vector-errors.mjs`)**: `lib/vector-embed.mjs` and `lib/vector-store.mjs` now preserve sanitized `stage`, `code` (`EMBED_*` / `VECTOR_*`), HTTP `status`, and allowlisted runtime `networkCode` without leaking upstream URLs, headers, or bodies; malformed JSON responses raise `VECTOR_BAD_JSON` and malformed Qdrant grouped/supplemental payloads raise `VECTOR_BAD_RESPONSE`.
+- **`search_docs` zero-hit branch guidance & audit telemetry accuracy**: `search_docs` empty-result hints in `lib/server.mjs` and `docs/USAGE.md` now reference `search_code(branch=...)` and `read_file(ref=...)`; `lib/audit.mjs` / `lib/server.mjs` track post-guardrail `returned_count`, scope `token_estimate` to effective search episodes (`hits > 0`), fix Codex `exec` top-level JS object parsing and server attribution, and `scripts/audit-usage.mjs` tracks `zero_returned_with_hits_calls` separately from `zero_hit_calls` while excluding error calls from `search_zero_hit_rate_pct`.
+- **CPU-time linearity test stability**: `test/v203-postfix-audit.test.mjs` now asserts warmed `time.process_time()` `1x`/`4x` scaling ratios (`floor_ms`: `16` on `win32`, `2` on POSIX) for the Python redaction N1 test instead of wall-clock thresholds.
+
 ## [2.0.5] - 2026-11-29
 
 ### Added
