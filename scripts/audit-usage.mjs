@@ -97,6 +97,48 @@ function unwrapJsonValue(val) {
   return val;
 }
 
+const SEARCH_TOOLS = new Set([
+  'search_code',
+  'search_docs',
+  'search_hybrid',
+  'search_semantic',
+  'search_workspace_code',
+]);
+
+function isSearchTool(tool) {
+  return SEARCH_TOOLS.has(tool);
+}
+
+function detectMcpServer(rawName, serverHint = '') {
+  const hint = String(serverHint || '').toLowerCase();
+  const raw = String(rawName || '').toLowerCase();
+  if (/gitorca/.test(hint) || /gitorca/.test(raw)) return 'gitorca_search';
+  return 'gitea_search';
+}
+
+function extractCodexExecToolCalls(scriptText) {
+  if (typeof scriptText !== 'string' || !scriptText) return [];
+  const results = [];
+  const re = /\btools\.(mcp__(?:gitea|gitorca)[-_]?search__([a-z0-9_]+))\s*\(/gi;
+  let m;
+  while ((m = re.exec(scriptText)) !== null) {
+    const rawTool = m[1];
+    const normalized = normalizeToolName(rawTool, '');
+    if (!normalized) continue;
+    const tail = scriptText.slice(m.index + m[0].length, m.index + m[0].length + 400);
+    const repoMatch = /\brepo\s*:\s*["']([^"']+)["']/.exec(tail);
+    const syncMatch = /\bsync\s*:\s*(true|false)/.exec(tail);
+    results.push({
+      rawTool,
+      tool: normalized,
+      server: detectMcpServer(rawTool, ''),
+      args: syncMatch ? { sync: syncMatch[1] === 'true' } : {},
+      repo: repoMatch ? repoMatch[1] : '',
+    });
+  }
+  return results;
+}
+
 function normalizeToolName(rawName, serverHint = '') {
   const s = String(rawName || '').trim();
   if (!s) return null;
@@ -348,9 +390,14 @@ function parseAuditLogs(pathsOrDirs, sinceMs = null) {
       sess.totalTools += 1;
       const argsMeta = rec.args_meta || {};
       const tool = normalizeToolName(rec.tool || rec.raw_tool, 'gitea-search') || rec.tool || 'unknown';
+      const isError = Boolean(rec.is_error);
+      const guardrailTruncated = rec.guardrail_truncated !== undefined
+        ? Boolean(rec.guardrail_truncated)
+        : (tool !== 'read_file' && Boolean(rec.truncated));
       sess.calls.push({
         tool,
         rawTool: rec.raw_tool || rec.tool || 'unknown',
+        server: detectMcpServer(rec.raw_tool || rec.tool, rec.client),
         turn: null,
         toolIndexInTurn: null,
         toolIndexInSession: sess.totalTools,
@@ -363,8 +410,10 @@ function parseAuditLogs(pathsOrDirs, sinceMs = null) {
         vectorMs: typeof rec.vector_ms === 'number' ? rec.vector_ms : null,
         hits: typeof rec.hits === 'number' ? rec.hits : null,
         isZeroHit: tool !== 'read_file' && tool !== 'sync_mirror' && rec.hits === 0,
-        isError: Boolean(rec.is_error),
-        truncated: Boolean(rec.truncated),
+        isError,
+        truncated: guardrailTruncated,
+        paginated: Boolean(rec.paginated),
+        respBytes: typeof rec.resp_bytes === 'number' && Number.isFinite(rec.resp_bytes) ? rec.resp_bytes : null,
         sync: isSyncCall(tool, rec.args, argsMeta, toolOutputText(rec.output ?? rec.content)),
         repo: argsMeta.repo || '',
       });
@@ -452,6 +501,7 @@ function parseT3Transcript(filePath, sinceMs = null) {
 
       let normalized = null;
       let rawTool = name;
+      let serverName = 'gitea_search';
       let innerArgs = args;
       if (name === 'call_mcp_tool') {
         const srv = String(unwrapJsonValue(args.ServerName ?? args.serverName ?? '') || '');
@@ -459,11 +509,13 @@ function parseT3Transcript(filePath, sinceMs = null) {
         if (/gitea[-_]?search|gitorca[-_]?search/i.test(srv)) {
           normalized = normalizeToolName(tn, srv) || tn;
           rawTool = `${srv}:${tn}`;
+          serverName = detectMcpServer(tn, srv);
           const parsedInner = unwrapJsonValue(args.Arguments ?? args.arguments ?? {});
           innerArgs = parsedInner && typeof parsedInner === 'object' ? parsedInner : {};
         }
       } else {
         normalized = normalizeToolName(name, '');
+        if (normalized) serverName = detectMcpServer(name, '');
       }
 
       if (normalized) {
@@ -486,6 +538,7 @@ function parseT3Transcript(filePath, sinceMs = null) {
         calls.push({
           tool: normalized,
           rawTool,
+          server: serverName,
           turn: Math.max(1, userTurn),
           toolIndexInTurn: toolInTurn,
           toolIndexInSession: toolInSession,
@@ -578,6 +631,7 @@ function parseDshSession(filePath, sinceMs = null, opts = {}) {
         const rec = {
           tool: normalized,
           rawTool: rawName,
+          server: detectMcpServer(rawName, ''),
           turn: Math.max(1, turn),
           toolIndexInTurn: toolInTurn,
           toolIndexInSession: toolInSession,
@@ -683,6 +737,7 @@ function parseCodexSession(filePath, sinceMs = null) {
       }
       prevEventTs = tsMs;
       const rawName = String(payload.name || '');
+      const callId = String(payload.call_id || payload.id || '');
       const normalized = normalizeToolName(rawName, '');
       if (normalized) {
         let args = payload.arguments ?? payload.input ?? {};
@@ -693,11 +748,11 @@ function parseCodexSession(filePath, sinceMs = null) {
             args = {};
           }
         }
-        const callId = String(payload.call_id || payload.id || '');
         const argsMeta = payload.args_meta ?? args?.args_meta ?? {};
         const rec = {
           tool: normalized,
           rawTool: rawName,
+          server: detectMcpServer(rawName, ''),
           turn: Math.max(1, userTurn),
           toolIndexInTurn: toolInTurn,
           toolIndexInSession: toolInSession,
@@ -712,7 +767,39 @@ function parseCodexSession(filePath, sinceMs = null) {
           repo: typeof args?.repo === 'string' ? args.repo : '',
         };
         calls.push(rec);
-        if (callId) pending.set(callId, { rec, startMs: tsMs, args, argsMeta });
+        if (callId) pending.set(callId, [{ rec, startMs: tsMs, args, argsMeta }]);
+      } else if (payload.type === 'custom_tool_call' && rawName === 'exec') {
+        const embedded = extractCodexExecToolCalls(payload.input);
+        if (embedded.length > 0) {
+          const items = [];
+          for (let idx = 0; idx < embedded.length; idx += 1) {
+            const item = embedded[idx];
+            if (idx > 0) {
+              toolInSession += 1;
+              toolInTurn += 1;
+            }
+            const rec = {
+              tool: item.tool,
+              rawTool: item.rawTool,
+              server: item.server,
+              turn: Math.max(1, userTurn),
+              toolIndexInTurn: toolInTurn,
+              toolIndexInSession: toolInSession,
+              tsMs,
+              elapsedMs: null,
+              internalMs: null,
+              hits: null,
+              isZeroHit: false,
+              isError: false,
+              truncated: false,
+              sync: isSyncCall(item.tool, item.args, {}),
+              repo: item.repo,
+            };
+            calls.push(rec);
+            items.push({ rec, startMs: tsMs, args: item.args, argsMeta: {} });
+          }
+          if (callId) pending.set(callId, items);
+        }
       }
     } else if (
       type === 'response_item'
@@ -720,18 +807,23 @@ function parseCodexSession(filePath, sinceMs = null) {
     ) {
       const callId = String(payload.call_id || payload.id || '');
       if (callId && pending.has(callId)) {
-        const { rec, startMs, args, argsMeta } = pending.get(callId);
+        const entries = pending.get(callId);
         pending.delete(callId);
-        if (tsMs && startMs && tsMs >= startMs && tsMs - startMs < 600_000) {
-          rec.elapsedMs = tsMs - startMs;
-        }
         const outStr = toolOutputText(payload.output);
-        rec.sync = isSyncCall(rec.tool, args, argsMeta, outStr);
-        rec.internalMs = detectInternalMsFromText(outStr);
-        rec.isZeroHit = rec.tool !== 'read_file' && rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);
-        if (rec.isZeroHit) rec.hits = 0;
-        if (detectErrorFromText(outStr)) rec.isError = true;
-        if (/输出护栏/.test(outStr)) rec.truncated = true;
+        const single = entries.length === 1;
+        for (const { rec, startMs, args, argsMeta } of entries) {
+          if (tsMs && startMs && tsMs >= startMs && tsMs - startMs < 600_000) {
+            rec.elapsedMs = tsMs - startMs;
+          }
+          if (single) {
+            rec.sync = isSyncCall(rec.tool, args, argsMeta, outStr);
+            rec.internalMs = detectInternalMsFromText(outStr);
+            rec.isZeroHit = rec.tool !== 'read_file' && rec.tool !== 'sync_mirror' && detectZeroHitFromText(outStr);
+            if (rec.isZeroHit) rec.hits = 0;
+            if (detectErrorFromText(outStr)) rec.isError = true;
+            if (/输出护栏/.test(outStr)) rec.truncated = true;
+          }
+        }
       }
       prevEventTs = tsMs;
     }
@@ -763,11 +855,11 @@ function clusterEpisodes(calls, episodeGap = 3) {
   for (const call of calls) {
     if (call.tool === 'sync_mirror') continue;
     const canJoin = cur !== null && (
-      (call.turn === cur.turn && (
+      (call.turn !== null && cur.turn !== null && call.turn === cur.turn && (
         (call.toolIndexInSession - cur.lastToolIdx) <= episodeGap
         || (call.repo && cur.repos.has(call.repo) && (call.toolIndexInSession - cur.lastToolIdx) <= episodeGap * 3)
       ))
-      || (cur.turn === null && call.tsMs && cur.lastTsMs && (call.tsMs - cur.lastTsMs) <= 90_000)
+      || ((call.turn === null || cur.turn === null) && call.tsMs && cur.lastTsMs && (call.tsMs - cur.lastTsMs) <= 90_000)
     );
 
     if (!canJoin) {
@@ -796,7 +888,7 @@ function clusterEpisodes(calls, episodeGap = 3) {
     } else if (toolSet.has('search_code') || toolSet.has('search_workspace_code')) {
       kind = 'E2_code_search';
     }
-    const zeroHitCalls = ep.calls.filter((c) => c.isZeroHit).length;
+    const zeroHitCalls = ep.calls.filter((c) => isSearchTool(c.tool) && !c.isError && c.isZeroHit).length;
     const syncCalls = ep.calls.filter((c) => c.sync).length;
     const mcpExecSec = ep.calls.reduce((sum, c) => sum + ((c.elapsedMs ?? 450) / 1000), 0);
     return {
@@ -924,12 +1016,18 @@ function analyzeSessions(sessions, opts = {}) {
   const allCalls = activeSessions.flatMap((s) => s.calls);
 
   const byTool = {};
+  const byServer = {};
   const firstCallTiming = { turn1_opening: 0, turn1_mid_late: 0, turn2_plus: 0, unknown: 0 };
   const relativePosition = { opening_0_20: 0, early_20_50: 0, late_50_80: 0, wrapup_80_100: 0, unknown: 0 };
   let turn2PlusCalls = 0;
+  let searchCalls = 0;
   let zeroHitCalls = 0;
   let errorCalls = 0;
   let truncatedCalls = 0;
+  let paginatedCalls = 0;
+  let discoveryBytes = 0;
+  let readBytes = 0;
+  let respByteSamples = 0;
   let lazySchemaSessions = 0;
   let lazySchemaOnlySessions = 0;
 
@@ -961,9 +1059,18 @@ function analyzeSessions(sessions, opts = {}) {
 
     for (const c of sess.calls) {
       byTool[c.tool] = (byTool[c.tool] || 0) + 1;
-      if (c.isZeroHit) zeroHitCalls += 1;
+      const srv = c.server || detectMcpServer(c.rawTool || c.tool, '');
+      byServer[srv] = (byServer[srv] || 0) + 1;
+      if (isSearchTool(c.tool)) searchCalls += 1;
+      if (isSearchTool(c.tool) && !c.isError && c.isZeroHit) zeroHitCalls += 1;
       if (c.isError) errorCalls += 1;
       if (c.truncated) truncatedCalls += 1;
+      if (c.paginated) paginatedCalls += 1;
+      if (typeof c.respBytes === 'number' && Number.isFinite(c.respBytes)) {
+        respByteSamples += 1;
+        if (isSearchTool(c.tool) || c.tool === 'list_repositories') discoveryBytes += c.respBytes;
+        else if (c.tool === 'read_file') readBytes += c.respBytes;
+      }
       if (typeof c.elapsedMs === 'number') elapsedMsArr.push(c.elapsedMs);
       if (typeof c.internalMs === 'number') internalMsArr.push(c.internalMs);
       if (typeof c.embedMs === 'number') embedMsArr.push(c.embedMs);
@@ -993,6 +1100,20 @@ function analyzeSessions(sessions, opts = {}) {
   }
 
   const savings = estimateSavings(activeSessions, opts);
+  const searchEpisodes = savings.episodes_by_kind.E1_docs_session + savings.episodes_by_kind.E2_code_search;
+  const discoveryTokensEst = Math.round(discoveryBytes / 3.0);
+  const tokenEstimate = respByteSamples > 0 ? {
+    bytes_per_token: 3.0,
+    search_episodes: searchEpisodes,
+    discovery_bytes: discoveryBytes,
+    discovery_tokens_est: discoveryTokensEst,
+    read_bytes_excluded: readBytes,
+    net_avoided_tokens_est: {
+      conservative: Math.max(0, searchEpisodes * 4000 - discoveryTokensEst),
+      baseline: Math.max(0, searchEpisodes * 10000 - discoveryTokensEst),
+      optimistic: Math.max(0, searchEpisodes * 30000 - discoveryTokensEst),
+    },
+  } : null;
 
   return {
     sessions_total: totalSessions,
@@ -1003,6 +1124,7 @@ function analyzeSessions(sessions, opts = {}) {
       ? Number((allCalls.length / activeSessions.length).toFixed(1))
       : 0,
     by_tool: byTool,
+    by_server: byServer,
     lazy_schema_sessions: lazySchemaSessions,
     ...(lazySchemaOnlySessions > 0 ? { lazy_schema_only_sessions: lazySchemaOnlySessions } : {}),
     phase: {
@@ -1012,10 +1134,13 @@ function analyzeSessions(sessions, opts = {}) {
       turn2_plus_share_pct: allCalls.length > 0 ? Number(((turn2PlusCalls * 100) / allCalls.length).toFixed(1)) : 0,
     },
     quality: {
+      search_calls: searchCalls,
       zero_hit_calls: zeroHitCalls,
       zero_hit_rate_pct: allCalls.length > 0 ? Number(((zeroHitCalls * 100) / allCalls.length).toFixed(1)) : 0,
+      search_zero_hit_rate_pct: searchCalls > 0 ? Number(((zeroHitCalls * 100) / searchCalls).toFixed(1)) : 0,
       error_calls: errorCalls,
       truncated_calls: truncatedCalls,
+      paginated_calls: paginatedCalls,
       elapsed_ms: elapsedMsArr.length ? {
         samples: elapsedMsArr.length,
         p50: Math.round(median(elapsedMsArr)),
@@ -1050,6 +1175,7 @@ function analyzeSessions(sessions, opts = {}) {
       } : {}),
     },
     savings,
+    ...(tokenEstimate ? { token_estimate: tokenEstimate } : {}),
   };
 }
 
@@ -1183,11 +1309,26 @@ function runAudit(opts = {}) {
   }
 
   if (wantAll || sourceFilter.has('codex')) {
-    const files = codexDirs.flatMap((d) => {
+    const seenCodex = new Set();
+    const files = [];
+    for (const d of codexDirs) {
       const root = expandHome(d);
-      const sessRoot = fs.existsSync(path.join(root, 'sessions')) ? path.join(root, 'sessions') : root;
-      return walkMatchingFiles(sessRoot, (_full, name) => /^rollout-.*\.jsonl$/i.test(name), 5);
-    });
+      const candRoots = [];
+      const sessDir = path.join(root, 'sessions');
+      const archDir = path.join(root, 'archived_sessions');
+      if (fs.existsSync(sessDir)) candRoots.push(sessDir);
+      if (fs.existsSync(archDir)) candRoots.push(archDir);
+      if (!candRoots.length) candRoots.push(root);
+      for (const r of candRoots) {
+        for (const f of walkMatchingFiles(r, (_full, name) => /^rollout-.*\.jsonl$/i.test(name), 5)) {
+          if (!seenCodex.has(f)) {
+            seenCodex.add(f);
+            files.push(f);
+          }
+        }
+      }
+    }
+    files.sort();
     const sessions = files.map((f) => parseCodexSession(f, sinceMs)).filter(Boolean);
     if (sessions.length || opts.codexHomes?.length) {
       sources.codex = {
@@ -1235,6 +1376,9 @@ function formatTextReport(report) {
       .map(([k, v]) => `${k}=${v}`)
       .join(', ');
     if (toolsStr) lines.push(`  Tools: ${toolsStr}`);
+    if (s.by_server && (s.by_server.gitorca_search || 0) > 0) {
+      lines.push(`  Servers: gitea_search=${s.by_server.gitea_search || 0}, gitorca_search=${s.by_server.gitorca_search}`);
+    }
 
     const fc = s.phase.first_call_timing;
     const fcKnown = fc.turn1_opening + fc.turn1_mid_late + fc.turn2_plus;
@@ -1265,9 +1409,16 @@ function formatTextReport(report) {
       ? `${s.lazy_schema_sessions} (+${s.lazy_schema_only_sessions} idle)`
       : `${s.lazy_schema_sessions}`;
     lines.push(
-      `  Quality: zero_hit=${q.zero_hit_calls} (${q.zero_hit_rate_pct}%), errors=${q.error_calls}, `
+      `  Quality: zero_hit=${q.zero_hit_calls} (search=${q.search_zero_hit_rate_pct}%, all=${q.zero_hit_rate_pct}%), errors=${q.error_calls}, `
+      + `guardrail_truncated=${q.truncated_calls}${q.paginated_calls ? `, paginated=${q.paginated_calls}` : ''}, `
       + `lazy_schema_sessions=${lazyInfo}${latBits.length ? ` | ${latBits.join(' | ')}` : ''}`,
     );
+    if (q.vector && (q.vector.degraded_calls > 0 || q.vector.by_mode.hybrid > 0 || q.vector.by_mode.semantic > 0)) {
+      lines.push(
+        `  Vector: lexical=${q.vector.by_mode.lexical}, hybrid=${q.vector.by_mode.hybrid}, semantic=${q.vector.by_mode.semantic}`
+        + ` | degraded=${q.vector.degraded_calls} (${q.vector.degraded_rate_pct}%)`,
+      );
+    }
 
     const sv = s.savings;
     const ep = sv.episodes_by_kind;
@@ -1280,6 +1431,15 @@ function formatTextReport(report) {
       lines.push(
         `    - ${tier.padEnd(12)}: net=${t.net_saved_min} min (${t.net_saved_sec_per_active_session}s/active session) `
         + `[gross=${t.gross_saved_sec}s - penalty=${t.penalty_sec}s]`,
+      );
+    }
+    if (s.token_estimate) {
+      const te = s.token_estimate;
+      lines.push(
+        `  Tokens (search-episodes=${te.search_episodes}, 3B/tok): discovery=~${te.discovery_tokens_est.toLocaleString()} | `
+        + `avoided=~${te.net_avoided_tokens_est.conservative.toLocaleString()} (cons) / `
+        + `${te.net_avoided_tokens_est.baseline.toLocaleString()} (base) / `
+        + `${te.net_avoided_tokens_est.optimistic.toLocaleString()} (opt)`,
       );
     }
   }
@@ -1410,7 +1570,9 @@ export {
   analyzeSessions,
   clusterEpisodes,
   decompressZstd,
+  detectMcpServer,
   estimateSavings,
+  extractCodexExecToolCalls,
   formatMarkdownReport,
   formatTextReport,
   normalizeToolName,

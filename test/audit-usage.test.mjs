@@ -603,3 +603,65 @@ test('v2.0.5 gts-audit aggregates vector modes, degradation rate, and embed/vect
   assert.equal(summary.quality.vector.embed_ms.samples, 2);
   assert.equal(summary.quality.vector.vector_ms.samples, 2);
 });
+
+test('clusterEpisodes splits turn=null audit_log calls by 90s gap instead of null===null collapsing', () => {
+  const calls = [
+    { tool: 'search_docs', turn: null, toolIndexInSession: 1, tsMs: 1_000_000, repo: 'zaoz/a', elapsedMs: 100, isZeroHit: false, isError: false, sync: false },
+    { tool: 'read_file', turn: null, toolIndexInSession: 2, tsMs: 1_020_000, repo: 'zaoz/a', elapsedMs: 100, isZeroHit: false, isError: false, sync: false },
+    // 5 minutes later -> must start a new episode
+    { tool: 'search_code', turn: null, toolIndexInSession: 3, tsMs: 1_320_000, repo: 'zaoz/b', elapsedMs: 120, isZeroHit: false, isError: false, sync: false },
+  ];
+  const eps = clusterEpisodes(calls, 3);
+  assert.equal(eps.length, 2, 'turn=null calls >90s apart must NOT collapse into one episode');
+  assert.equal(eps[0].kind, 'E1_docs_session');
+  assert.equal(eps[1].kind, 'E2_code_search');
+});
+
+test('parseCodexSession extracts JS-mode exec tools.mcp__gitea_search__* calls and archived_sessions', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-codex-exec-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archDir = path.join(dir, 'archived_sessions');
+  fs.mkdirSync(archDir, { recursive: true });
+  const rollout = path.join(archDir, 'rollout-2026-12-01-exec.jsonl');
+  fs.writeFileSync(rollout, [
+    JSON.stringify({ type: 'session_meta', timestamp: '2026-12-01T01:00:00Z', payload: { id: 'codex-exec-1' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-12-01T01:00:01Z', payload: { type: 'user_message', text: 'check docs' } }),
+    JSON.stringify({
+      type: 'response_item',
+      timestamp: '2026-12-01T01:00:02Z',
+      payload: {
+        type: 'custom_tool_call',
+        call_id: 'ex1',
+        name: 'exec',
+        input: 'await Promise.allSettled([tools.mcp__gitea_search__search_docs({query:"quota"}), tools.mcp__gitea_search__read_file({repo:"zaoz/kb",path:"a.md"})])',
+      },
+    }),
+    JSON.stringify({ type: 'response_item', timestamp: '2026-12-01T01:00:02.500Z', payload: { type: 'custom_tool_call_output', call_id: 'ex1', output: 'ok' } }),
+  ].join('\n') + '\n');
+
+  const rep = runAudit({ noAuto: true, source: 'codex', codexHomes: [dir] });
+  assert.equal(rep.sources.codex.sessions_active, 1);
+  assert.equal(rep.sources.codex.calls_total, 2);
+  assert.equal(rep.sources.codex.by_tool.search_docs, 1);
+  assert.equal(rep.sources.codex.by_tool.read_file, 1);
+});
+
+test('analyzeSessions separates by_server, excludes list_repositories/isError from zero_hit, and scopes token_estimate to search episodes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-srv-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const auditFile = path.join(dir, 'audit-2026-12.jsonl');
+  fs.writeFileSync(auditFile, [
+    JSON.stringify({ schema: 1, ts: '2026-12-01T01:00:00Z', proc_session_id: 's1', client: 'dsh', tool: 'list_repositories', raw_tool: 'list_repositories', hits: 0, resp_bytes: 52, elapsed_ms: 20, is_error: false }),
+    JSON.stringify({ schema: 1, ts: '2026-12-01T01:00:05Z', proc_session_id: 's1', client: 'dsh', tool: 'search_docs', raw_tool: 'search_gitorca_hybrid', hits: 0, resp_bytes: 120, elapsed_ms: 30, is_error: true }),
+    JSON.stringify({ schema: 1, ts: '2026-12-01T01:00:10Z', proc_session_id: 's1', client: 'dsh', tool: 'search_code', raw_tool: 'search_code', hits: 0, resp_bytes: 200, elapsed_ms: 40, is_error: false }),
+    JSON.stringify({ schema: 1, ts: '2026-12-01T01:05:00Z', proc_session_id: 's1', client: 'dsh', tool: 'read_file', raw_tool: 'read_file', hits: 1, resp_bytes: 3000, elapsed_ms: 15, paginated: true, truncated: false, is_error: false }),
+  ].join('\n') + '\n');
+
+  const parsed = parseAuditLogs([auditFile]);
+  const summary = analyzeSessions(parsed.sessions);
+  assert.equal(summary.quality.zero_hit_calls, 1, 'only search_code hits=0 non-error should be zero_hit');
+  assert.equal(summary.quality.paginated_calls, 1);
+  assert.equal(summary.quality.truncated_calls, 0);
+  assert.deepEqual(summary.by_server, { gitea_search: 3, gitorca_search: 1 });
+  assert.equal(summary.token_estimate.search_episodes, 1, 'E3_direct_read must NOT inflate search_episodes');
+});

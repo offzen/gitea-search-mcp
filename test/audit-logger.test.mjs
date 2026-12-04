@@ -273,3 +273,36 @@ test('v2.0.5 audit logger records optional vector telemetry fields under schema 
   assert.equal(rows[0].args_meta.score_threshold, 0.4);
   assert.equal(rows[1].vector_degraded, true);
 });
+
+test('read_file normal limit pagination records paginated=true and truncated=false while keeping query shape flags', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-page-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { env } = makeFixture(dir);
+  const auditPath = path.join(dir, 'page-audit.jsonl');
+  env.GITEA_AUDIT_LOG = auditPath;
+
+  const client = new Client({ name: 'audit-page-client', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(ROOT, 'bin', 'mcp-server')],
+    env,
+    stderr: 'pipe',
+  });
+  await client.connect(transport);
+  try {
+    await client.callTool({ name: 'read_file', arguments: { repo: 'acme/demo', path: 'README.md', limit: 1 } });
+    await client.callTool({ name: 'search_code', arguments: { query: 'DefinitelyMissingMulti WordQuery' } });
+  } finally {
+    await client.close();
+  }
+
+  const lines = fs.readFileSync(auditPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].tool, 'read_file');
+  assert.equal(lines[0].paginated, true);
+  assert.equal(lines[0].truncated, false);
+  assert.equal(lines[0].guardrail_truncated, undefined);
+  assert.equal(lines[1].tool, 'search_code');
+  assert.equal(lines[1].args_meta.query_has_whitespace, true);
+  assert.equal(lines[1].zero_hit_reason, 'no_match');
+});
