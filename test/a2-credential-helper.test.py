@@ -230,7 +230,7 @@ class A2StaticContractTest(unittest.TestCase):
         self.assertIn('GITQ_ASKPASS_TOKEN="$API_TOKEN"', body, 'A2 keeps the v2.0.6 GITQ_ASKPASS_TOKEN channel')
         self.assertNotIn('GITQ_ASKPASS_TOKEN_FILE', body, 'A1 token-file channel is out of scope for v2.0.7')
         # helper reset precedes the subpath useHttpPath injection and is unconditional on the token path
-        self.assertLess(body.index('credential.helper='), body.index('credential.useHttpPath=true'))
+        self.assertLess(body.index('_args+=(-c credential.helper=)'), body.index('_args+=(-c credential.useHttpPath=true)'))
         # exactly one invocation path (no un-reset branch left behind)
         self.assertEqual(body.count('"${_args[@]}"'), 1)
         self.assertNotRegex(body, r'\n\s+"\$@"\s*$')
