@@ -131,6 +131,19 @@ function makeFixture(dir, embedPort, vector) {
   return { env, spawnLog, dir };
 }
 
+// Alias maps and injected defaults are part of the compatibility contract,
+// including non-search aliases which are absent from tools/list.
+for (const name of ['TOOL_ALIASES', 'TOOL_ALIAS_DEFAULTS']) {
+  const declaration = (root) => {
+    const source = fs.readFileSync(path.join(root, 'lib', 'server.mjs'), 'utf8');
+    const start = source.indexOf(`const ${name} = {`);
+    const end = source.indexOf('\n};', start);
+    if (start < 0 || end < 0) throw new Error(`Missing ${name} in ${root}`);
+    return source.slice(start, end);
+  };
+  if (declaration(BASELINE) !== declaration(CURRENT)) note(`${name} differs from baseline`);
+}
+
 const CASES = [];
 for (const q of [0, 123]) {
   CASES.push({ vector: true, name: 'search_code', arguments: { query: q } });
@@ -139,6 +152,11 @@ for (const q of [0, 123]) {
   CASES.push({ vector: false, name: 'search_docs', arguments: { query: q } });
 }
 CASES.push({ vector: false, name: 'search_code', arguments: { query: 'x', sync: true } });
+for (const family of ['gitea', 'gitorca']) {
+  for (const suffix of ['', '_docs', '_semantic', '_hybrid']) {
+    CASES.push({ vector: true, name: `search_${family}${suffix}`, arguments: { query: 0 } });
+  }
+}
 
 async function runCases(root, embedPort) {
   const { Client } = await import(path.join(CURRENT, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client', 'index.js'));

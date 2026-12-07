@@ -109,7 +109,7 @@ const REJECTED = [
   ['blank', { query: '  \t\n ' }],
 ];
 
-test('A3 rejected query inputs over stdio: no spawn, no network, compliant error for every tool and alias', { skip: !POSIX, timeout: 60000 }, async (t) => {
+test('A3 rejected query inputs over stdio: no spawn, no network, compliant error for every tool and alias', { skip: !POSIX && 'POSIX-only', timeout: 60000 }, async (t) => {
   const embed = await startEmbed(t);
   for (const vector of [true, false]) {
     const fx = makeFixture(t, { vector, embedPort: embed.port });
@@ -135,7 +135,7 @@ test('A3 rejected query inputs over stdio: no spawn, no network, compliant error
   assert.deepEqual(embed.calls, [], 'no network call may be issued');
 });
 
-test('A3 finite numeric queries pass through unchanged to the existing branches', { skip: !POSIX, timeout: 60000 }, async (t) => {
+test('A3 finite numeric queries pass through unchanged to the existing branches', { skip: !POSIX && 'POSIX-only', timeout: 60000 }, async (t) => {
   const embed = await startEmbed(t);
   const on = makeFixture(t, { vector: true, embedPort: embed.port });
   await withClient(on.env, async (client) => {
@@ -175,7 +175,7 @@ test('A3 finite numeric queries pass through unchanged to the existing branches'
   });
 });
 
-test('A3 search_code {query:"x", sync:true} stays read-only and shows SYNC_MOVED', { skip: !POSIX, timeout: 30000 }, async (t) => {
+test('A3 search_code {query:"x", sync:true} stays read-only and shows SYNC_MOVED', { skip: !POSIX && 'POSIX-only', timeout: 30000 }, async (t) => {
   const fx = makeFixture(t, { vector: false });
   await withClient(fx.env, async (client) => {
     const r = await client.callTool({ name: 'search_code', arguments: { query: 'x', sync: true } });

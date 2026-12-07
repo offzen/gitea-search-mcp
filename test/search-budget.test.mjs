@@ -298,7 +298,7 @@ const DOCS_ROWS = [
   { repo: 'acme/app', ref: 'main', path: 'guide/caddy.md', title: 'Caddy 证书 🔐', snippet: '证书续期说明' },
 ];
 
-test('B1 stdio: search_code final MCP text — exact fit, CJK/emoji budgets, 64B status code, counts agree', { skip: !POSIX, timeout: 120000 }, async (t) => {
+test('B1 stdio: search_code final MCP text — exact fit, CJK/emoji budgets, 64B status code, counts agree', { skip: !POSIX && 'POSIX-only', timeout: 120000 }, async (t) => {
   const fx = makeFixture(t);
   fs.writeFileSync(fx.codeJson, JSON.stringify({ results: CODE_ROWS, total: CODE_ROWS.length, repos_hit: 1, repos_scanned: 1 }));
   const unitRe = /^acme\/app@main:/;
@@ -318,7 +318,7 @@ test('B1 stdio: search_code final MCP text — exact fit, CJK/emoji budgets, 64B
   assert.match(tiny.text, /SYNC_MOVED/, '64B keeps the SYNC_MOVED status code');
 });
 
-test('B1 stdio: search_docs final MCP text — whole documents only, counts agree, 64B keeps the status code', { skip: !POSIX, timeout: 120000 }, async (t) => {
+test('B1 stdio: search_docs final MCP text — whole documents only, counts agree, 64B keeps the status code', { skip: !POSIX && 'POSIX-only', timeout: 120000 }, async (t) => {
   const fx = makeFixture(t);
   fs.writeFileSync(fx.docsJson, JSON.stringify({ results: DOCS_ROWS, total: DOCS_ROWS.length, total_relation: 'eq' }));
   const unitRe = /^• \[/;
@@ -343,7 +343,7 @@ test('B1 stdio: search_docs final MCP text — whole documents only, counts agre
   assert.match(tiny.text, /VECTOR_DEGRADED/);
 });
 
-test('B1 stdio: an oversized error response is capped by the wrap() fallback', { skip: !POSIX, timeout: 60000 }, async (t) => {
+test('B1 stdio: an oversized error response is capped by the wrap() fallback', { skip: !POSIX && 'POSIX-only', timeout: 60000 }, async (t) => {
   const fx = makeFixture(t);
   fs.writeFileSync(fx.errFile, `fatal: ${'失败原因 '.repeat(400)}\n`);
   for (const [name, args] of [['search_code', { query: 'x' }], ['search_docs', { query: 'x', mode: 'lexical' }]]) {
@@ -434,6 +434,8 @@ test('V7-04-docs-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   assertZeroBudgetConsistency(r, 'search_docs', /^• \[/);
   const rLine1 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '1' });
   assertZeroBudgetConsistency(rLine1, 'search_docs', /^• \[/);
+  const rLine5 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '5' });
+  assertZeroBudgetConsistency(rLine5, 'search_docs', /^•/);
   const rLine3 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '3' });
   assertZeroBudgetConsistency(rLine3, 'search_docs', /^•/);
   const rSmallLine = await call(fx, 64, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '64' });

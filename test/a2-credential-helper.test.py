@@ -251,8 +251,10 @@ class A2CredentialHelperTest(unittest.TestCase):
 
     def assert_token_path_isolated(self):
         fx = self.fx
-        self.assertEqual(fx.helper_calls(), [], 'credential helper was consulted on the token path')
-        self.assertFalse((fx.home / '.git-credentials').exists(), 'store helper persisted the token')
+        with self.subTest(invariant='helper-not-called'):
+            self.assertEqual(fx.helper_calls(), [], 'credential helper was consulted on the token path')
+        with self.subTest(invariant='credentials-not-persisted'):
+            self.assertFalse((fx.home / '.git-credentials').exists(), 'store helper persisted the token')
         argv = fx.network_git_argv()
         self.assertTrue(argv, 'no networked git call was observed')
         for line in argv:

@@ -2,6 +2,7 @@
 """Validate built Python artifacts from outside the source checkout."""
 
 import argparse
+from email.parser import BytesParser
 import json
 import os
 import pathlib
@@ -58,11 +59,20 @@ def assert_members(artifact):
     if artifact.name.endswith(".tar.gz"):
         with tarfile.open(artifact) as archive:
             names = archive.getnames()
+            metadata_name = next(name for name in names if name.count('/') == 1 and name.endswith('/PKG-INFO'))
+            metadata = archive.extractfile(metadata_name).read()
         required = SDIST_SUFFIXES
     else:
         with zipfile.ZipFile(artifact) as archive:
             names = archive.namelist()
+            metadata_name = next(name for name in names if name.endswith('.dist-info/METADATA'))
+            metadata = archive.read(metadata_name)
         required = WHEEL_SUFFIXES
+    expected = json.loads((pathlib.Path(__file__).resolve().parents[1] / 'package.json').read_text())['version']
+    actual = BytesParser().parsebytes(metadata)['Version']
+    if actual != expected:
+        raise AssertionError(f'{artifact.name}: internal Version {actual!r} != {expected!r}')
+    print(f'PACKAGE_VERSION_OK {artifact.name} Version={actual}')
     missing = [suffix for suffix in required if not any(name.endswith(suffix) for name in names)]
     if missing:
         raise AssertionError(f"{artifact.name} is missing packaged paths: {missing}")
