@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import indexer
@@ -63,6 +64,83 @@ class FtsResultContractTest(unittest.TestCase):
         self.assertNotIn("missing_term_positions", matching)
         one_term = indexer.search_fts(self.root, "absentword")
         self.assertNotIn("missing_term_positions", one_term)
+
+    def test_unindexed_kinds_reported_only_for_kinds_absent_from_owner_scope(self):
+        self.insert_doc("team/a", "a.md", "alpha beta", "k1")
+        self.insert_doc("team/a", "sessions/s.md", "gamma", "k2", kind="session")
+        self.insert_doc("other/x", "sessions/t.md", "delta", "k3", kind="session")
+        self.insert_doc("other/x", "c.yml", "epsilon", "k4", kind="config")
+        self.conn.close()
+
+        cases = [
+            # (query, scope, expected unindexed_kinds or None when the key must be absent)
+            ("zzzabsent", {"owners": ["team"], "kind": "session"}, None),
+            ("zzzabsent", {"owners": ["team"], "kind": "config"}, ["config"]),
+            ("zzzabsent", {"owners": ["team"], "kind": "config,doc,config,script"}, ["config", "script"]),
+            ("zzzabsent", {"owners": ["team"], "kind": "session", "repo": "nomatch"}, None),
+            ("zzzabsent", {"owners": [], "kind": "doc"}, ["doc"]),
+            ("zzzabsent", {"owners": [], "kind": "doc,session"}, ["doc", "session"]),
+            ("zzzabsent", {"owners": ["team"]}, None),
+            ("alpha", {"owners": ["team"], "kind": "doc"}, None),
+        ]
+        for query, scope, expected in cases:
+            with self.subTest(query=query, scope=scope):
+                result = indexer.search_fts(self.root, query, **scope)
+                if expected is None:
+                    self.assertNotIn("unindexed_kinds", result)
+                else:
+                    self.assertEqual(result["results"], [])
+                    self.assertEqual(result["unindexed_kinds"], expected)
+        # Kinds held only by another owner do not count for this host scope.
+        only_other = indexer.search_fts(self.root, "zzzabsent", owners=["other"], kind="doc")
+        self.assertEqual(only_other["unindexed_kinds"], ["doc"])
+
+    def test_unindexed_kind_diagnostic_issues_at_most_one_query(self):
+        """Stage 1b P2-1: the kind diagnostic is one SELECT DISTINCT across all requested kinds, never one scan per kind."""
+        self.insert_doc("team/a", "a.md", "alpha beta", "k1")
+        self.insert_doc("team/a", "sessions/s.md", "gamma", "k2", kind="session")
+        self.conn.close()
+
+        real_connect = indexer._connect_readonly_db
+        traced = []
+
+        def traced_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(traced.append)
+            return conn
+
+        def diag_statements(sql_list):
+            out = []
+            for sql in sql_list:
+                norm = " ".join(str(sql).split())
+                if norm.startswith("SELECT DISTINCT docs_fts.kind FROM docs_fts") or norm.startswith(
+                    "SELECT 1 FROM docs_fts WHERE docs_fts.kind"
+                ):
+                    out.append(norm)
+            return out
+
+        cases = [
+            # (scope, expected diagnostic statement count, expected statement prefix or None)
+            ({"owners": ["team"], "kind": "config,doc,script,session,code"}, 1, "SELECT DISTINCT docs_fts.kind"),
+            ({"owners": ["team"], "kind": "config,doc"}, 1, "SELECT DISTINCT docs_fts.kind"),
+            ({"owners": ["team"], "kind": "config"}, 1, "SELECT 1 FROM docs_fts WHERE docs_fts.kind"),
+            ({"owners": [], "kind": "config,doc,script"}, 0, None),
+            ({"owners": ["team"]}, 0, None),
+        ]
+        with mock.patch.object(indexer, "_connect_readonly_db", traced_connect):
+            for scope, expected_count, prefix in cases:
+                with self.subTest(scope=scope):
+                    traced.clear()
+                    indexer.search_fts(self.root, "zzzabsent", **scope)
+                    diag = diag_statements(traced)
+                    self.assertEqual(len(diag), expected_count, diag)
+                    if prefix:
+                        self.assertTrue(diag[0].startswith(prefix), diag)
+            # A query with hits never runs the diagnostic.
+            traced.clear()
+            hit = indexer.search_fts(self.root, "alpha", owners=["team"], kind="doc,session")
+            self.assertTrue(hit["results"])
+            self.assertEqual(diag_statements(traced), [])
 
     def test_two_term_diagnostics_respect_sensitive_path_filter(self):
         self.insert_doc("team/a", ".env", "SensitiveDiagOnlyToken NormalDocToken", "sec-blob")

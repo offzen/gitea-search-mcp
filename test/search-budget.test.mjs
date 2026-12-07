@@ -406,3 +406,40 @@ test('V7-04-docs-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   const r = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' });
   assertZeroBudgetConsistency(r, 'search_docs', /^• \[/);
 });
+
+// ── M1-5：suppressZeroScopeHint 经 budgetSearchResponse 与 wrap() 的最终 MCP 文本（跨平台假 CLI）────────
+test('M1-5 stdio: KIND_NOT_INDEXED suppresses the reword hint only when every requested kind is missing, and survives small budgets', { timeout: 60000 }, async (t) => {
+  const fx = makeV704Fixture(t);
+  fs.writeFileSync(fx.codeJson, JSON.stringify({ results: [], total: 0, repos_hit: 0, repos_scanned: 1 }));
+  const REWORD_RE = /FTS 仅覆盖每仓默认分支/;
+
+  // 全部请求 kind 均缺失：报 KIND_NOT_INDEXED 且抑制换词提示。
+  fs.writeFileSync(fx.docsJson, JSON.stringify({ results: [], total: 0, total_relation: 'eq', unindexed_kinds: ['session'] }));
+  const suppressed = await call(fx, 131072, 'search_docs', { query: 'x', mode: 'lexical', kind: 'session' });
+  assert.equal(suppressed.isError, false, suppressed.text);
+  assert.match(suppressed.text, /KIND_NOT_INDEXED: .*kind=session.*换关键词重试不会产生命中/);
+  assert.doesNotMatch(suppressed.text, REWORD_RE);
+  assert.equal(suppressed.rec.returned_count ?? 0, 0);
+
+  // 小预算：KIND_NOT_INDEXED 作为状态行缩写为状态码保留，最终文本不超上限。
+  const small = await call(fx, 200, 'search_docs', { query: 'x', mode: 'lexical', kind: 'session' });
+  assert.ok(bytes(small.text) <= 200, `${bytes(small.text)}B > 200B`);
+  assert.match(small.text, /KIND_NOT_INDEXED/);
+  assert.doesNotMatch(small.text, REWORD_RE);
+
+  // 仅部分缺失：报 KIND_NOT_INDEXED（部分）并保留换词提示与分词诊断（正常提示）。
+  fs.writeFileSync(fx.docsJson, JSON.stringify({
+    results: [], total: 0, total_relation: 'eq', unindexed_kinds: ['session'], missing_term_positions: [1],
+  }));
+  const partial = await call(fx, 131072, 'search_docs', { query: 'zzz hello', mode: 'lexical', kind: 'doc,session' });
+  assert.equal(partial.isError, false, partial.text);
+  assert.match(partial.text, /KIND_NOT_INDEXED: .*kind=session.*其余已请求 kind 仍有索引/);
+  assert.match(partial.text, /FTS5：第 1 个分词/);
+  assert.match(partial.text, REWORD_RE);
+
+  // 无 kind 缺失：正常零命中换词提示。
+  fs.writeFileSync(fx.docsJson, JSON.stringify({ results: [], total: 0, total_relation: 'eq' }));
+  const normal = await call(fx, 131072, 'search_docs', { query: 'x', mode: 'lexical', kind: 'doc' });
+  assert.doesNotMatch(normal.text, /KIND_NOT_INDEXED/);
+  assert.match(normal.text, REWORD_RE);
+});
