@@ -434,6 +434,8 @@ test('V7-04-docs-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   assertZeroBudgetConsistency(r, 'search_docs', /^• \[/);
   const rLine1 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '1' });
   assertZeroBudgetConsistency(rLine1, 'search_docs', /^• \[/);
+  const rLine3 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '3' });
+  assertZeroBudgetConsistency(rLine3, 'search_docs', /^•/);
   const rSmallLine = await call(fx, 64, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '64' });
   assertZeroBudgetConsistency(rSmallLine, 'search_docs', /^• \[/, 64);
 });

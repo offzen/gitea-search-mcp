@@ -65,6 +65,8 @@ test('missing path never discloses quoted sensitive paths and formats quoted non
   git(qwork, 'init', '-q', '-b', 'main');
   fs.writeFileSync(path.join(qwork, 'sub"quote', '.env'), 'SECRET=1\n');
   fs.writeFileSync(path.join(qwork, 'sub"quote', 'Note.txt'), 'ok\n');
+  fs.mkdirSync(path.join(qwork, 'sub"quote', `api_key=${FAKE_TOKEN}\nctrl`), { recursive: true });
+  fs.writeFileSync(path.join(qwork, 'sub"quote', `api_key=${FAKE_TOKEN}\nctrl`, 'Note.txt'), 'ok\n');
   commitAll(qwork);
   git(root, 'clone', '-q', '--mirror', qwork, path.join(mirror, 'acme', 'quote-demo.git'));
 
@@ -78,6 +80,8 @@ test('missing path never discloses quoted sensitive paths and formats quoted non
   assert.equal(ok.isError, true);
   assert.match(ok.text, /^PATH_NOT_FOUND: /);
   assert.match(ok.text, /相近路径：sub"quote\/Note\.txt/);
+  assert.ok(!ok.text.includes(FAKE_TOKEN), ok.text);
+  assert.match(ok.text, /\[SECRET_REDACTED:/);
 });
 
 test('missing path without candidates omits the suggestion line', async () => {
