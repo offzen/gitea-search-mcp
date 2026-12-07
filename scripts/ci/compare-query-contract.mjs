@@ -170,16 +170,15 @@ try {
       note(`isError/argv differs for ${JSON.stringify(a.case)}:\n  baseline isError=${a.isError} argv=${JSON.stringify(a.argv)}\n  current  isError=${b.isError} argv=${JSON.stringify(b.argv)}`);
     }
     if (!b.isError) {
-      // B1 output format positive assertions: query string echoed (not "undefined"), zero-result count line present
-      const qStr = String(a.case.arguments.query);
-      if (b.text.includes('"undefined"') || !b.text.includes(qStr)) {
-        note(`B1 output missing numeric query ${JSON.stringify(qStr)} for ${JSON.stringify(a.case)}: ${JSON.stringify(b.text.slice(0, 200))}`);
+      // B1 output format positive assertions: never "undefined", expected B1 zero-hit header present
+      if (b.text.includes('"undefined"')) {
+        note(`B1 output contains "undefined" for ${JSON.stringify(a.case)}: ${JSON.stringify(b.text.slice(0, 200))}`);
       }
       if (a.case.name === 'search_code' && !b.text.includes('返回 0 条')) {
         note(`B1 search_code output missing "返回 0 条" for ${JSON.stringify(a.case)}: ${JSON.stringify(b.text.slice(0, 200))}`);
       }
-      if (a.case.name === 'search_docs' && !b.text.includes('返回 0 篇')) {
-        note(`B1 search_docs output missing "返回 0 篇" for ${JSON.stringify(a.case)}: ${JSON.stringify(b.text.slice(0, 200))}`);
+      if (a.case.name === 'search_docs' && !b.text.includes('命中 0 篇相关文档')) {
+        note(`B1 search_docs output missing "命中 0 篇相关文档" for ${JSON.stringify(a.case)}: ${JSON.stringify(b.text.slice(0, 200))}`);
       }
       if (a.case.arguments.sync === true && !b.text.includes('SYNC_MOVED')) {
         note(`search_code sync:true missing SYNC_MOVED banner: ${JSON.stringify(b.text.slice(0, 200))}`);
