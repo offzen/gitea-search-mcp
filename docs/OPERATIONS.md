@@ -201,7 +201,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 | `GITQ_EMPTY_REMOTE` | — | `ok` | `sync.sh` 对「全新空远端仓库」的处理：`ok` 视为成功；`fail` 恢复 2.0.2 的 fail-closed 行为（v2.0.3） |
 | `GITEA_MAX_RESULTS` | `GITQ_MAX_RESULTS` | `200`（硬上限 `1000`） | 单次搜索返回条数硬夹上限（工具默认请求 `5`） |
 | `GITEA_MAX_LINE_BYTES` | `GITQ_MAX_LINE_BYTES` | `2000` | 单行最大字节数（UTF-8 边界安全截断） |
-| `GITEA_MAX_SEARCH_BYTES` | `GITQ_MAX_SEARCH_BYTES` | `131072`（128 KiB） | 单次搜索总输出字节预算上限 |
+| `GITEA_MAX_SEARCH_BYTES` | `GITQ_MAX_SEARCH_BYTES` | `131072`（128 KiB） | MCP 搜索正文 UTF-8 字节上限，包含首行、错误文本、换行和提示行（预算规则见 §4 第 1 条）。低于 256B 时状态码可能被截断，建议不低于 1024B |
 | `GITEA_MAX_READ_BYTES` | `GITQ_MAX_READ_BYTES` | `60000`（60 KB） | `read_file` 单次读取字节上限 |
 | `GITEA_MAX_BLOB_BYTES` | — | `33554432`（32 MiB） | `read_file` 可读取的单个文件大小上限，超出返回 `FILE_TOO_LARGE`（v2.0.3） |
 | `GITEA_MAX_CHILD_OUTPUT_BYTES` | — | `67108864`（64 MiB） | 单个子进程（`gts` / `git`）输出上限，超出即终止并返回 `OUTPUT_TOO_LARGE`（v2.0.3） |
@@ -236,7 +236,13 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 1. **四层上下文防爆窗护栏（`lib/server.mjs`）**：
    - 条数硬夹（默认返回 Top 5，最大硬夹至 `GITEA_MAX_RESULTS`）；
    - 单行 UTF-8 字节安全截断（默认 2000B，退续位不产生 `U+FFFD` 乱码）；
-   - 单次搜索总字节预算熔断（默认 128 KiB）；
+   - 单次搜索总字节预算熔断（默认 128 KiB，`GITEA_MAX_SEARCH_BYTES`）。v2.0.7 起的预算规则：
+     - 首行、换行分隔符、状态行与提示行全部计入 UTF-8 字节预算；恰好装满时保留全部结果且不加提示；
+     - 一条 `search_code` 命中、一篇 `search_docs` 文档（标题和摘要）是一个单元，放不下就整体丢弃，不会只剩标题；
+     - 状态行先于结果计入预算，优先级从高到低为：错误码行、`SYNC_MOVED`、`REPO_NOT_IN_MIRROR` 或未匹配仓提示、输出护栏提示、脱敏和安全提示。预算很小时，首行先改为只含计数的短格式，状态行再按优先级从低到高缩写为状态码，仍放不下才省略；
+     - 首行的“返回 N 条 / 篇”在预算完成后生成，N 等于实际保留的条目数，并与审计 `returned_count` 一致（一条都放不下时 N 与 `returned_count` 均为 0）；
+     - 字节上限优先于一切：预算低于 256B 时连状态码都可能只剩按 UTF-8 字符边界截断的前缀，超长错误文本同样按该上限截断。建议不低于 1024B；
+     - 截断时的护栏提示给出调大 `GITEA_MAX_SEARCH_BYTES` 的指引，`search_code` 另提示可用 `files_only=true` 只列文件；
    - `read_file` 窗口化切片读取（默认 400 行 / 60 KB 上限）。
 2. **凭据泄露护栏（默认开启，`lib/security.mjs`）**：返回给 MCP 客户端的文本先做高置信度密钥脱敏（含跨分页/单行命中的多行私钥块上下文识别，命中处替换并在结果里标注 `已自动脱敏 N 处`；`search_code` 按 `git grep` 实际命中的固定 commit OID 核查整文件，旧 FTS 索引按已记录的 `blob_sha` 核查，无法核实时自动省略正文/摘要），敏感路径（见 `GITEA_BLOCK_SENSITIVE_PATHS`）既不进 FTS 索引也不在搜索/读取中返回；`search_code` / `read_file` / `list_repositories` / `search_docs` 声明 `readOnlyHint: true, destructiveHint: false, openWorldHint: false`（Codex 等宿主因此可免审批自动放行）；唯一会写镜像的 `sync_mirror` 声明 `readOnlyHint: false, destructiveHint: true, openWorldHint: true`（`remote update --prune` 会修剪上游已删除的本地 ref）。单行规则覆盖 `*_PASSWORD` / `*_SECRET` / `*_TOKEN` / `*_PASS` 形态的键、JSON 带引号键（含 `"Authorization": "Bearer ..."`）与 PGP 私钥块，且 `search_docs` 在整篇文档完成脱敏后再提取标题与摘要窗口；赋值语境下会放行多段本地路径及短小写根挂载名/文件名（如 `private_key=/identity`、`/tls.key`），其余前导斜杠高熵或歧义字符串按保守策略脱敏。覆盖是“尽力而为”的高置信度规则，不是完备的 DLP。`GITEA_REDACT_SECRETS=0` / `GITEA_BLOCK_SENSITIVE_PATHS=0` 可分别关闭。
 3. **资源与生命周期护栏（v2.0.3）**：

@@ -187,3 +187,24 @@ jobs:
           python3 -V
           node -v
           python3 scripts/collect-test-counts.py
+
+      - name: V7-04 targeted zero-budget consistency (per-ID, fail-closed)
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$(mktemp)"
+          rc=0
+          node --test --test-reporter=tap --test-name-pattern="V7-04-(code|docs)-zero-budget-consistency" \
+            test/search-budget.test.mjs >"$out" 2>&1 || rc=$?
+          cat "$out"
+          if [ "$rc" -ne 0 ]; then
+            echo "V7-04 FAIL: node --test exited $rc" >&2
+            exit 1
+          fi
+          for id in V7-04-code-zero-budget-consistency V7-04-docs-zero-budget-consistency; do
+            if ! grep -Eq "^[[:space:]]*ok [0-9]+ - ${id}[[:space:]]*$" "$out"; then
+              echo "V7-04 FAIL: ${id} missing, skipped or failed" >&2
+              exit 1
+            fi
+            echo "V7-04 PASS ${id}"
+          done

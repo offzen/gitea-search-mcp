@@ -2,6 +2,8 @@
 
 `v2.0+` 将项目从 DeepSeek Harness (DSH) 专属插件演进为**面向任意 MCP 宿主的通用 Gitea / Forgejo / 本地 Git 裸镜像检索引擎**（支持 Claude Desktop、Cursor、Cline、Windsurf、Codex、DSH 等），同时完整继承 `v1.2.3` 的跨平台（Linux / macOS / 原生 Windows）可靠性修复。
 
+> 注（v2.0.7）：同时配置了同步 token（`GITEA_TOKEN` 等或 `.sync-token`）和 Git 凭据助手的部署，HTTPS 同步现在只用 token：token 路径上的 git 带 `-c credential.helper=`，不再读取或写入凭据助手（`store`、`osxkeychain`、Git Credential Manager）。以前靠凭据助手里的另一份凭据完成认证的部署，需要确认 token 本身有读取权限。没有 token，或者镜像 remote 不属于 `GITEA_URL` 时，凭据助手照常工作。
+
 > 注（v2.0.6）：从 `v2.0.5` 升级无需改配置、无需重建索引。修复 `search_code` 未匹配 `repo` 过滤提示透传与最多 3 条近似仓名建议（`Did you mean`，零原始过滤输入回显）、补充向量适配器结构化脱敏故障码（`VECTOR_BAD_JSON` / `VECTOR_BAD_RESPONSE` / 白名单网络码）、完善 `search_docs` 0 命中非默认分支引导，并细化 `gts-audit` 有效搜索回合与护栏裁剪后 `zero_returned_with_hits_calls` 统计口径。无效运行配置值会给出脱敏回退提示，`doctor-mcp` 支持显式入口，向量请求在符合条件的失败后按阶段冷却，双词 FTS5 零命中可报告缺词位置（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。
 
 > 注（v2.0.5）：从 `v2.0.4` 升级无需改配置、无需重建索引。新增可选只读向量/三维 RRF 混合检索接口（`search_docs` 新增 `mode: "lexical" | "semantic" | "hybrid"` 与 `score_threshold`，`tools/call` 新增 `search_gitea_{semantic,hybrid}` / `search_gitorca_{semantic,hybrid}` 透明转发，默认关闭零行为变化，外部集合支持 `owner/repo` 与裸仓名白名单自动映射）；`config.json` 新增非敏感同步连接项 `gitea.{url, remote, git_user}`（明文 `gitea.token` 继续忽略告警不读取）；`gts --show-effective-config` 与 `bin/mcp-server --show-effective-config` 补齐 `gitea` / `vector` / `runtime_policy` 生效值与来源字典（密钥仅输出布尔标记）；Windows 未安装 `gts.exe` 时自动选用本机可信 Python ≥ 3.10 直跑包内 `bin/gts`（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。

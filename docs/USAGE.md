@@ -50,6 +50,8 @@
 
 基于每仓**默认分支**的 SQLite FTS5 索引与 jieba 中文分词，支持 BM25 相关度排序与高亮摘要提取，并可选接入外部只读向量服务执行语义或三维 RRF 混合检索。若目标可能只存在于非默认分支，改用 `search_code` 搜全部 heads，再以 `read_file(ref=...)` 精读。（兼容旧名：`search_gitea_docs` / `search_gitorca_docs` 及语义/混合别名 `search_gitea_{semantic,hybrid}` / `search_gitorca_{semantic,hybrid}`）
 
+> **编码限制**：FTS 索引只支持 UTF-8 文本。GBK、Shift_JIS、UTF-16 等非 UTF-8 文档入库时，无法解码的字节会被替换为 `U+FFFD`，标题和正文出现乱码，其中的中文等内容搜不到；这类文档每次命中还会额外读取原始对象，检索更慢。需要检索的文档请先转成 UTF-8；在转换之前，可用 `search_code` 按字节检索。
+
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `query` | string | **必填**。自然语言关键词或短语（如 `"反向代理 502 证书配置"`） |

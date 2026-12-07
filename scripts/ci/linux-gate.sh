@@ -59,6 +59,25 @@ if command -v shellcheck >/dev/null 2>&1; then
 fi
 python3 scripts/ci/check-static-invariants.py
 python3 scripts/collect-test-counts.py
+
+# v2.0.7 V7-04: the two mandatory zero-budget consistency cases must each report a plain `ok`
+# (missing, `# SKIP`/`# TODO`, or `not ok` fails the gate independently of the aggregate counts).
+v704_out="$SCRATCH/v7-04.tap"
+v704_rc=0
+node --test --test-reporter=tap --test-name-pattern="V7-04-(code|docs)-zero-budget-consistency" \
+  test/search-budget.test.mjs >"$v704_out" 2>&1 || v704_rc=$?
+cat "$v704_out"
+if [ "$v704_rc" -ne 0 ]; then
+  echo "V7-04 FAIL: node --test exited $v704_rc" >&2
+  exit 1
+fi
+for v704_id in V7-04-code-zero-budget-consistency V7-04-docs-zero-budget-consistency; do
+  if ! grep -Eq "^[[:space:]]*ok [0-9]+ - ${v704_id}[[:space:]]*$" "$v704_out"; then
+    echo "V7-04 FAIL: ${v704_id} missing, skipped or failed" >&2
+    exit 1
+  fi
+  echo "V7-04 PASS ${v704_id}"
+done
 bash scripts/respawn-mcp.sh --selftest
 
 BUILD_ROOT="$SCRATCH/python-build"

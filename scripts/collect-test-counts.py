@@ -59,6 +59,7 @@ PYTHON_SUITES = (
     "test/property-indexer-state.test.py",
     "test/documentation-contract.test.py",
     "test/vector-config.test.py",
+    "test/a2-credential-helper.test.py",
 )
 
 

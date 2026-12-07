@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0-C21325)](LICENSE)
 [![CI](https://github.com/offzen/gitea-search-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/offzen/gitea-search-mcp/actions/workflows/ci.yml)
 [![Windows CI](https://github.com/offzen/gitea-search-mcp/actions/workflows/windows-ci.yml/badge.svg)](https://github.com/offzen/gitea-search-mcp/actions/workflows/windows-ci.yml)
-[![Version](https://img.shields.io/badge/Version-v2.0.6-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.0.7-blue)](CHANGELOG.md)
 [![Archive](https://img.shields.io/badge/Archive-v0.1.1%20(Pure%20Node)-orange)](https://github.com/offzen/gitea-search-mcp/tree/legacy-0.1.x)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20(Native)-brightgreen)](docs/OPERATIONS.md#1-多场景部署与定时同步)
 [![Node](https://img.shields.io/badge/Node-%3E%3D20.11-success)](package.json)
@@ -20,6 +20,8 @@
 - **静态 Schema 导出**：`node bin/mcp-server --dump-schema [--compact] [--compact-desc]` 离线导出 Function Calling JSON Schema（不读镜像、不启子进程）。
 
 ## 快速安装
+
+**编码限制**：`search_docs` 的 FTS 索引只支持 UTF-8 文本，非 UTF-8 文档（如 GBK、UTF-16）会有损入库，乱码部分搜不到，详见 [USAGE §2.2](docs/USAGE.md)。
 
 **环境要求**：Node.js `≥ 20.11`、Python `≥ 3.10`（含 SQLite FTS5 与 `jieba`，必备依赖）、Git `≥ 2.25`；原生支持 Linux / macOS / Windows。（完整 MCP Server + CLI 请 `git clone` 源码或从 GitHub Release 下载附 Sigstore 证明的源码归档 / `.tgz` 离线安装；Release 中的 `.whl` / Python `sdist` 仅包含 Python `gts` CLI 与索引器，不含 Node MCP 服务端。）
 

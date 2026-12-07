@@ -1240,27 +1240,28 @@ converge_default_head() {
 run_git_with_https_auth() {
   # 审计 #20：Git 2.25-2.30 不支持 GIT_CONFIG_COUNT；使用全版本兼容的 `git -c credential.useHttpPath=true`
   # 显式向 git（及其 git-remote-https 子进程）注入路径上下文，确保子路径部署的私有 forge 认证与路径校验均有效。
-  if [ -n "${EXPECTED_AUTH_PATH_PREFIX:-}" ]; then
-    local _args=() _injected=0 _arg
-    for _arg in "$@"; do
-      _args+=("$_arg")
-      if [ "$_injected" -eq 0 ] && [ "$_arg" = "git" ]; then
+  # v2.0.7 A2（X-06）：token 路径在实际的 git 之后、子命令之前注入 `-c credential.helper=`，清空凭据助手列表：
+  # 助手既不会先 `get` 出一份旧凭据绕过 askpass 的 origin 校验，也不会在认证成功后 `store` 持久化 token。
+  local _args=() _injected=0 _arg
+  for _arg in "$@"; do
+    _args+=("$_arg")
+    if [ "$_injected" -eq 0 ] && [ "$_arg" = "git" ]; then
+      _args+=(-c credential.helper=)
+      if [ -n "${EXPECTED_AUTH_PATH_PREFIX:-}" ]; then
         _args+=(-c credential.useHttpPath=true)
-        _injected=1
       fi
-    done
-    GIT_ASKPASS="$GITQ_ASKPASS" GIT_ASKPASS_REQUIRE=force \
-      GITQ_ASKPASS_USER="$GIT_USER" GITQ_ASKPASS_TOKEN="$API_TOKEN" \
-      GITQ_ASKPASS_ORIGIN="$EXPECTED_AUTH_ORIGIN" \
-      GITQ_ASKPASS_PATH_PREFIX="$EXPECTED_AUTH_PATH_PREFIX" \
-      "${_args[@]}"
-  else
-    GIT_ASKPASS="$GITQ_ASKPASS" GIT_ASKPASS_REQUIRE=force \
-      GITQ_ASKPASS_USER="$GIT_USER" GITQ_ASKPASS_TOKEN="$API_TOKEN" \
-      GITQ_ASKPASS_ORIGIN="$EXPECTED_AUTH_ORIGIN" \
-      GITQ_ASKPASS_PATH_PREFIX="" \
-      "$@"
+      _injected=1
+    fi
+  done
+  if [ "$_injected" -ne 1 ]; then
+    echo "CREDENTIAL_HELPER_FAILED: run_git_with_https_auth 需要 git 命令" >&2
+    return 1
   fi
+  GIT_ASKPASS="$GITQ_ASKPASS" GIT_ASKPASS_REQUIRE=force \
+    GITQ_ASKPASS_USER="$GIT_USER" GITQ_ASKPASS_TOKEN="$API_TOKEN" \
+    GITQ_ASKPASS_ORIGIN="$EXPECTED_AUTH_ORIGIN" \
+    GITQ_ASKPASS_PATH_PREFIX="${EXPECTED_AUTH_PATH_PREFIX:-}" \
+    "${_args[@]}"
 }
 
 _read_direct_symref_file() {

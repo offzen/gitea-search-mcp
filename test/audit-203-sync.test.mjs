@@ -837,7 +837,7 @@ exit 1
   };
   spawnSync('/bin/bash', [SYNC_SRC, '-q', '-r', 'demo'], { env: stubEnv, encoding: 'utf8' });
   const logged = fs.readFileSync(argvLog, 'utf8');
-  assert.match(logged, /ARGV:-c credential\.useHttpPath=true clone --mirror/, 'must pass -c credential.useHttpPath=true directly to git (Git 2.25+ compatible)');
+  assert.match(logged, /ARGV:-c credential\.helper= -c credential\.useHttpPath=true clone --mirror/, 'must reset credential helpers (A2) and pass -c credential.useHttpPath=true directly to git (Git 2.25+ compatible)');
   assert.match(logged, /\|CFG_COUNT:$/m, 'must not depend on Git 2.31+ GIT_CONFIG_COUNT');
 
   // Live local HTTP Basic-Auth verification with real git + real askpass:

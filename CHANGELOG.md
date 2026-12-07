@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.7]
+
+### Fixed
+- Token-authenticated HTTPS fetches and clones run Git with `-c credential.helper=`. Configured credential helpers (`store`, `osxkeychain`, Git Credential Manager) are neither consulted nor written on that path, so the sync token is never persisted by a helper and a stale helper entry cannot replace it. Without a token, or for a remote whose origin does not match `GITEA_URL`, helpers work as before.
+- Documentation states that the FTS index supports UTF-8 text only. Non-UTF-8 documents (GBK, Shift_JIS, UTF-16) are indexed lossily, with undecodable bytes replaced by U+FFFD, so their content is not searchable and each hit costs extra object reads (README, USAGE §2.2). Indexing behaviour is unchanged.
+- `search_code` and `search_docs` validate `query` at dispatch, before any other argument check, and reject missing, `null`, boolean, object, array, non-finite and blank values without starting a process or issuing a network call. Previously a missing `query` searched for the literal `undefined`. Errors: `INVALID_ARGS: search_code 需要非空字符串 query。` and `搜索错误：EMPTY_QUERY: query 不能为空字符串`. Finite numbers, including `0`, are passed on unchanged, and valid strings are not trimmed. Tool schemas and aliases are unchanged.
+- The search output budget counts UTF-8 bytes in the final text, including the first line, line separators and notices. A result that fits at the exact limit keeps its rows and carries no notice. `truncateUtf8` now cuts on a UTF-8 character boundary without dropping a complete trailing character, and an oversized `search_code` / `search_docs` response (including error text) is capped at `GITEA_MAX_SEARCH_BYTES` as a final fallback.
+- Search output budgeting works in whole units: a `search_code` hit, or a `search_docs` document with its title and snippet, is kept or dropped as a whole, so a document never appears as a title alone. Status lines are charged before results. Under a small budget they are abbreviated to their status code and then omitted, lowest priority first: error codes, `SYNC_MOVED`, unmatched repo, output guardrail, redaction. The "返回 N 条/篇" count is generated after budgeting and equals the rows actually shown, matching the audit `returned_count` (including `0` when no row fits). The guardrail notice again recommends raising `GITEA_MAX_SEARCH_BYTES` and, for `search_code`, `files_only=true`. Below 256B even status codes may be cut; 1024B or more is recommended.
+
 ## [2.0.6] - 2026-12-04
 
 ### Fixed

@@ -345,21 +345,41 @@ test('search_code records accurate post-guardrail returned_count when GITEA_MAX_
   if (IS_WIN) {
     fs.writeFileSync(env.GITEA_SEARCH_CLI, `@echo off\r\npython "${path.join(ROOT, 'bin', 'gts')}" %*\r\n`);
   }
-  const client = new Client({ name: 'audit-cap-client', version: '1.0.0' });
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [path.join(ROOT, 'bin', 'mcp-server')],
-    env,
-    stderr: 'pipe',
-  });
-  await client.connect(transport);
-  try {
-    await client.callTool({ name: 'search_code', arguments: { query: 'CapNeedle', max_results: 10 } });
-  } finally {
-    await client.close();
+  async function searchWithCap(limit, extra = {}) {
+    const probe = new Client({ name: 'audit-cap-client', version: '1.0.0' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(ROOT, 'bin', 'mcp-server')],
+      env: { ...env, GITEA_MAX_SEARCH_BYTES: String(limit), ...extra },
+      stderr: 'pipe',
+    });
+    await probe.connect(transport);
+    try {
+      return (await probe.callTool({
+        name: 'search_code', arguments: { query: 'CapNeedle', max_results: 10 },
+      })).content[0].text;
+    } finally {
+      await probe.close();
+    }
   }
+
+  const output = await searchWithCap(380);
   const rec = JSON.parse(fs.readFileSync(auditPath, 'utf8').trim());
   assert.equal(rec.matched_total, 3);
   assert.equal(rec.guardrail_truncated, true);
-  assert.equal(rec.returned_count, 0, 'all oversized rows dropped while header/footer kept must report returned_count=0');
+  assert.ok(Buffer.byteLength(output) <= 380);
+  assert.match(output, /输出护栏/);
+  const hits = output.split('\n').filter((line) => /[abc]\.txt:/.test(line));
+  assert.ok(hits.length < 3, 'fixture must drop at least one result');
+  assert.equal(rec.returned_count, hits.length);
+
+  const full = await searchWithCap(131072);
+  const fullBytes = Buffer.byteLength(full);
+  assert.doesNotMatch(full, /输出护栏/);
+  assert.equal(await searchWithCap(fullBytes), full);
+  const oneShort = await searchWithCap(fullBytes - 1);
+  assert.match(oneShort, /输出护栏/);
+  assert.ok(Buffer.byteLength(oneShort) < fullBytes);
+  const tiny = await searchWithCap(4, { GITEA_MAX_LINE_BYTES: '2' });
+  assert.equal(tiny, '⚠');
 });
