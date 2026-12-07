@@ -66,7 +66,7 @@
 默认分支文档无命中时，可用 `search_code(branch=...)` 搜指定分支，再用 `read_file(ref=...)` 精读。
 
 **内容分区（`kind`）典型用途**：
-- `session`：检索导出的历次长会话记录（默认匹配 `sessions/` 与 `session-summaries.md`，可通过 `GITEA_SESSION_PATHS` 扩展中文目录如 `会话记录,复盘`），定位历史排障经验、技术决策背景与踩坑教训；
+- `session`：检索导出的历次长会话记录（默认匹配 `sessions/` 与 `session-summaries.md`，可通过 `GITEA_SESSION_PATHS` 扩展中文目录如 `会话记录,复盘`），定位历史排障经验、技术决策背景与踩坑教训。**前提**：会话导出仓必须位于 `GITEA_OWNERS` 覆盖的 owner 下，并已同步、索引。会话归档常放在独立组织（如 `archive/`），owners 只配了日常组织时，`kind: "session"` 恒为 0 命中，结果头会给出 `KIND_NOT_INDEXED`。自检方法：用任意词执行一次 `search_docs(kind: "session")`，结果头出现 `KIND_NOT_INDEXED` 即表示未收录；
 - `doc`：检索技术手册、设计文档、README 与 Runbook；
 - `config`：检索 `*.yml`、`*.toml`、`*.conf`、`*.json` 及安全模板文件（如 `*.env.example`、`*.yaml.sample`；被默认敏感路径护栏屏蔽的真实 `.env`、凭据文件不会进入索引）；
 - `script`：检索 `*.sh`、`*.bash`、`*.service`、`*.timer`、`*.socket`；当前默认分类器把 `*.py` 归入 `code`，不会被 `kind: script` 命中（如需将 `.py`/`.ts` 等源码注释纳入 FTS 检索，可设置 `GITEA_INDEX_EXTS=+.py,+.ts` 并配合 `kind: "code"`）。
@@ -134,6 +134,7 @@
 | `CANCELLED` | 客户端取消了请求，子进程组已终止 | 无需处理 |
 | `INDEX_REBUILD_REQUIRED` | 索引是 `v1.2.2` 及更早的裸仓名格式 | 执行 `gts --reindex --full`（2.0.2 因中途失败遗留的索引会自动恢复，无需此步） |
 | `VECTOR_DEGRADED` / `FTS_DEGRADED` | `search_docs(mode="hybrid")` 中外部向量服务未启用/不可达而自动降级 FTS5 词法，或 FTS5 不可用时降级向量 | 结果仍可直接消费；如需恢复双路召回，运行 `doctor-mcp` 检查外部向量端点与本地 SQLite 索引 |
+| `KIND_NOT_INDEXED` | `search_docs` 带 `kind` 过滤且 0 命中，并且所请求的部分或全部 kind 在当前 owners 范围内**没有任何文档**（例如会话归档仓不在镜像 owners 内）。`mode="hybrid"` 向量与 FTS 双路均成功时不报此码（该结论仅来自 FTS）；向量未启用/不可用而降级为 FTS 时照常报告 | **全部**请求的 kind 均缺失（提示含“换关键词重试不会产生命中”）：换关键词无效，去掉 kind 过滤或把会话归档仓所在 owner 加入 `GITEA_OWNERS` 并同步、索引，在此之前改用宿主的其它会话检索途径。**仅部分**缺失（提示含“其余已请求 kind 仍有索引”，如 `kind: "doc,session"`）：去掉缺失的 kind，或针对其余已索引 kind 换关键词重试 |
 | `VECTOR_DISABLED` / `VECTOR_UNAVAILABLE` | 显式请求 `mode="semantic"` 但未开启 `vector.enabled=true` 或外部向量端点超时/报错 | 改用 `mode="lexical"` / `mode="hybrid"`，或检查 `vector.embedding.query_url` 与 `vector.store.url` |
 
 ---
@@ -188,6 +189,8 @@
 
 利用 FTS5 + jieba 分词直接命中相关排障会话的高亮片段，无需 Agent 盲目尝试搜索或让用户重复描述背景。
 
+若 `kind: "session"` 返回 `KIND_NOT_INDEXED`，说明本镜像没有收录会话导出，不要换词反复重试（混合多个 kind 时仅部分缺失的情形见 §2.6），改用宿主提供的其它会话检索途径，并请运维把会话归档仓的 owner 加入 `GITEA_OWNERS`。查询命中候选会话后先用 `read_file` 精读，确认其中有助手正文；候选只有用户消息时，先怀疑导出不完整，而不是判定没搜到。
+
 ---
 
 ### 场景 3：全局重构或接口影响面摸排
@@ -215,10 +218,11 @@
 当检索没有返回预期结果时，请按如下顺序递进排查：
 
 1. **确认代码是否已推送**：裸镜像仅抓取 Git 远端已 push 的分支，本地未提交或未推送的工作区不在索引中。
-2. **按内容与分支分流**：中文/多词且目标在默认分支时，使用 `search_docs`；若可能位于非默认分支，使用 `search_code` 搜全部 heads，再按 `ref` 读取。
-3. **缩小关键词长度**：长句可能因标点或连字差异导致无法匹配，建议精简至 2~3 个核心技术名词。
-4. **验证仓库范围**：调用 `list_repositories` 确认目标仓库是否已被纳入同步清单。
-5. **按需触发镜像同步**：若目标是刚刚推送的提交，先显式调用一次 `sync_mirror`，再检索。它会写入镜像并更新索引；不要在循环、并发 Agent 或每次查询前默认调用。`search_code` 自 2.0.3 起严格只读，不再接受 `sync` 参数（旧调用方传入时会被忽略并在结果里标注 `SYNC_MOVED`）。
+2. **确认内容类型已收录**：带 `kind` 过滤时若出现 `KIND_NOT_INDEXED`，所列 kind 不在索引中。全部请求的 kind 均缺失时后续步骤都无效；仅部分缺失时，去掉缺失 kind 后对其余 kind 继续以下步骤。按 §2.6 处理。
+3. **按内容与分支分流**：中文/多词且目标在默认分支时，使用 `search_docs`；若可能位于非默认分支，使用 `search_code` 搜全部 heads，再按 `ref` 读取。
+4. **缩小关键词长度**：长句可能因标点或连字差异导致无法匹配，建议精简至 2~3 个核心技术名词。
+5. **验证仓库范围**：调用 `list_repositories` 确认目标仓库是否已被纳入同步清单。
+6. **按需触发镜像同步**：若目标是刚刚推送的提交，先显式调用一次 `sync_mirror`，再检索。它会写入镜像并更新索引；不要在循环、并发 Agent 或每次查询前默认调用。`search_code` 自 2.0.3 起严格只读，不再接受 `sync` 参数（旧调用方传入时会被忽略并在结果里标注 `SYNC_MOVED`）。
 
 ---
 

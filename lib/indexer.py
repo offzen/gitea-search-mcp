@@ -3279,6 +3279,45 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                             for position, status in enumerate(term_statuses, start=1)
                             if status == "missing"
                         ]
+
+                if not results and not has_more_seen and kind and has_kind:
+                    # A kind filter with no hits: report the requested kinds that have no documents at all
+                    # within the host's owner scope (ignoring query and repo), so callers stop rewording a
+                    # query that cannot match. Runs only on this zero-hit path; at most one scan across kinds.
+                    req_kinds = list(dict.fromkeys(k.strip() for k in str(kind).split(",") if k.strip()))
+                    if req_kinds:
+                        kind_params = []
+                        scope_clause = ""
+                        if owner_scope is not None:
+                            if not owner_scope:
+                                scope_clause = " AND 0"
+                            else:
+                                scope_clause = " AND (%s)" % " OR ".join(
+                                    "substr(docs_fts.repo, 1, %d) = ?" % (len(o) + 1) for o in owner_scope
+                                )
+                                kind_params = [o + "/" for o in owner_scope]
+                        if owner_scope is not None and not owner_scope:
+                            unindexed = req_kinds
+                        elif len(req_kinds) == 1:
+                            kind_sql = f"SELECT 1 FROM docs_fts WHERE docs_fts.kind = ?{scope_clause} LIMIT 1"
+                            unindexed = (
+                                req_kinds
+                                if cursor.execute(kind_sql, [req_kinds[0], *kind_params]).fetchone() is None
+                                else []
+                            )
+                        else:
+                            placeholders = ",".join("?" * len(req_kinds))
+                            kind_sql = (
+                                f"SELECT DISTINCT docs_fts.kind FROM docs_fts "
+                                f"WHERE docs_fts.kind IN ({placeholders}){scope_clause}"
+                            )
+                            present = {
+                                row[0]
+                                for row in cursor.execute(kind_sql, [*req_kinds, *kind_params]).fetchall()
+                            }
+                            unindexed = [k for k in req_kinds if k not in present]
+                        if unindexed:
+                            term_diagnostic["unindexed_kinds"] = unindexed
     except RuntimeError as exc:
         return {"total": 0, "results": [], "error": str(exc)}
     except sqlite3.Error as exc:
