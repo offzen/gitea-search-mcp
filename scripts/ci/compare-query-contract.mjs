@@ -68,13 +68,17 @@ function dump(root, compact) {
   delete base.version;
   delete cur.version;
 
-  const baseDocs = Array.isArray(base.tools) ? base.tools.find((t) => t.name === 'search_docs') : null;
-  const curDocs = Array.isArray(cur.tools) ? cur.tools.find((t) => t.name === 'search_docs') : null;
+  const baseDocs = Array.isArray(base.functions) ? base.functions.find((t) => t.name === 'search_docs') : null;
+  const curDocs = Array.isArray(cur.functions) ? cur.functions.find((t) => t.name === 'search_docs') : null;
+  let baseDesc = '';
+  let curDesc = '';
   if (!baseDocs || !curDocs) {
-    note('missing search_docs tool in schema');
+    note('missing search_docs function in schema');
   } else {
-    const matchesApproved = curDocs.description === APPROVED_SEARCH_DOCS_DESC;
-    const matchesBaseline = curDocs.description === baseDocs.description;
+    baseDesc = baseDocs.description;
+    curDesc = curDocs.description;
+    const matchesApproved = curDesc === APPROVED_SEARCH_DOCS_DESC;
+    const matchesBaseline = curDesc === baseDesc;
     if (DOCS_DESC_MODE === 'approved' && !matchesApproved) {
       note('search_docs.description does not match approved M1-5 (88409ba) text');
     } else if (DOCS_DESC_MODE === 'baseline' && !matchesBaseline) {
@@ -89,8 +93,17 @@ function dump(root, compact) {
   if (JSON.stringify(sortKeys(base)) !== JSON.stringify(sortKeys(cur))) {
     note('full schema (version and search_docs.description excluded) differs from baseline');
   }
-  if (dump(BASELINE, true) !== dump(CURRENT, true)) {
-    note('compact schema is not byte-identical to baseline');
+  const baseCompact = dump(BASELINE, true);
+  const curCompact = dump(CURRENT, true);
+  const normCompact = (raw, ver, desc) => {
+    const obj = JSON.parse(raw);
+    obj.version = '<VER>';
+    const fn = Array.isArray(obj.functions) ? obj.functions.find((t) => t.name === 'search_docs') : null;
+    if (fn) fn.description = '<DESC>';
+    return JSON.stringify(obj);
+  };
+  if (curCompact.trim().includes('\n') || normCompact(baseCompact, BASELINE_VERSION, baseDesc) !== normCompact(curCompact, CURRENT_VERSION, curDesc)) {
+    note('compact schema (excluding version and approved search_docs.description) differs from baseline');
   }
 }
 
