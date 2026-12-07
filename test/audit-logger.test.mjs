@@ -381,5 +381,5 @@ test('search_code records accurate post-guardrail returned_count when GITEA_MAX_
   assert.match(oneShort, /输出护栏/);
   assert.ok(Buffer.byteLength(oneShort) < fullBytes);
   const tiny = await searchWithCap(4, { GITEA_MAX_LINE_BYTES: '2' });
-  assert.equal(tiny, '⚠');
+  assert.equal(tiny, '返');
 });
