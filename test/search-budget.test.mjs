@@ -200,6 +200,31 @@ test('B1 engine: guardrail guidance names GITEA_MAX_SEARCH_BYTES for both tools 
   assert.doesNotMatch(docs.text, /files_only/);
 });
 
+test('B1 engine: empty or whitespace-only units are dropped instead of silently counted', () => {
+  const { budgetSearchResponse } = _internal;
+  const onlyBlank = budgetSearchResponse(codeSpec(['', '   \n  ']), 1 << 20);
+  assert.equal(onlyBlank.kept, 0);
+  assert.match(onlyBlank.text, /^返回 0 条/);
+  const mixed = budgetSearchResponse(codeSpec(['', 'acme/app@main:a.js:1:x', '  \n ']), 1 << 20);
+  assert.equal(mixed.kept, 1);
+  assert.match(mixed.text, /^返回 1 条/);
+});
+
+test('B1 engine: low-priority status lines omit before header, allowing units to survive', () => {
+  const { budgetSearchResponse } = _internal;
+  const spec = {
+    tool: 'search_code',
+    header: (n) => ({ full: `Results ${n} full header`, short: `N=${n}` }),
+    pre: [{ text: 'ERROR_DETAIL', priority: 1, code: 'ERR' }],
+    units: ['U1'],
+    post: [{ text: '⚠️ 安全护栏：已自动脱敏 1 处疑似密钥', priority: 5, code: '⚠️ SECRET_REDACTED' }],
+  };
+  // Budget fits `N=1` (3) + `ERR` (3) + `U1` (2) + 2 newlines = 10B, but NOT with `⚠️ SECRET_REDACTED` (19B).
+  const out = budgetSearchResponse(spec, 12);
+  assert.equal(out.kept, 1);
+  assert.match(out.text, /^N=1\nERR\nU1$/);
+});
+
 // ── 真实 stdio：wrap() 之后的最终 MCP 文本 ─────────────────────────────────────
 function makeFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-b1-budget-'));
@@ -231,13 +256,13 @@ function makeFixture(t) {
   return { env, codeJson, docsJson, errFile, auditLog };
 }
 
-async function call(fx, budget, name, args) {
+async function call(fx, budget, name, args, extraEnv = {}) {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
   fs.rmSync(fx.auditLog, { force: true });
   const transport = new StdioClientTransport({
     command: process.execPath, args: [path.join(ROOT, 'bin', 'mcp-server')],
-    env: { ...fx.env, GITEA_MAX_SEARCH_BYTES: String(budget) }, stderr: 'pipe',
+    env: { ...fx.env, GITEA_MAX_SEARCH_BYTES: String(budget), ...extraEnv }, stderr: 'pipe',
   });
   const client = new Client({ name: 'b1-budget', version: '1.0.0' }, { capabilities: {} });
   await client.connect(transport);
@@ -372,9 +397,9 @@ const V704_REPO = `acme/${'very-long-repository-name-'.repeat(12)}x`;
 const V704_REF = `refs/heads/${'feature-branch-segment-'.repeat(12)}y`;
 const V704_BUDGET = 256;
 
-function assertZeroBudgetConsistency(r, tool, unitRe) {
+function assertZeroBudgetConsistency(r, tool, unitRe, maxBytes = V704_BUDGET) {
   assert.equal(r.isError, false, `${tool}: response must succeed\n${r.text}`);
-  assert.ok(bytes(r.text) <= V704_BUDGET, `${tool}: ${bytes(r.text)}B > ${V704_BUDGET}B`);
+  assert.ok(bytes(r.text) <= maxBytes, `${tool}: ${bytes(r.text)}B > ${maxBytes}B`);
   assert.doesNotMatch(r.text, /�/, tool);
   assert.equal(r.rec.tool, tool, `${tool}: the audit entry for this call must exist`);
   assert.ok(Object.prototype.hasOwnProperty.call(r.rec, 'returned_count'), `${tool}: audit entry must carry returned_count`);
@@ -396,6 +421,8 @@ test('V7-04-code-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   const r = await call(fx, V704_BUDGET, 'search_code', { query: 'needle', max_results: 10 });
   assertZeroBudgetConsistency(r, 'search_code', /^acme\/very-long-repository-name-/);
   assert.equal(r.rec.matched_total, rows.length, 'search_code: matched_total keeps the pre-budget hit count');
+  const rSmallLine = await call(fx, 64, 'search_code', { query: 'needle', max_results: 10 }, { GITEA_MAX_LINE_BYTES: '64' });
+  assertZeroBudgetConsistency(rSmallLine, 'search_code', /^acme\/very-long-repository-name-/, 64);
 });
 
 test('V7-04-docs-zero-budget-consistency', { timeout: 60000 }, async (t) => {
@@ -405,6 +432,10 @@ test('V7-04-docs-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   fs.writeFileSync(fx.codeJson, JSON.stringify({ results: [], total: 0, repos_hit: 0, repos_scanned: 1 }));
   const r = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' });
   assertZeroBudgetConsistency(r, 'search_docs', /^• \[/);
+  const rLine1 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '1' });
+  assertZeroBudgetConsistency(rLine1, 'search_docs', /^• \[/);
+  const rSmallLine = await call(fx, 64, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '64' });
+  assertZeroBudgetConsistency(rSmallLine, 'search_docs', /^• \[/, 64);
 });
 
 // ── M1-5：suppressZeroScopeHint 经 budgetSearchResponse 与 wrap() 的最终 MCP 文本（跨平台假 CLI）────────
