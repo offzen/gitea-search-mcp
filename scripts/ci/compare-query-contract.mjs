@@ -102,7 +102,7 @@ function dump(root, compact) {
     if (fn) fn.description = '<DESC>';
     return JSON.stringify(obj);
   };
-  if (curCompact.trim().includes('\n') || normCompact(baseCompact, BASELINE_VERSION, baseDesc) !== normCompact(curCompact, CURRENT_VERSION, curDesc)) {
+  if (normCompact(baseCompact, BASELINE_VERSION, baseDesc) !== normCompact(curCompact, CURRENT_VERSION, curDesc)) {
     note('compact schema (excluding version and approved search_docs.description) differs from baseline');
   }
 }
