@@ -434,6 +434,10 @@ test('V7-04-docs-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   assertZeroBudgetConsistency(r, 'search_docs', /^• \[/);
   const rLine1 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '1' });
   assertZeroBudgetConsistency(rLine1, 'search_docs', /^• \[/);
+  fs.writeFileSync(fx.docsJson, JSON.stringify({ results: [{ repo: 'r', ref: 'x', path: 'docs/report final.md', title: 'a deliberately long title', snippet: 'needle' }], total: 1, total_relation: 'eq' }));
+  const rSpace = await call(fx, 512, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '39' });
+  assertZeroBudgetConsistency(rSpace, 'search_docs', /^•/, 512);
+  fs.writeFileSync(fx.docsJson, JSON.stringify({ results: rows, total: rows.length, total_relation: 'eq' }));
   const rLine5 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '5' });
   assertZeroBudgetConsistency(rLine5, 'search_docs', /^•/);
   const rLine3 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '3' });

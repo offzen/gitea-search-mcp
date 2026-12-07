@@ -154,8 +154,13 @@ for (const q of [0, 123]) {
 CASES.push({ vector: false, name: 'search_code', arguments: { query: 'x', sync: true } });
 for (const family of ['gitea', 'gitorca']) {
   for (const suffix of ['', '_docs', '_semantic', '_hybrid']) {
-    CASES.push({ vector: true, name: `search_${family}${suffix}`, arguments: { query: 0 } });
+    CASES.push({ vector: true, name: `search_${family}${suffix}`, arguments: { query: 'needle' } });
   }
+}
+
+CASES.push({ vector: true, name: 'search_code', arguments: { query: 'needle' } });
+for (const mode of [undefined, 'semantic', 'hybrid']) {
+  CASES.push({ vector: true, name: 'search_docs', arguments: { query: 'needle', ...(mode ? { mode } : {}) } });
 }
 
 async function runCases(root, embedPort) {
@@ -194,6 +199,21 @@ try {
   const port = embed.address().port;
   const base = await runCases(BASELINE, port);
   const cur = await runCases(CURRENT, port);
+  // Successful lexical work and semantic failures must remain distinguishable.
+  for (const family of ['gitea', 'gitorca']) {
+    for (const suffix of ['', '_docs', '_semantic', '_hybrid']) {
+      const alias = cur.find((r) => r.case.name === `search_${family}${suffix}`);
+      const name = suffix ? 'search_docs' : 'search_code';
+      const mode = ['_semantic', '_hybrid'].includes(suffix) ? suffix.slice(1) : undefined;
+      const canonical = cur.find((r) => r.case.name === name && r.case.arguments.query === 'needle' && r.case.arguments.mode === mode);
+      if (!alias || !canonical || alias.isError !== canonical.isError || alias.argv !== canonical.argv || alias.text !== canonical.text) {
+        note(`alias runtime behaviour differs: search_${family}${suffix}`);
+      }
+    }
+  }
+  const semantic = cur.find((r) => r.case.name === 'search_docs' && r.case.arguments.query === 'needle' && r.case.arguments.mode === 'semantic');
+  const hybrid = cur.find((r) => r.case.name === 'search_docs' && r.case.arguments.query === 'needle' && r.case.arguments.mode === 'hybrid');
+  if (semantic.isError === hybrid.isError && semantic.argv === hybrid.argv) note('fixture does not distinguish semantic and hybrid');
   for (let i = 0; i < base.length; i++) {
     const a = base[i];
     const b = cur[i];
