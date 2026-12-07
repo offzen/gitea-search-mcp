@@ -117,6 +117,9 @@ test('resolveRefOid separates git execution errors from a missing ref (Stage 1b 
     { code: null, timedOut: true },
     { code: -1, err: 'Error: spawn git ENOENT' },
     { code: 127, err: 'git: not found' },
+    { code: 128, err: "fatal: not a git repository: '/x'" },
+    { code: 128, err: "fatal: detected dubious ownership in repository at '/x'" },
+    { code: 128, err: '' },
     { code: null },
   ]) {
     const r = await _internal.resolveRefOid('/x', 'main', undefined, fakeRun(res));
