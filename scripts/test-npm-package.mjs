@@ -156,6 +156,9 @@ try {
 
   extractTgz(tarball, unpackDir);
   const pkgRoot = path.join(unpackDir, 'package');
+  const packedPkg = JSON.parse(fs.readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
+  assert.equal(packedPkg.version, pkg.version, 'npm tarball package.json version differs from source');
+  console.log(`PACKAGE_VERSION_OK npm tarball Version=${packedPkg.version}`);
 
   // 1. Verify required user-facing files are bundled
   const requiredPaths = [

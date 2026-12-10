@@ -1398,7 +1398,8 @@ def main():
             ap.error("使用 -D/--doc 时需要一个搜索模式")
         # 当用户显式传入 -r/--repo 但镜像中没有任何仓匹配时，属于“范围过滤后 0 命中”而非系统故障。
         # 若直接进 SQLite 或 die()，要么丢掉“仓名不在镜像”提示，要么无 JSON 输出导致 MCP 报 UNKNOWN_FAILURE。
-        if a.repo and not pick_repos(a.repo):
+        doc_repos, doc_inventory = pick_repos(a.repo, return_inventory=True) if a.repo else ([], [])
+        if a.repo and not doc_repos:
             note_msg = "REPO_NOT_IN_MIRROR: 镜像里没有匹配该 -r 的仓；用 gts --repos 查看可用仓名"
             if a.json:
                 print(json.dumps({
@@ -1407,6 +1408,8 @@ def main():
                     "repos_hit": 0,
                     "repos_scanned": 0,
                     "repo_unmatched": list(a.repo),
+                    # v2.0.8 P5：与代码检索同一 owner 可见清单（pick_repos）、同一算法与限额（suggest_repos）。
+                    "repo_suggestions": suggest_repos(a.repo, doc_inventory),
                     "note": note_msg,
                 }, ensure_ascii=False, indent=1))
             else:

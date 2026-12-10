@@ -2,9 +2,11 @@
 """Lightweight public-tree hygiene and secret/internal-coordinate scanner.
 
 Ensures tracked files contain no private keys, credential tokens, or internal-only
-endpoints before pushing or releasing to the public repository. Custom internal
-patterns can be supplied via GITEA_HYGIENE_FORBIDDEN_REGEX without hardcoding
-private infrastructure names in this script.
+endpoints before pushing or releasing to the public repository. Internal host and
+domain patterns are supplied only via GITEA_HYGIENE_FORBIDDEN_REGEX (kept in private
+configuration); this script never hardcodes private infrastructure names. Pass
+--require-env-rules to fail closed when that variable is unset or empty. The env rule
+also applies to this script itself, so internal names cannot be hidden here.
 """
 from __future__ import annotations
 
@@ -36,8 +38,15 @@ BUILTIN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gitlab-pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("rfc1918-http-endpoint", re.compile(r"https?://(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?:[:/]|$)")),
-    ("internal-ddns-domain", re.compile(r"\b[a-z0-9.-]+\.orca\.kdns\.fr\b", re.IGNORECASE)),
+    # Generic `sk-` style API keys (optionally `sk-<scope>-...`); obvious test placeholders
+    # (FAKE/EXAMPLE/dummy/xxxx bodies or alphabet/digit runs) are not reported.
+    ("sk-api-key", re.compile(
+        r"\bsk-(?:[a-z]+-)?"
+        r"(?![A-Za-z0-9_-]*(?:FAKE|[Ff]ake|EXAMPLE|[Ee]xample|DUMMY|[Dd]ummy|XXXX|xxxx|abcdefghij|0123456789|1234567890))"
+        r"[A-Za-z0-9_-]{20,}"
+    )),
 )
+ENV_RULE_LABEL = "env-custom-forbidden"
 
 
 def git(*args: str) -> subprocess.CompletedProcess[bytes]:
@@ -48,6 +57,36 @@ def git(*args: str) -> subprocess.CompletedProcess[bytes]:
         capture_output=True,
         check=True,
     )
+
+
+def selftest_rules() -> int:
+    """Synthetic controls for the built-in rules; secrets are assembled at runtime, never stored literally."""
+    rng = 0x2545F491
+    body = ""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    for _ in range(40):
+        rng = (rng * 1103515245 + 12345) & 0x7FFFFFFF
+        body += alphabet[rng % len(alphabet)]
+    sk = "sk" + "-"
+    controls = [
+        ("sk-random", f"api_key = {sk}{body}", "sk-api-key"),
+        ("sk-scoped-random", f'"{sk}proj-{body}"', "sk-api-key"),
+        ("sk-short", f"{sk}{body[:12]}", None),
+        ("sk-placeholder-fake", f"{sk}FAKEFAKEFAKEFAKEFAKEFAKE1234", None),
+        ("sk-placeholder-alpha", f"{sk}proj-abcdefghijklmnopqrstuvwxyz123456", None),
+        ("sk-placeholder-digits", f"{sk}live-1234567890abcdefghijklmnop", None),
+        # "task" + "-" == "task-": the "sk-" inside it follows the word char "a", so only the
+        # leading \b keeps the rule from matching (dropping \b makes this control MISMATCH).
+        ("sk-inside-word", f"task{sk[2:]}{body}", None),
+    ]
+    mismatches = 0
+    for name, line, expected in controls:
+        hits = [label for label, pattern in BUILTIN_RULES if pattern.search(line)]
+        ok = hits == ([expected] if expected else [])
+        mismatches += not ok
+        print(f"HYGIENE_RULE_CONTROL {name} expected={expected or '-'} hits={','.join(hits) or '-'} {'MATCH' if ok else 'MISMATCH'}")
+    print(f"HYGIENE_RULE_SELFTEST controls={len(controls)} mismatches={mismatches}")
+    return 1 if mismatches else 0
 
 
 def main() -> int:
@@ -68,7 +107,19 @@ def main() -> int:
         action="store_true",
         help="Fail closed if no valid commit history range (origin/main..HEAD or <prev_v_tag>..HEAD) can be established",
     )
+    ap.add_argument(
+        "--require-env-rules",
+        action="store_true",
+        help="Fail closed if GITEA_HYGIENE_FORBIDDEN_REGEX (private internal-host patterns) is unset or empty",
+    )
+    ap.add_argument(
+        "--selftest-rules",
+        action="store_true",
+        help="Check the built-in rules against synthetic positives and test placeholders, then exit",
+    )
     args = ap.parse_args()
+    if args.selftest_rules:
+        return selftest_rules()
     if args.worktree_only and args.require_history:
         print("HYGIENE_FAILED: --worktree-only and --require-history are mutually exclusive", file=sys.stderr)
         return 2
@@ -81,16 +132,23 @@ def main() -> int:
 
     rules = list(BUILTIN_RULES)
     extra = os.environ.get("GITEA_HYGIENE_FORBIDDEN_REGEX", "").strip()
+    if not extra and args.require_env_rules:
+        print("HYGIENE_FAILED: --require-env-rules set but GITEA_HYGIENE_FORBIDDEN_REGEX is unset or empty", file=sys.stderr)
+        return 2
+    env_rules: list[tuple[str, re.Pattern[str]]] = []
     if extra:
-        rules.append(("env-custom-forbidden", re.compile(extra)))
+        try:
+            env_rules.append((ENV_RULE_LABEL, re.compile(extra)))
+        except re.error as exc:
+            print(f"HYGIENE_FAILED: GITEA_HYGIENE_FORBIDDEN_REGEX does not compile ({type(exc).__name__})", file=sys.stderr)
+            return 2
+    rules += env_rules
 
     tracked = [p for p in git("ls-files", "-z").stdout.decode("utf-8", "surrogateescape").split("\0") if p]
     findings: list[str] = []
     self_rel = "scripts/check-public-hygiene.py"
 
     for rel in tracked:
-        if rel == self_rel:
-            continue
         path = ROOT / rel
         if not path.is_file() or path.is_symlink():
             continue
@@ -99,7 +157,7 @@ def main() -> int:
             continue
         text = raw.decode("utf-8", "replace")
         for lineno, line in enumerate(text.splitlines(), 1):
-            for label, pattern in rules:
+            for label, pattern in (env_rules if rel == self_rel else rules):
                 if pattern.search(line):
                     findings.append(f"{rel}:{lineno}: matched {label}")
 
@@ -181,10 +239,8 @@ def main() -> int:
                 if ln.startswith("+++ b/"):
                     cur_file = ln[6:]
                 elif ln.startswith("+") and not ln.startswith("+++"):
-                    if cur_file == self_rel:
-                        continue
                     body_ln = ln[1:]
-                    for label, pattern in rules:
+                    for label, pattern in (env_rules if cur_file == self_rel else rules):
                         if pattern.search(body_ln):
                             findings.append(f"commit:{short}:{cur_file}: matched {label}")
 

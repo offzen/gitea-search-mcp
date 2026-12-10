@@ -129,6 +129,76 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIn(f"Version-v{version}-blue", readme)
         self.assertRegex(changelog, rf"(?m)^## \[{re.escape(version)}\](?:\s|$)")
 
+    def test_v208_changelog_records_the_two_c5_review_corrections(self) -> None:
+        """The shipped CHANGELOG must keep the two C5 review-correction rules of the 2.0.8 gate.
+
+        CHANGELOG.md is inside the published npm package (package.json "files"), so an omitted rule
+        ships to users and cannot be corrected without a new release OID. This asserts semantic
+        markers only (error codes / API identifiers), never exact prose, so editorial rewording of
+        the section does not fail the gate while dropping a rule does.
+        """
+        changelog = self.read("CHANGELOG.md")
+        section = re.search(r"(?ms)^## \[2\.0\.8\](.*?)(?=^## \[|\Z)", changelog)
+        self.assertIsNotNone(section, "CHANGELOG.md must contain a [2.0.8] section")
+        body = section.group(1)
+
+        # Rule 1: an unterminated TAP YAML diagnostics block is classified as incomplete TAP.
+        self.assertIn(
+            "incomplete_tap",
+            body,
+            "The [2.0.8] CHANGELOG section must record that an unterminated TAP YAML diagnostics "
+            "block is classified INVALID(incomplete_tap) (C5 review correction).",
+        )
+        self.assertRegex(
+            body,
+            r"(?i)yaml",
+            "The [2.0.8] CHANGELOG section must name the TAP YAML diagnostics block for the "
+            "unterminated-terminator rule (C5 review correction).",
+        )
+
+        # Rule 2: async fixtures await the child exit before asserting frames.
+        self.assertIn(
+            "ERR_FIXTURE_INFRA",
+            body,
+            "The [2.0.8] CHANGELOG section must record that a guard timeout, signal termination or "
+            "missing exit status raises ERR_FIXTURE_INFRA (C5 review correction).",
+        )
+        self.assertTrue(
+            "awaitChildExit" in body or "child exit" in body.lower(),
+            "The [2.0.8] CHANGELOG section must record that the fixture awaits the child exit "
+            "before asserting frames (C5 review correction).",
+        )
+
+    def test_v208_changelog_states_where_repo_suggestions_are_redacted(self) -> None:
+        """`gts -D --json` prints raw `repo_suggestions`; only the MCP server redacts them when rendering.
+
+        The original [2.0.8] P5 entry claimed the CLI applied "the same ... redaction as `search_code`",
+        which the CLI does not do. The entry must say the CLI JSON carries raw repository names and
+        that redaction happens at MCP rendering, and must not reintroduce the CLI redaction claim.
+        """
+        changelog = self.read("CHANGELOG.md")
+        section = re.search(r"(?ms)^## \[2\.0\.8\](.*?)(?=^## \[|\Z)", changelog)
+        self.assertIsNotNone(section, "CHANGELOG.md must contain a [2.0.8] section")
+        body = section.group(1)
+        p5 = next((ln for ln in body.splitlines() if "repo_suggestions" in ln and "gts -D --json" in ln), None)
+        self.assertIsNotNone(p5, "The [2.0.8] P5 entry must describe `gts -D --json` `repo_suggestions`")
+        self.assertNotRegex(
+            p5,
+            r"(?i)limit\s+and\s+redaction\s+as\s+`search_code`",
+            "The [2.0.8] P5 entry must not claim the `gts -D --json` CLI output is redacted (R2).",
+        )
+        # Semantic markers, not verbatim prose: rewording passes, dropping either claim fails.
+        self.assertRegex(
+            p5,
+            r"(?i)\bCLI\b[^.;]*\braw\b[^.;]*\brepository names\b",
+            "The [2.0.8] P5 entry must state that the CLI JSON output carries raw repository names (R2).",
+        )
+        self.assertRegex(
+            p5,
+            r"(?i)\bredact\w*\b[^.;]*\bMCP\b[^.;]*\brender",
+            "The [2.0.8] P5 entry must state that redaction happens when the MCP server renders it (R2).",
+        )
+
     def test_readme_and_changelog_stay_free_of_retired_governance_jargon(self) -> None:
         readme = self.read("README.md")
         for retired_phrase in ("exact-SHA 的 provenance", "私有 GitHub staging", "重新冻结 D/P", "版本号本身不证明工作树已通过发布门禁"):
@@ -178,6 +248,14 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIn("GITEA_PERF_LOG", operations)
         self.assertIn("GITEA_PERF_LOG=0", boundaries)
         self.assertIn("v2.0.4", upgrading)
+        # v2.0.8 stdin EOF: CANCELLED only covers started children; the upgrade note must keep the
+        # SHUTTING_DOWN split and the documented hybrid / read_file exceptions (cross-family D2-01/D2-02).
+        eof_note = next((ln for ln in upgrading.splitlines() if ln.startswith("> 注（v2.0.8）")), "")
+        for marker in ("CANCELLED", "SHUTTING_DOWN", "FTS_DEGRADED", "REF_NOT_FOUND", "PATH_NOT_FOUND"):
+            self.assertIn(marker, eof_note, f"UPGRADING.md v2.0.8 note must mention {marker} for stdin EOF")
+        cancelled_row = next((ln for ln in usage.splitlines() if ln.startswith("| `CANCELLED` |")), "")
+        self.assertIn("子进程已启动", cancelled_row, "USAGE.md CANCELLED row must scope stdin EOF to started children")
+        self.assertIn("SHUTTING_DOWN", cancelled_row, "USAGE.md CANCELLED row must point not-started requests to SHUTTING_DOWN")
         self.assertIn("v2.0.5", upgrading)
         self.assertIn("GITEA_GIT_USER", operations)
         self.assertIn("runtime_policy", operations)

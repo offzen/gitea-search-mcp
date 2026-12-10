@@ -45,6 +45,7 @@ bin/gts -D "Architecture"
 连接私有 Gitea / Forgejo 实例时，请使用**只读 Access Token 或只读 Deploy Key**：
 - 在 Gitea 用户设置 -> 应用（Applications）中生成 Token，仅勾选 `repo:read`（及可选 `organization:read`）；
 - 严禁授予 `repo:write` 或 `admin` 权限。
+- 同步 worker 及其 git / ssh / 代理 / 凭据助手子进程可从环境读取该 token（X-01 已知限制，计划 v2.1 修复，见 [§4.1](#41-已知限制)）。
 
 #### 步骤 3：首次同步与周期性 Cron 刷新
 
@@ -194,7 +195,7 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 | `GITEA_VENV_PATH` | `GITQ_VENV_PATH` | — | 指定含 `jieba` 的 Python 虚拟环境路径 |
 | `GITEA_ALLOW_NO_JIEBA` | `GITQ_ALLOW_NO_JIEBA` | `0` | 设为 `1` 时显式允许无 `jieba` 环境仅建英文索引 |
 | `GITEA_URL` | `GITEA_API_BASE` / `GITQ_API_BASE` | `https://git.example.com`（或 `config.json` `gitea.url`） | `sync.sh` / `sync_mirror` 访问的 Gitea / Forgejo 实例地址（禁止内嵌 `userinfo@`） |
-| `GITEA_TOKEN` | `GITEA_API_TOKEN` / `GITQ_API_TOKEN` | —（可放 `<mirror_root>/.sync-token`） | `sync.sh` 使用的只读 API Token |
+| `GITEA_TOKEN` | `GITEA_API_TOKEN` / `GITQ_API_TOKEN` | —（可放 `<mirror_root>/.sync-token`） | `sync.sh` 使用的只读 API Token；v2.0.8 起 MCP 服务端的只读子进程（`search_code`、`search_docs`、`list_repositories`、`read_file` 经 `run()` 启动的调用）以及 `gts --help` 身份探测、Windows Python 版本探测不再继承这些变量及 `API_TOKEN`、`GITQ_ASKPASS_TOKEN`（Windows 按不区分大小写匹配）；`sync_mirror` 子进程照常收到。其余子进程（如终止进程树用的 `ps` / `taskkill`）仍继承服务端完整环境，本版未收窄 |
 | `GITEA_REMOTE` / `GITEA_SSH_HOST` | `GITQ_REMOTE` / `GITQ_SSH_HOST` | `gitea`（或 `config.json` `gitea.remote`）/ — | `sync.sh` SSH 克隆别名（`~/.ssh/config`）与可选 SSH 管理端枚举主机 |
 | `GITEA_GIT_USER` | `GITQ_GIT_USER` | `git`（或 `config.json` `gitea.git_user`） | `sync.sh` HTTPS 克隆通道使用的用户名 |
 | `GITQ_ENUM` / `GITQ_TRANSPORT` / `GITQ_JOBS` | — | `auto` / `auto` / `6` | `sync.sh` 仓库枚举（`auto`/`api`/`ssh`）、克隆通道（`auto`/`ssh`/`https`）与并发度 |
@@ -249,12 +250,20 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
    - `read_file` 先取对象大小，超过 `GITEA_MAX_BLOB_BYTES` 直接 `FILE_TOO_LARGE`；任一子进程输出超过 `GITEA_MAX_CHILD_OUTPUT_BYTES` 即终止并返回 `OUTPUT_TOO_LARGE`，不再整块读入 Node 内存；
    - 工具调用并发受 `GITEA_MAX_CONCURRENCY` 限制（超出排队，排队中被取消的请求不会启动子进程）；
    - 尊重 MCP 请求取消：POSIX 上子进程运行在独立进程组，取消 / 超时 / 宿主断开 / 服务退出时整组终止（`gts` → `git grep` / `sync.sh` 不留孤儿）；
+   - stdin EOF（v2.0.8，只改错误映射）：客户端关闭输入时，在途只读请求的结果为 `CANCELLED`（EOF 文案），排队或已获槽未启动的请求为 `SHUTTING_DOWN`，执行槽封口后不再启动新子进程。清理信号、退出方式与时机、活动 `sync_mirror` 的信号与结果文本（含回滚）、超时 / 输出超限 / 客户端取消这些 EOF 前已确定的结果均与 v2.0.7 相同。**不承诺**：回包时限与送达（与 v2.0.7 相同，stdout 仍可写时由现有流程写出）、EOF 后继续交付结果、向量 HTTP 分支的取消。以下子操作保持 v2.0.7 行为：`read_file` 的 ref / 路径建议辅助调用被 EOF 终止或封口时静默丢弃建议，仍返回已确定的 `REF_NOT_FOUND` / `PATH_NOT_FOUND`；`search_docs(mode="hybrid")` 向量分支成功、词法分支被 EOF 终止或封口时返回 `FTS_DEGRADED` 与向量结果。两者都不输出 `rc=null`；
    - `ref` 白名单（拒绝以 `-` 开头及 `:`、空白、控制字符），防止被 `git` 当作选项解析。
 4. **Windows 子进程与跨平台执行护栏**：
    - 原生 `.exe` / `.com` 始终以 `shell: false` 直执行，完全绕过 `cmd.exe`；
    - 仅 `.cmd` / `.bat` 降级入口经 `cmd /d /s /c`：进入 shell 前先**拒绝 NUL、CR/LF** 以及会触发二次解析的 `% ! ^ & | < >`，其余参数再按 Windows 引号规则逐一定界（`/s` 仅控制外层引号剥离，不单独构成注入防护）；
    - `PATH` 自动探测只接受绝对路径目录（拒绝空项、`.` 与相对目录），防止不可信工作目录同名程序植入；
    - 索引锁在 POSIX 采用 `fcntl.flock`，在 Windows 采用显式 `seek(0)` 对齐的 `msvcrt.locking` 字节区间排他锁。
+
+
+### 4.1 已知限制
+
+- **X-01：同步 worker 环境可读 API token（计划 v2.1 修复）**：`scripts/sync.sh` 仍把 `API_TOKEN` 导出到同步 worker 的环境。worker 及其启动的 `git`、`ssh`、代理和凭据助手子进程都能从环境读到该 token。v2.0.7 的 A2 只对匹配 `GITEA_URL` 的 token 路径屏蔽凭据助手（`-c credential.helper=`），不清除环境变量。v2.0.8 的 C11 只收窄 MCP 服务端只读与探测子进程的环境，**不改变** `sync.sh` 及其 worker 继承 token 的行为。缓解：使用只读、最小权限的 token（见 §1.2 步骤 2）；同步主机不配置、不运行不可信的 git 扩展（自定义凭据助手、`core.sshCommand`、代理命令、钩子等）。完整的凭据传递重构计划在 v2.1。
+- **外部向量端点由部署方信任，不在 SSRF 防护范围**：`vector.embedding.query_url` 与 `vector.store.url` 由部署方配置，服务端按配置原样请求。适配器只拒绝 HTTP 重定向（`redirect: 'error'`）、内嵌凭据（`userinfo@`）和超限响应，不拦截环回、私网或链路本地地址，也不防 DNS 重绑定。只配置你信任的端点，并且不要让不可信方修改 `config.json` 或 `GITEA_*` 向量环境变量。
+- **`search_docs(mode="semantic")` 不给仓名建议（v2.0.8）**：`repo` 未匹配时，`lexical` 与使用词法结果的 `hybrid` 会附 `Did you mean`；`semantic` 走独立的向量仓过滤路径，本版不给建议（见 §5.1）。
 
 ---
 
@@ -269,6 +278,8 @@ pyinstaller --onedir --name gts --hidden-import=indexer --hidden-import=config -
 - **双词查询零命中诊断**：`search_docs` 对**分词后为 2 个有效词项**的查询保留 AND。零命中时，FTS5 在相同 owner、repo 和 kind 范围内检查这两个有效词项，显示缺失词项的位置，或提示两个分词各自命中但没有共同出现（若 2 个原始词经 jieba 分词后达到 ≥ 3 个有效词项，仍按既有有界 OR 回退处理）。CLI JSON 的 `missing_term_positions` 使用从 1 开始的词项位置，空数组表示两个分词各自都有命中。启用敏感路径过滤时，每个词最多检查 256 条候选路径。扫描达到上限且仍无法确定结果时，省略该字段。
 
 - **向量服务熔断**：向量检索按调用阶段、端点、Qdrant 集合及当前凭据隔离故障。HTTP 401、嵌入或 Qdrant 的 403 立即打开熔断。通用 HTTP 向量存储连续 3 次 403，或任一阶段连续 2 次连接被拒绝，也会打开熔断。60 秒后允许一次探测，成功后恢复。最多保留 256 个熔断状态。达到上限时优先淘汰空闲且已关闭或冷却已到期的记录，必要时也会淘汰仍在冷却的空闲记录，该键可提前重试。如果所有记录都在处理请求，新键照常请求，当前调用不记录熔断状态。熔断期间，`hybrid` 会报告 `VECTOR_DEGRADED` 并使用 FTS5，`semantic` 会返回 `VECTOR_UNAVAILABLE`。
+- **`search_docs` 仓名建议（v2.0.8）**：`repo` 未匹配时，`gts -D --json` 输出 `repo_suggestions`（`rc=0`），与代码检索共用 `GITEA_OWNERS` 可见清单、编辑距离算法、最多三项的限额与脱敏；MCP 在 `lexical` 与使用词法结果的 `hybrid`（含降级）中以普通说明行显示 `Did you mean`，小预算时整行省略。**已知限制**：`mode="semantic"` 走独立的向量仓过滤路径，本版不给仓名建议，计划在后续版本评估。
+- **hybrid 降级计时（v2.0.8）**：`VECTOR_DEGRADED`（向量启用但失败，含超时与熔断短路）与 `FTS_DEGRADED` 的首行耗时改为服务端经过时间（单调时钟，覆盖并行段的等待），并分列词法内部耗时与向量分支耗时（失败时为到失败为止的时长），各阶段不相加。FTS 未给出内部耗时时只显示经过时间。向量未启用的降级、`semantic` 与双路成功的耗时口径不变；审计字段 `internal_ms` / `embed_ms` / `vector_ms` 不变。
 
 ### 5.2 常见故障速查表
 

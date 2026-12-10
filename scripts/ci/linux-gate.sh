@@ -4,13 +4,22 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)"
 
-git_safe() {
+# v2.0.8 C6: fixed query-contract baseline (full OID; never skipped when absent).
+QUERY_CONTRACT_BASELINE_OID="c2a611c1ad350281e2d74f28fad26c552392d88b"
+
+git_at() {
+  local dir="$1"
+  shift
   local -a unset_args=()
   local key
   while IFS= read -r key; do
     unset_args+=("-u" "$key")
   done < <(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p')
-  env ${unset_args[@]+"${unset_args[@]}"} git --no-pager -c core.fsmonitor= -c core.quotepath=false -C "$ROOT_DIR" "$@"
+  env ${unset_args[@]+"${unset_args[@]}"} git --no-pager -c core.fsmonitor= -c core.quotepath=false -C "$dir" "$@"
+}
+
+git_safe() {
+  git_at "$ROOT_DIR" "$@"
 }
 
 if ! git_safe diff --no-ext-diff --no-textconv --quiet || ! git_safe diff --no-ext-diff --no-textconv --cached --quiet; then
@@ -54,14 +63,53 @@ mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$npm_config_cache" "$PIP_
 cd "$ROOT_DIR"
 npm ci --ignore-scripts --no-audit --no-fund
 python3 -c 'import jieba, yaml' >/dev/null
-if command -v shellcheck >/dev/null 2>&1; then
-  bash scripts/ci/check-shellcheck.sh
+if ! command -v shellcheck >/dev/null 2>&1; then
+  echo "SHELLCHECK_FAIL: required by the Linux release gate" >&2
+  exit 69
 fi
+bash scripts/ci/check-shellcheck.sh
 python3 scripts/ci/check-static-invariants.py
-python3 scripts/collect-test-counts.py
+python3 scripts/collect-test-counts.py --selftest-windows-tap
+
+# v2.0.8 C6: query contract vs. the fixed baseline, materialized from local Git objects
+# (works for U2 clones and offline bundles alike). A missing baseline commit fails the gate.
+# The same checkout is the P1-D-baseline entry, so it is materialized before the suite runs.
+if ! git_safe cat-file -e "${QUERY_CONTRACT_BASELINE_OID}^{commit}" 2>/dev/null; then
+  echo "QUERY_CONTRACT FAIL: baseline commit ${QUERY_CONTRACT_BASELINE_OID} missing from local objects" >&2
+  exit 69
+fi
+QC_BASELINE="$SCRATCH/query-contract-baseline"
+git_safe clone -q --no-checkout --no-hardlinks "$ROOT_DIR" "$QC_BASELINE"
+git_at "$QC_BASELINE" -c advice.detachedHead=false checkout -q --detach "$QUERY_CONTRACT_BASELINE_OID"
+(cd "$QC_BASELINE" && npm ci --ignore-scripts --no-audit --no-fund)
+GS_P1_BASELINE_ENTRY="$QC_BASELINE/lib/server.mjs"
+if [ ! -f "$GS_P1_BASELINE_ENTRY" ]; then
+  echo "P1-D-baseline FAIL: baseline entry lib/server.mjs missing from the baseline checkout" >&2
+  exit 69
+fi
+export GS_P1_BASELINE_ENTRY
+
+python3 scripts/collect-test-counts.py --linux-gate
+
+# v2.0.8 R6: P1-D-baseline must report a plain `ok` (a skipped, todo, `not ok` or missing line fails the
+# gate, independently of the aggregate floor).
+p1d_out="$SCRATCH/p1-d-baseline.tap"
+p1d_rc=0
+node --test --test-reporter=tap --test-name-pattern="^P1-D-baseline " \
+  test/eof-shutdown.test.mjs >"$p1d_out" 2>&1 || p1d_rc=$?
+cat "$p1d_out"
+if [ "$p1d_rc" -ne 0 ]; then
+  echo "P1-D-baseline FAIL: node --test exited $p1d_rc" >&2
+  exit 1
+fi
+if ! grep -Eq '^[[:space:]]*ok [0-9]+ - P1-D-baseline [^#]*$' "$p1d_out"; then
+  echo "P1-D-baseline FAIL: missing, skipped or failed" >&2
+  exit 1
+fi
+echo "P1-D-baseline PASS"
 
 # v2.0.7 V7-04: the two mandatory zero-budget consistency cases must each report a plain `ok`
-# (missing, `# SKIP`/`# TODO`, or `not ok` fails the gate independently of the aggregate counts).
+# (missing, skipped/todo, or `not ok` fails the gate independently of the aggregate counts).
 v704_out="$SCRATCH/v7-04.tap"
 v704_rc=0
 node --test --test-reporter=tap --test-name-pattern="V7-04-(code|docs)-zero-budget-consistency" \
@@ -80,6 +128,10 @@ for v704_id in V7-04-code-zero-budget-consistency V7-04-docs-zero-budget-consist
 done
 bash scripts/respawn-mcp.sh --selftest
 
+node scripts/ci/compare-query-contract.mjs "$QC_BASELINE" \
+  --expect-baseline-oid "$QUERY_CONTRACT_BASELINE_OID" \
+  --expect-baseline-version 2.0.7 --docs-description baseline
+
 BUILD_ROOT="$SCRATCH/python-build"
 if python3 -c 'import build' >/dev/null 2>&1; then
   python3 -m build --outdir "$BUILD_ROOT/dist"
@@ -92,6 +144,7 @@ else
 fi
 python3 scripts/test-python-package.py "$BUILD_ROOT/dist"
 node scripts/test-npm-package.mjs
+python3 scripts/check-public-hygiene.py --selftest-rules
 python3 scripts/check-public-hygiene.py --require-history
 
 git_safe diff --no-ext-diff --no-textconv --check

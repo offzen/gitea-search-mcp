@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { _internal } from '../lib/server.mjs';
@@ -481,4 +482,103 @@ test('M1-5 stdio: KIND_NOT_INDEXED suppresses the reword hint only when every re
   const normal = await call(fx, 131072, 'search_docs', { query: 'x', mode: 'lexical', kind: 'doc' });
   assert.doesNotMatch(normal.text, /KIND_NOT_INDEXED/);
   assert.match(normal.text, REWORD_RE);
+});
+
+// ── v2.0.8 P5：search_docs 仓名建议是普通说明行，极小预算可整行省略，任何预算都不越 B1 上限 ──────────────
+// Each check starts a fresh stdio server. Cover tiny budgets, status retention,
+// and the full-reply boundary without sweeping dozens of server starts per mode.
+function p5Budgets(fullText) {
+  const fullBytes = bytes(fullText);
+  return [16, 64, 72, 128, 160, fullBytes - 1, fullBytes];
+}
+
+test('P5 stdio: search_docs repo suggestions render as a plain context line, are omitted at tiny budgets, never exceed B1', { timeout: 120000 }, async (t) => {
+  const fx = makeV704Fixture(t);
+  fs.writeFileSync(fx.codeJson, JSON.stringify({ results: [], total: 0, repos_hit: 0, repos_scanned: 1 }));
+  const hexSecret = ['ghp', '0123456789abcdef0123456789abcdef0123'].join('_');
+  fs.writeFileSync(fx.docsJson, JSON.stringify({
+    total: 0, results: [], repos_hit: 0, repos_scanned: 0,
+    repo_unmatched: ['app-docz'],
+    repo_suggestions: ['acme/app-docs', 'bad suggestion!', `acme/${hexSecret}`, 'acme/app', 'acme/extra4'],
+    note: 'REPO_NOT_IN_MIRROR: 镜像里没有匹配该 -r 的仓；用 gts --repos 查看可用仓名',
+  }));
+  const SUGGEST_RE = /^Did you mean: (.+)$/m;
+  for (const mode of ['lexical', 'hybrid']) {
+    const full = await call(fx, 131072, 'search_docs', { query: 'x', mode, repo: 'app-docz' });
+    assert.equal(full.isError, false, full.text);
+    assert.match(full.text, /REPO_NOT_IN_MIRROR/);
+    if (mode === 'hybrid') assert.match(full.text, /VECTOR_DEGRADED/);
+    const list = SUGGEST_RE.exec(full.text)?.[1].split(', ');
+    const fullLine = SUGGEST_RE.exec(full.text)[0];
+    // 与 search_code 同一过滤/限额/脱敏：非法项丢弃、最多 3 个、hex 秘密形态被脱敏。
+    assert.equal(list?.length, 3, full.text);
+    assert.equal(list[0], 'acme/app-docs');
+    assert.ok(!full.text.includes(hexSecret), `${mode}: secret-shaped suggestion must be redacted`);
+    assert.doesNotMatch(full.text, /bad suggestion|extra4/);
+    assert.equal(full.rec.zero_hit_reason, 'repo_unmatched');
+    // 普通说明行优先级：先于状态码被省略；REPO_NOT_IN_MIRROR 状态（码）仍保留；任何预算都不越界。
+    let omittedAt = null;
+    for (const budget of p5Budgets(full.text)) {
+      const r = await call(fx, budget, 'search_docs', { query: 'x', mode, repo: 'app-docz' });
+      assert.equal(r.isError, false, r.text);
+      assert.ok(bytes(r.text) <= budget, `${mode}@${budget}: ${bytes(r.text)}B > ${budget}B`);
+      assert.doesNotMatch(r.text, /�/);
+      if (budget >= 160) assert.match(r.text, /REPO_NOT_IN_MIRROR/, `${mode}@${budget}`);
+      if (!SUGGEST_RE.test(r.text)) omittedAt = budget;
+      else assert.ok(r.text.split('\n').includes(fullLine), `${mode}@${budget}: suggestion line must be complete or omitted`);
+    }
+    assert.ok(omittedAt !== null && omittedAt >= 64, `${mode}: small budgets must omit the suggestion line`);
+  }
+});
+
+// ── v2.0.8 P5 修正：仓名形似状态码时建议行仍是普通说明行（不按内容升级为状态、不被缩成第二个状态码）；
+//    并覆盖真实向量失败（嵌入端口拒绝连接）后回落词法结果的 hybrid。
+test('P5-fix stdio: status-code-shaped repo suggestions stay plain context lines across budgets (lexical, vector-off hybrid, vector-failed hybrid)', { timeout: 180000 }, async (t) => {
+  const fx = makeV704Fixture(t);
+  fs.writeFileSync(fx.codeJson, JSON.stringify({ results: [], total: 0, repos_hit: 0, repos_scanned: 1 }));
+  fs.writeFileSync(fx.docsJson, JSON.stringify({
+    total: 0, results: [], repos_hit: 0, repos_scanned: 0,
+    repo_unmatched: ['REPO_NOT_IN_MIRROX'],
+    repo_suggestions: ['team-a/REPO_NOT_IN_MIRROR', 'team-a/KIND_NOT_INDEXED'],
+    note: 'REPO_NOT_IN_MIRROR: 镜像里没有匹配该 -r 的仓；用 gts --repos 查看可用仓名',
+  }));
+  const deadPort = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+  });
+  const vectorFailEnv = {
+    GITEA_VECTOR_ENABLED: '1', GITEA_EMBED_PROVIDER: 'tei', GITEA_EMBED_QUERY_URL: `http://127.0.0.1:${deadPort}/embed`,
+    GITEA_EMBED_DIMENSION: '4', GITEA_VECTOR_URL: `http://127.0.0.1:${deadPort}`, GITEA_VECTOR_COLLECTION: 'p5_docs',
+  };
+  const fullLine = 'Did you mean: team-a/REPO_NOT_IN_MIRROR, team-a/KIND_NOT_INDEXED';
+  // 向量失败用例的 repo 取镜像中存在的 acme/app，使向量路径真正发出嵌入请求并因端口拒绝连接而失败；
+  // 词法侧（假 gts）仍报告未匹配与建议，从而覆盖“真实向量失败后回落词法结果”的渲染路径。
+  const cases = [['lexical', {}, 'REPO_NOT_IN_MIRROX'], ['hybrid', {}, 'REPO_NOT_IN_MIRROX'], ['hybrid', vectorFailEnv, 'app']];
+  for (const [mode, extraEnv, repo] of cases) {
+    const label = `${mode}${extraEnv.GITEA_VECTOR_ENABLED ? '+vector-failed' : ''}`;
+    const args = { query: 'x', mode, repo };
+    const full = await call(fx, 131072, 'search_docs', args, extraEnv);
+    assert.equal(full.isError, false, full.text);
+    if (mode === 'hybrid') assert.match(full.text, /VECTOR_DEGRADED/, label);
+    assert.ok(full.text.split('\n').includes(fullLine), `${label}: full suggestion line expected\n${full.text}`);
+    assert.equal(full.rec.zero_hit_reason, 'repo_unmatched', label);
+    let omittedAt = null;
+    for (const budget of p5Budgets(full.text)) {
+      const r = await call(fx, budget, 'search_docs', args, extraEnv);
+      assert.equal(r.isError, false, r.text);
+      assert.ok(bytes(r.text) <= budget, `${label}@${budget}: ${bytes(r.text)}B > ${budget}B`);
+      const lines = r.text.split('\n');
+      const sugg = lines.filter((l) => l.startsWith('Did you mean'));
+      // 建议行要么整行原样保留，要么完全省略。
+      assert.ok(sugg.length === 0 || (sugg.length === 1 && sugg[0] === fullLine), `${label}@${budget}: clipped suggestion ${JSON.stringify(sugg)}`);
+      if (!sugg.length) omittedAt = budget;
+      // 状态只来自真正的状态行：REPO_NOT_IN_MIRROR 状态至多一行，建议行绝不缩成 KIND_NOT_INDEXED 状态码。
+      const statusLines = lines.filter((l) => !l.startsWith('Did you mean') && /REPO_NOT_IN_MIRROR/.test(l));
+      assert.ok(statusLines.length <= 1, `${label}@${budget}: duplicate status ${JSON.stringify(statusLines)}`);
+      assert.ok(!lines.some((l) => !l.startsWith('Did you mean') && /KIND_NOT_INDEXED/.test(l)), `${label}@${budget}: suggestion promoted to KIND_NOT_INDEXED status`);
+      if (budget >= 160) assert.equal(statusLines.length, 1, `${label}@${budget}: real status must stay`);
+    }
+    assert.ok(omittedAt !== null && omittedAt >= 64, `${label}: small budgets must omit the suggestion line`);
+  }
 });

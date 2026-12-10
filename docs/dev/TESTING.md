@@ -16,10 +16,22 @@
 
 ## 常用本地命令
 
+v2.0.8 私有门禁按实测通过数减 2 设 Node 下限。Linux 门禁机入口为
+`scripts/ci/linux-gate.sh`，启用 `--linux-gate` 后下限为 455（实测 457/463）。
+macOS 的 `ci.yml` 下限为 446（修正前实测 448，修正后待重测）。Windows 原生 runner 运行结束后用
+`python scripts/collect-test-counts.py --windows-node-tap out-full/node-full-tap.txt`
+核对 TAP，下限为 318（实测 320/463），同时核对原生运行的各套件退出码。`TEST_COUNTS` 输出
+`node_margin`，表示通过数减下限。增加测试时同步更新对应入口下限。Linux 与 Windows 下限已按本版修正后的实测重定；macOS 待重测。
+`--windows-node-tap` 只接受单次 TAP 运行：恰好一个 TAP 头且须为 `TAP version 13`（缺头即失败；须位于全部顶层用例与计划之前，前面允许 npm 横幅等非 TAP 行）、一条位于顶层用例 1..N 之后的顶层计划 `1..N`，node 汇总须为输出末尾连续完整的 footer（`# tests/suites/pass/fail/cancelled/skipped/todo/duration_ms` 各一次），计划与汇总之间只允许 `# ` 诊断行；截断、拼接或汇总后另有输出均失败。`python3 scripts/collect-test-counts.py --selftest-windows-tap` 用合成对照自检该解析器（独立运行，Linux 门禁执行）。
+缺少 jieba 或 PyYAML 时门禁失败。
+
+公开卫生扫描：内部主机与域名模式只经 `GITEA_HYGIENE_FORBIDDEN_REGEX` 从私有配置传入，脚本本身不硬编码；该规则也扫描 `scripts/check-public-hygiene.py` 自身。发布前以 `--require-env-rules` 运行，变量未设置、为空或无法编译时以退出码 2 失败。内置规则另报告 `sk-` 型 API key（明显的测试占位串除外）；`--selftest-rules` 用运行时拼装的合成正例与占位串核对内置规则后退出。
+
 ```bash
 # L1: ShellCheck 静态检查 + 公开树卫生
 npm run test:shellcheck
 npm run test:hygiene
+python3 scripts/check-public-hygiene.py --selftest-rules
 
 # L2: 全量 Node + Python（含属性测试）+ 31 项 E2E（带计数底线防静默跳过）
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/collect-test-counts.py
@@ -51,7 +63,85 @@ npm run test:mutate
 
 ---
 
+## stdin EOF 用例与 P1 变异证据接口（v2.0.8）
+
+[test/eof-shutdown.test.mjs](../../test/eof-shutdown.test.mjs) 用原始 stdio 会话与跨平台假 `gts`（`GTS_BIN` 指向夹具，启动记入 `starts.log`，同步收到 SIGTERM 记入 `signals.log`）覆盖场景 A/B/C/D，单元场景 C2、C-queue、D-unit、E、helper 直接调用 `_internal`。
+
+| 环境变量 | 作用 |
+|---|---|
+| `GS_P1_SERVER_ENTRY=<树>/lib/server.mjs` | 被测入口（默认本树） |
+| `GS_P1_EXPECT=baseline` | 改为断言 `c2a611c` 基线签名（A：`UNKNOWN_FAILURE … rc=null`；B：`GIT_SEARCH_FAILED … rc=null`；C：EOF 后排队子进程被启动）；单元场景与 D-baseline 跳过 |
+| `GS_P1_BASELINE_ENTRY=<c2a611c 检出>/lib/server.mjs` | 候选模式下启用 `P1-D-baseline`：同夹具先后跑基线与候选，断言 `sync_mirror` 文本、信号、退出状态逐项相等；未设置时该用例显式 skip。Linux 门禁 `linux-gate.sh` 在套件之前检出固定基线并导出该变量（基线入口缺失以退出码 69 失败），套件后再单独运行 `P1-D-baseline`，跳过、失败或缺失均使门禁失败 |
+| `GS_TEST_SLOT_TRACE=1`（服务端测试接口） | 请求进入 `acquireSlot` 等待队列后 stderr 写 `[gitea-search-mcp] test-trace slot-queued waiting=<N>`；场景 C 以此确认排队（ping 往返只能说明已分派）。默认关闭；开启时增加 stderr I/O，不改变调度与协议响应 |
+
+单元场景的子进程环境删除全部 `GITEA_*`、`GITQ_*`、`GTS_*`、`GS_*` 变量。
+
+**P1 必跑变异体**（已由 C5-min 注册进 `run-mutation-check.py`，见下节；以下为锁定的注入点与击杀判据，均靠响应内容或启动观测断言，不靠超时）：
+
+| ID | 注入（`lib/server.mjs`） | 击杀用例与失败断言 |
+|---|---|---|
+| ① `p1-eof-mark` | `markEofAborted` 内 `p._eofAborted = true;` 删除（保留封口） | P1-A `EOF_CANCEL_RE('search_docs')`、P1-B `EOF_CANCEL_RE('search_code')`（恢复 `rc=null`）；P1-D-unit、P1-E 对照段 `eofShutdown` |
+| ② `p1-slot-seal` | `const slotsSealed = () => _eofStarted;` 改为 `() => false`（保留在途标记） | P1-C `the queued child must never start` / `SHUTDOWN_RE('search_code')`；P1-C2、P1-C-queue |
+| ③ `p1-sync-by-opkind` | `if (p._opKind !== 'read') continue;` 改为 `if (p._gracefulCancel) continue;` | Linux：P1-D-unit `isWin=true: an active sync must not be relabelled as cancelled`；Windows 原生 runner：P1-D `an active sync_mirror must never be relabelled at EOF` 与 P1-D-baseline 文本相等 |
+
+证据须含：变异体 ID、注入前后 diff、失败用例名与断言、同 OID 未变异全通过记录、`c2a611c` 同夹具基线记录。
+
+**C5-min 本版变异体**（v2.0.8；只覆盖本版新改动，不回补 B1、query 校验、A2 与 P9-32 旧代码）。共 6 个，每个用 `--test-name-pattern` 锁定击杀用例；击杀判据见下文“击杀判据（C5 复核修正）”：
+
+| ID | 注入 | 锁定用例与失败断言 |
+|---|---|---|
+| `p1-eof-mark` | `lib/server.mjs` 删除 `p._eofAborted = true;` | `^P1-(A\|B\|D-unit\|E) `：P1-A/B `EOF_CANCEL_RE`，P1-D-unit / P1-E `eofShutdown` |
+| `p1-slot-seal` | `lib/server.mjs` `slotsSealed` 恒为 `false` | `^P1-C2? `：P1-C 排队子进程未启动 / `SHUTDOWN_RE`，P1-C2、P1-C queued waiters |
+| `p1-sync-by-opkind` | `lib/server.mjs` 以 `_gracefulCancel` 代替 `_opKind` 排除同步 | `^P1-D-unit `：`isWin=true: an active sync must not be relabelled as cancelled`（Linux 强制 `isWin`；Windows 原生 runner 上的 P1-D 仍必需） |
+| `p2-elapsed-wall-clock` | `lib/server.mjs` hybrid 经过时间改用向量分支耗时 | `^P2-timing-fast-vector-failure:`：`elapsed must include waiting for the lexical child` |
+| `p5-docs-repo-suggestions` | `bin/gts` 文档分支 `repo_suggestions` 恒为空 | `^P5 gts -D --json `：`repo_suggestions` 与代码检索逐项相等 |
+| `c11-read-env-filter` | `lib/server.mjs` 只读子进程继承完整 `process.env` | `^C11 run\(\): read child has no credential env`（`isWin=false/true` 两例）：首个失败断言为 `assertNoCanary` 的 `assert.ok`（`test/c11-readonly-env.test.mjs:54`），消息 `read child: credential canary leaked via GITEA_TOKEN`；其后的 `read child must not inherit …` 不会执行 |
+
+`--only` 遇到未注册的 ID 直接以退出码 2 失败（此前静默忽略）；运行先打印 `MUTATION_SELECTED count=N ids=…`，结束打印 `MUTATION_EXECUTED selected=N executed=M`，两数不等以退出码 2 失败；每个击杀额外打印 `killed-by: <用例名>` 及断言位置、`operator`、消息首行、`expected` / `actual`（node 省略的键记 `<absent>`）。本版门禁只跑上述 6 个 ID：
+
+**击杀判据（C5 复核修正）**：`node --test` 统一加 `--test-reporter=tap`（Node ≥ 23 非 TTY 默认也是 `spec`）。记 `KILLED` 须同时满足：运行器退出码 1；TAP 完整（恰好一条顶层计划 `1..N`，等于顶层用例数且位于全部顶层用例之后；输出以完整 node 汇总按序结尾：`# tests/suites/pass/fail/cancelled/skipped/todo/duration_ms` 各一次，计划与汇总之间只允许 `# ` 诊断行；`pass+fail+cancelled+skipped+todo = tests`，`tests` 含嵌套子测试故不与 N 比较；任意层级的 `---` YAML 诊断块都以对应缩进的 `...` 结束，缺结束行即不完整，且在用例分析之前判定；每个嵌套层级的同级用例之后恰好一条本层计划 `<缩进>1..k`，k 等于该层用例数，计划之后不得再有同级用例；汇总 `# fail` 等于解析出的失败点数（任意层级的 `not ok`，不含 `# SKIP` / `# TODO`、`type: 'suite'` 及 `cancelledByParent` / `aborted` / `testTimeoutFailure` 失败类型，与 node 运行器计数一致），不符即 `INVALID(incomplete_tap)`；`cancelled` 为 0）；无 `Bail out!`；全部失败叶子用例为 `failureType: testCodeFailure` 的 `ERR_ASSERTION`，且栈中有位于测试文件（`test_cmd` 所列文件或 `test/` 下）的帧。以下一律不计击杀：用例或门禁超时（`TIMEOUT`）、信号（`INVALID(child_signal=…)` / `INVALID(signal=…)`）、其他退出码（`INVALID(abnormal_exit=…)`）、`Bail out!`（`INVALID(tap_bailout)`）、不完整 TAP（`INVALID(incomplete_tap)`）、`uncaughtException` / `unhandledRejection` / 测试结束后的异步活动（`INVALID(async_crash)`）、夹具基础设施失败（`INVALID(fixture_infra_failure)`）、非断言异常、无法归属的断言（`INVALID(unattributed_assertion)`）。
+
+夹具子进程：P1 单元场景 `runIsolated` 与 P5 真实 `gts` 的 `spawnSync` 结果经 [scripts/ci/fixtures/child-exit.mjs](../../scripts/ci/fixtures/child-exit.mjs) `requireCleanExit` 检查，超时、信号、启动失败或非零退出抛 `ERR_FIXTURE_INFRA`（非 `ERR_ASSERTION`）；P1 原始 stdio 场景的 `closeAndCollect` 经同一文件的 `awaitChildExit` 先等服务端退出：退出超时、信号终止、无退出状态或退出码不在调用方声明的预期集合内（默认仅 `0`，各平台相同）时，`awaitChildExit` 在任何 `onlyFrame` 帧断言之前抛 `ERR_FIXTURE_INFRA`，服务端崩溃（如 exit=1）后的缺帧不会抢先记为断言；只返回预期退出，`assertExit` 与 P1-D-baseline 对照仍按基线比较完整退出状态。P5 用例名中的 `rc=0` 因此由夹具检查保证，`gts` 非零退出不再计为该变异的击杀。
+
+未变异基线：每个不同的 `test_cmd` 须退出 0、TAP 完整、至少 1 个通过、0 失败、0 取消，否则以退出码 2 停止。`--evidence-dir <目录>` 按 ID 写 `baseline.stdout.tap`、`mutated.stdout.tap`、对应 stderr、`mutant.diff`、`result.json`（状态、退出码、基线汇总、断言位置/消息/expected/actual），并写 `summary.json`（所选与实际执行 ID 数）；写出或打印前脱敏（含 `killed-by` 测试标题与断言位置）：名称形似凭据（`TOKEN`、`SECRET`、`PASSWORD` 等）且值不短于 8 字符的宿主环境变量值替换为 `<redacted:变量名>`；设置了 `GITEA_HYGIENE_FORBIDDEN_REGEX` 时其匹配（内部主机模式）替换为 `<redacted:internal-host>`，该变量无法编译时以退出码 2 停止；私有 IPv4 字面量（10/8、172.16/12、192.168/16、100.64/10、169.254/16）替换为 `<redacted:private-ip>`。
+
+合成故障对照：`python3 scripts/ci/mutation-fault-controls.py --timeout 10 --evidence-dir <目录>` 用同一沙箱、基线与分类链路运行 [scripts/ci/fixtures/mutation-fault-fixture.mjs](../../scripts/ci/fixtures/mutation-fault-fixture.mjs)（不在默认测试 glob 内）。共选 13 个故障对照（`FAULT_CONTROLS_SELECTED count=13`）。只有正对照 `assert`、`async-eof-assert` 及下述由其真实输出原样或嵌套重分类的合成行可为 `KILLED`；`nested-timeout` / `nested-signal` / `nested-exit` 须为 `INVALID(fixture_infra_failure)`，`test-timeout` 与 `hang` 为 `TIMEOUT`，`runner-signal` 为 `INVALID(child_signal=SIGKILL)`，`runner-exit` 为 `INVALID(no_case_tap_failure)`，`uncaught` 与 `async-after-end` 为 `INVALID(async_crash)`；`async-eof-*` 用真实异步子进程按 `closeAndCollect` 同一顺序（关 stdin → `awaitChildExit` → 帧断言），`async-eof-assert`（正常退出缺帧，正对照）为 `KILLED`，`async-eof-signal`（EOF 时被 SIGKILL 且缺帧）与 `async-eof-exit1`（EOF 时以退出码 1 退出且缺帧，由 `awaitChildExit` 在帧断言之前拒绝）均为 `INVALID(fixture_infra_failure)`；不完整 TAP、截断汇总与 `Bail out!` 由正对照真实输出截去终止计划、在 `# cancelled` 行后截断、前插 `Bail out!` 合成（node 运行器本身不产生这些输出），须为 `INVALID(incomplete_tap)` / `INVALID(incomplete_tap)` / `INVALID(tap_bailout)`；两个正对照（`fault-assert`、`fault-async-eof-assert`）的真实输出原样重分类须仍为 `KILLED`，逐个删去其中任一 YAML `...` 结束行须为 `INVALID(incomplete_tap)`；嵌套 TAP 对照对每个正对照各加 5 行：`-nested`（真实输出整体下移一层、置于合成失败父用例之下，汇总 tests/fail 各加 1）须为 `KILLED`，`-nested-plan-wrong`（嵌套计划加 1）、`-nested-plan-missing`（删去嵌套计划）、`-nested-fail-count`（嵌套输出的 `# fail` 减 1、`# pass` 加 1）、`-fail-count`（未嵌套输出的 `# fail` 与 `# tests` 各加 1）须为 `INVALID(incomplete_tap)`（两个正对照合计 10 行）。任一不符或出现故障击杀即退出 1。
+
+本版门禁只跑上述 6 个 ID：
+
+```bash
+python3 scripts/ci/run-mutation-check.py --timeout 120 --evidence-dir <目录> \
+  --only p1-eof-mark,p1-slot-seal,p1-sync-by-opkind,p2-elapsed-wall-clock,p5-docs-repo-suggestions,c11-read-env-filter
+```
+
+## `search_docs` 仓名建议用例（v2.0.8 P5）
+
+- [test/vector-search.test.mjs](../../test/vector-search.test.mjs) `P5 gts -D --json …`（真实 `gts`，POSIX）：`repo` 未匹配时 `rc=0`，`repo_suggestions` 与同参数的代码检索逐项相等（同一算法与限额），不越出 `GITEA_OWNERS`（`team-b` 近似名不出现），通配符无建议，匹配时不输出该字段。
+- 同文件 `P5 MCP search_docs lexical and degraded hybrid …`：真实 `gts` 下 lexical 与向量未启用降级的 hybrid 显示 owner 范围内 `Did you mean`；`search_docs hybrid/semantic/…` 用例补充双路成功 hybrid 有建议、纯 semantic 无建议（已知限制）。
+- [test/search-budget.test.mjs](../../test/search-budget.test.mjs) `P5 stdio: …`（假 CLI）：非法项丢弃、最多 3 项、秘密形态脱敏；从 16B 到全量逐 8B 扫描预算，lexical 与降级 hybrid 均不越 B1 上限，建议行整行保留或整行省略，小预算下先于 `REPO_NOT_IN_MIRROR` 状态省略。
+- 同文件 `P5-fix stdio: …`（复核 HOLD 修正）：建议仓名形似状态码（`team-a/REPO_NOT_IN_MIRROR`、`team-a/KIND_NOT_INDEXED`）时，lexical、向量未启用 hybrid 与真实向量失败（嵌入端口拒绝连接）后回落词法的 hybrid 三种情形检查 16、64、72、128、160 B 以及完整响应字节数和少 1 B 的边界：建议行与全量响应中的整行完全相等或完全省略；`REPO_NOT_IN_MIRROR` 状态仅来自真实状态行且至多一行；不出现由建议行升级的 `KIND_NOT_INDEXED` 状态；不越 B1 上限。建议行在 `lexicalEmptyHints` 中显式标为普通说明（`plain`），渲染端不按内容识别状态。
+
+## hybrid 降级计时用例（v2.0.8 P2）
+
+[test/hybrid-degrade-timing.test.mjs](../../test/hybrid-degrade-timing.test.mjs) 用 node 假 `gts`（按控制文件延迟并输出给定 JSON）与本地嵌入/Qdrant 替身覆盖：`P2-timing-slow-vector-timeout`（嵌入超时）、`P2-timing-fast-vector-failure`（向量快速失败、词法慢：经过时间为墙钟而非阶段和）、`P2-timing-circuit-short-circuit`（熔断短路不发嵌入请求）、`P2-timing-reverse-fts-degraded`、`P2-timing-no-perf-and-vector-off`、`P2-timing-b1-budget`（新首行纳入 B1 预算）。POSIX 执行，Windows 显式 skip。
+
+复核修正（P2 HOLD 两项）：`P2-timing-vector-clock-excludes-lexical-sync-prelude` 用进程内同步忙等模拟词法分支首个 await 前的前置耗时，断言向量分支 `branchMs`（成功、失败、同步抛错）从实际调用 `runVectorDocs` 起算并检查 hybrid 接线；`P2-contract-normTiming` 断言归一化逻辑（`scripts/ci/norm-timing.mjs`）只作用于候选 hybrid 降级首行的三个计时字段，正文与提示行的同形数值、前导零 / 两位小数 / 无小数等非法格式、非降级首行均不归一化。
+
+`scripts/ci/compare-query-contract.mjs` 只在候选的别名与标准调用比较中归一化 hybrid 降级首行新增的耗时数值（`；耗时 Xms`、`向量失败 Zms`、`（向量 Zms`）；与基线的比较不做归一化。v2.0.8 基线固定为 `c2a611c1ad350281e2d74f28fad26c552392d88b`，参数 `--expect-baseline-version 2.0.7 --docs-description baseline`。
+
+v2.0.8 C6：[linux-gate.sh](../../scripts/ci/linux-gate.sh) 从本地 Git 对象（U2 克隆或含基线的离线 bundle）克隆并检出上述完整 OID 到临时目录、`npm ci` 后执行比较器，附加 `--expect-baseline-oid c2a611c1ad350281e2d74f28fad26c552392d88b`：比较器先核对基线检出 HEAD 完整 OID 相等且已跟踪文件无改动，不符即失败（退出码 3）；本地缺少基线提交时门禁以退出码 69 失败，不跳过。静态断言见 [test/linux-gate-static.test.mjs](../../test/linux-gate-static.test.mjs)。
+
 ## 变异测试与外部模型对抗审计准则
 
-- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs` 与 `scripts/session-export-incremental.py` 共 13 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。 v2.0.6 增加 `lib/indexer.py` 的 FTS 敏感路径诊断截断和 `lib/vector-circuit.mjs` 的向量冷却两项定向变异。
+- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs` 与 `scripts/session-export-incremental.py` 共 13 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。 v2.0.6 增加 `lib/indexer.py` 的 FTS 敏感路径诊断截断和 `lib/vector-circuit.mjs` 的向量冷却两项定向变异。 v2.0.8 C5-min 增加 P1/P2/P5/C11 六项定向变异（见上文“C5-min 本版变异体”），共 70 个。
 - **对抗审计闭环规则**：使用不同模型做发版前审计时，不接受纯口头推断；每条高/中危结论都必须附带**最小可执行复现用例（红测）**，修复后直接合入 L2 测试套成为永久防线。
+
+## 只读子进程凭据过滤用例（v2.0.8 C11）
+
+[test/c11-readonly-env.test.mjs](../../test/c11-readonly-env.test.mjs) 用每次随机生成的合成 canary 设置 `GITEA_TOKEN`、`GITEA_API_TOKEN`、`GITQ_API_TOKEN`、`API_TOKEN`、`GITQ_ASKPASS_TOKEN`，断言消息只给变量名：
+
+- `run()`：捕获 `spawn` 选项，`isWin=false/true`（含 `.cmd` shell 分支）下只读子进程环境不含上述变量，`opKind: 'sync'` 对照组逐项收到；POSIX 上用混合大小写键（`Gitea_Token` 等）验证强制 `isWin` 时不区分大小写过滤；真实 `spawn` 的 node 子进程分别在只读与同步模式下自报可见变量；`process.env` 保持不变。
+- 绕过 `run()` 的探测：`looksLikeGtsCli` 用真实 POSIX 脚本（仅无凭据时自称 gitea）及注入 `spawnSyncFn`；`probeTrustedWinPython` 注入 `spawnSyncFn`，含混合大小写键。
+- `node bin/mcp-server --show-effective-config`：`GITEA_TOKEN` / `GITEA_API_TOKEN` / `GITQ_API_TOKEN` 仍计 `token_configured: true`、`sources.token: env`；未设置或只设 `API_TOKEN` / `GITQ_ASKPASS_TOKEN` 为 `false`（基线语义）；输出不含 canary。Windows 原生混合大小写键 `Gitea_Token` 用例仅在 win32 执行（POSIX 显式 skip），由 Windows 原生 runner 提供证据。
+
+C5-min 建议注入点：`createRunImpl` 内 `o.opKind === 'sync' ? process.env : stripCredentialEnv(...)` 改为恒 `process.env`（击杀 `C11 run(): read child …`）；`stripCredentialEnv` 内 `isWin ? k.toUpperCase() : k` 改为 `k`（击杀 Windows 大小写用例）。

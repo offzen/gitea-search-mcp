@@ -65,6 +65,8 @@
 
 默认分支文档无命中时，可用 `search_code(branch=...)` 搜指定分支，再用 `read_file(ref=...)` 精读。
 
+若 `repo` 过滤条件未匹配镜像，`search_docs` 返回 `REPO_NOT_IN_MIRROR`；`mode="lexical"` 与使用词法结果的 `mode="hybrid"`（含 `VECTOR_DEGRADED` 降级）同 `search_code` 一样附 `Did you mean: owner/repo`（仅 `GITEA_OWNERS` 范围内，最多三项，输出预算紧张时整行省略）。`mode="semantic"` 不给仓名建议（v2.0.8 已知限制）。
+
 **内容分区（`kind`）典型用途**：
 - `session`：检索导出的历次长会话记录（默认匹配 `sessions/` 与 `session-summaries.md`，可通过 `GITEA_SESSION_PATHS` 扩展中文目录如 `会话记录,复盘`），定位历史排障经验、技术决策背景与踩坑教训。**前提**：会话导出仓必须位于 `GITEA_OWNERS` 覆盖的 owner 下，并已同步、索引。会话归档常放在独立组织（如 `archive/`），owners 只配了日常组织时，`kind: "session"` 恒为 0 命中，结果头会给出 `KIND_NOT_INDEXED`。自检方法：用任意词执行一次 `search_docs(kind: "session")`，结果头出现 `KIND_NOT_INDEXED` 即表示未收录；
 - `doc`：检索技术手册、设计文档、README 与 Runbook；
@@ -131,9 +133,10 @@
 | `FILE_TOO_LARGE` | `read_file` 目标超过 `GITEA_MAX_BLOB_BYTES` | 用 `search_code` 定位片段；确需读取可调大该变量 |
 | `OUTPUT_TOO_LARGE` | 子进程输出超过 `GITEA_MAX_CHILD_OUTPUT_BYTES`，已终止 | 缩小 query、限定 `repo`、降低 `max_results` |
 | `INVALID_REF` | `read_file` 的 `ref` 含非法字符或以 `-` 开头 | 改用分支 / tag / commit 名 |
-| `CANCELLED` | 客户端取消了请求，子进程组已终止 | 无需处理 |
+| `CANCELLED` | 客户端取消了请求，子进程组已终止。v2.0.8 起，客户端关闭 stdin（EOF）时，子进程已启动并被 EOF 终止的在途只读请求也返回 `CANCELLED`，文案为“已终止：客户端关闭了输入（stdin EOF）”，不再出现 `UNKNOWN_FAILURE` / `GIT_SEARCH_FAILED … rc=null`；子进程尚未启动的请求返回 `SHUTTING_DOWN`（见下行），`hybrid` / `read_file` 建议辅助调用的例外见 `docs/OPERATIONS.md` | 无需处理；需要结果时重新连接后重试 |
+| `SHUTTING_DOWN` | v2.0.8 起：服务因 stdin EOF 正在退出，请求在执行槽排队或已获槽但子进程尚未启动，**未执行**（排队中的 `sync_mirror` 同样适用，未触碰镜像） | 重新连接后重试 |
 | `INDEX_REBUILD_REQUIRED` | 索引是 `v1.2.2` 及更早的裸仓名格式 | 执行 `gts --reindex --full`（2.0.2 因中途失败遗留的索引会自动恢复，无需此步） |
-| `VECTOR_DEGRADED` / `FTS_DEGRADED` | `search_docs(mode="hybrid")` 中外部向量服务未启用/不可达而自动降级 FTS5 词法，或 FTS5 不可用时降级向量 | 结果仍可直接消费；如需恢复双路召回，运行 `doctor-mcp` 检查外部向量端点与本地 SQLite 索引 |
+| `VECTOR_DEGRADED` / `FTS_DEGRADED` | `search_docs(mode="hybrid")` 中外部向量服务未启用/不可达而自动降级 FTS5 词法，或 FTS5 不可用时降级向量 | 结果仍可直接消费；如需恢复双路召回，运行 `doctor-mcp` 检查外部向量端点与本地 SQLite 索引。首行耗时（v2.0.8）为服务端经过时间，各阶段分列、不相加：向量失败降级为 `耗时 Xms（词法 Yms [OK]，向量失败 Zms 后降级）`，FTS 未给出内部耗时时只显示 `耗时 Xms`；`FTS_DEGRADED` 为 `耗时 Xms（向量 Zms (embed=…, vector=…)，词法失败后降级）`；向量未启用的降级仍只显示 FTS 内部耗时 |
 | `KIND_NOT_INDEXED` | `search_docs` 带 `kind` 过滤且 0 命中，并且所请求的部分或全部 kind 在当前 owners 范围内**没有任何文档**（例如会话归档仓不在镜像 owners 内）。`mode="hybrid"` 向量与 FTS 双路均成功时不报此码（该结论仅来自 FTS）；向量未启用/不可用而降级为 FTS 时照常报告 | **全部**请求的 kind 均缺失（提示含“换关键词重试不会产生命中”）：换关键词无效，去掉 kind 过滤或把会话归档仓所在 owner 加入 `GITEA_OWNERS` 并同步、索引，在此之前改用宿主的其它会话检索途径。**仅部分**缺失（提示含“其余已请求 kind 仍有索引”，如 `kind: "doc,session"`）：去掉缺失的 kind，或针对其余已索引 kind 换关键词重试 |
 | `VECTOR_DISABLED` / `VECTOR_UNAVAILABLE` | 显式请求 `mode="semantic"` 但未开启 `vector.enabled=true` 或外部向量端点超时/报错 | 改用 `mode="lexical"` / `mode="hybrid"`，或检查 `vector.embedding.query_url` 与 `vector.store.url` |
 
