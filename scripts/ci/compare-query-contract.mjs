@@ -4,6 +4,10 @@
  * v2.0.7 A3 契约比较：把当前源码树与基线源码树（v2.0.6 检出，已 npm ci）逐项比较。
  *
  *   node scripts/ci/compare-query-contract.mjs <baseline-root> [--expect-baseline-version 2.0.6] [--docs-description auto|approved|baseline]
+ *     [--expect-baseline-oid <40-hex>]
+ *
+ * 0. 给出 --expect-baseline-oid 时，基线根必须是 Git 检出：HEAD 完整 OID 与之相等且已跟踪文件无改动，
+ *    否则立即失败（不跳过、不降级为只核对版本号）；
  *
  * 1. 完整 --dump-schema：单独断言 version；锁定所有工具名、入参 schema 与其他工具描述与基线一致，
  *    并对已批准的 search_docs.description 变更（M1-5 / 88409ba）作显式正向断言；
@@ -11,6 +15,8 @@
  * 3. 同一 fixture 上，有限数字 query（0、123）在 search_code 与 search_docs 的 lexical / semantic / hybrid /
  *    向量关闭回退分支，以及 search_code {query:"x", sync:true}，isError 与 CLI argv 与基线一致，
  *    并对 B1 输出格式变化（M1-3）作显式正向断言。
+ * 4. 候选的别名与标准调用比较只归一化 v2.0.8 P2 新增的 hybrid 降级耗时数值（两次独立执行必然不同）；
+ *    与基线的比较不做任何归一化。
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -18,6 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { normTiming } from './norm-timing.mjs';
 
 const CURRENT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const args = process.argv.slice(2);
@@ -26,9 +33,31 @@ const vIdx = args.indexOf('--expect-baseline-version');
 const BASELINE_VERSION = vIdx >= 0 ? args[vIdx + 1] : '2.0.6';
 const dIdx = args.indexOf('--docs-description');
 const DOCS_DESC_MODE = dIdx >= 0 ? args[dIdx + 1] : 'approved';
+const oIdx = args.indexOf('--expect-baseline-oid');
+const BASELINE_OID = oIdx >= 0 ? String(args[oIdx + 1] ?? '') : '';
 if (!BASELINE || !fs.existsSync(path.join(BASELINE, 'bin', 'mcp-server'))) {
-  console.error('usage: compare-query-contract.mjs <baseline-root> [--expect-baseline-version X.Y.Z] [--docs-description auto|approved|baseline]');
+  console.error('usage: compare-query-contract.mjs <baseline-root> [--expect-baseline-version X.Y.Z] [--docs-description auto|approved|baseline] [--expect-baseline-oid <40-hex>]');
   process.exit(2);
+}
+if (oIdx >= 0) {
+  if (!/^[0-9a-f]{40}$/.test(BASELINE_OID)) {
+    console.error(`QUERY_CONTRACT_BASELINE_OID_INVALID: expected full 40-hex OID, got ${JSON.stringify(BASELINE_OID)}`);
+    process.exit(2);
+  }
+  const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  const git = (...a) => spawnSync('git', ['--no-pager', '-c', 'core.fsmonitor=', '-C', BASELINE, ...a], { encoding: 'utf8', env: gitEnv, timeout: 20000 });
+  const head = git('rev-parse', '--verify', 'HEAD^{commit}');
+  const actual = head.status === 0 ? head.stdout.trim() : '';
+  if (actual !== BASELINE_OID) {
+    console.error(`QUERY_CONTRACT_BASELINE_OID_MISMATCH: expected ${BASELINE_OID} actual ${actual || '<not a git checkout>'}`);
+    process.exit(3);
+  }
+  const dirty = git('status', '--porcelain', '--untracked-files=no');
+  if (dirty.status !== 0 || dirty.stdout.trim() !== '') {
+    console.error(`QUERY_CONTRACT_BASELINE_DIRTY: tracked files differ from ${BASELINE_OID}`);
+    process.exit(3);
+  }
+  console.log(`QUERY_CONTRACT_BASELINE_OID_OK ${BASELINE_OID}`);
 }
 if (!['auto', 'approved', 'baseline'].includes(DOCS_DESC_MODE)) {
   console.error(`invalid --docs-description: ${DOCS_DESC_MODE}`);
@@ -199,6 +228,9 @@ try {
   const port = embed.address().port;
   const base = await runCases(BASELINE, port);
   const cur = await runCases(CURRENT, port);
+  // v2.0.8 P2：hybrid 降级首行新增服务端经过时间与向量分支耗时，别名与标准调用是两次独立执行，
+  // 数值必然不同。只在候选的别名 vs 标准调用比较中归一化这些新增耗时数值；
+  // 基线比较不归一化，格式、isError、argv、schema、别名默认值与 B1 断言保持原样。
   // Successful lexical work and semantic failures must remain distinguishable.
   for (const family of ['gitea', 'gitorca']) {
     for (const suffix of ['', '_docs', '_semantic', '_hybrid']) {
@@ -206,7 +238,7 @@ try {
       const name = suffix ? 'search_docs' : 'search_code';
       const mode = ['_semantic', '_hybrid'].includes(suffix) ? suffix.slice(1) : undefined;
       const canonical = cur.find((r) => r.case.name === name && r.case.arguments.query === 'needle' && r.case.arguments.mode === mode);
-      if (!alias || !canonical || alias.isError !== canonical.isError || alias.argv !== canonical.argv || alias.text !== canonical.text) {
+      if (!alias || !canonical || alias.isError !== canonical.isError || alias.argv !== canonical.argv || normTiming(alias.text) !== normTiming(canonical.text)) {
         note(`alias runtime behaviour differs: search_${family}${suffix}`);
       }
     }

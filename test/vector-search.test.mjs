@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { requireCleanExit } from '../scripts/ci/fixtures/child-exit.mjs';
 import { canonicalDocKey, fuseRrf } from '../lib/vector-rrf.mjs';
 import { createVectorCircuit } from '../lib/vector-circuit.mjs';
 import { createVectorStore, matchLocalMirrorRepos } from '../lib/vector-store.mjs';
@@ -292,6 +293,55 @@ test('MCP reports unmatched code repos, ranks scoped suggestions, and explains e
 
     const docs = await call(args, 'search_docs');
     assert.match(docs, /search_code 搜全部 heads.*search_code\(branch=\.\.\.\).*read_file\(ref=\.\.\.\)/);
+  });
+});
+
+test('P5 gts -D --json reports repo_suggestions with rc=0, same owner scope and algorithm as code search', { skip: !POSIX && 'POSIX-only real gts', timeout: 30000 }, (t) => {
+  const fx = makeFixture(t);
+  for (const name of ['app-dox', 'unrelated']) {
+    fs.mkdirSync(path.join(fx.mirror, 'team-a', `${name}.git`));
+  }
+  const gts = (args) => {
+    const r = spawnSync(PY, [path.join(ROOT, 'bin', 'gts'), ...args], { encoding: 'utf8', env: fx.env, timeout: 15000 });
+    // 超时 / 信号 / 非零退出记为夹具基础设施失败，不当作 ERR_ASSERTION 击杀（C5 HOLD）。
+    requireCleanExit(r, `gts ${args.join(' ')}`);
+    return JSON.parse(r.stdout);
+  };
+  for (const repo of ['app-docz', 'team-b/shared-docz', 'x1,x2,x3,x4,x5,app-docz', 'secret-docz']) {
+    const docs = gts(['-D', '--json', `--repo=${repo}`, '--', 'missing']);
+    const code = gts(['--json', `--repo=${repo}`, '--', 'missing']);
+    assert.deepEqual(docs.repo_unmatched, [repo]);
+    assert.match(docs.note, /^REPO_NOT_IN_MIRROR/);
+    assert.deepEqual(docs.repo_suggestions, code.repo_suggestions, `${repo}: same algorithm/limit as search_code`);
+    assert.ok(docs.repo_suggestions.length <= 3);
+    // owner 可见范围：team-b 不在 GITEA_OWNERS，即使字面更近也不得出现。
+    assert.ok(docs.repo_suggestions.every((s) => s.startsWith('team-a/')), `${repo}: ${docs.repo_suggestions}`);
+  }
+  assert.equal(gts(['-D', '--json', '--repo=app-docz', '--', 'missing']).repo_suggestions[0], 'team-a/app-docs');
+  assert.deepEqual(gts(['-D', '--json', '--repo=team-b/*', '--', 'missing']).repo_suggestions, []);
+  const matched = gts(['-D', '--json', '--repo=app-docs', '--', 'OOM']);
+  assert.equal(Object.prototype.hasOwnProperty.call(matched, 'repo_suggestions'), false);
+});
+
+test('P5 MCP search_docs lexical and degraded hybrid show owner-scoped repo suggestions', { skip: !POSIX && 'POSIX-only real gts', timeout: 30000 }, async (t) => {
+  const fx = makeFixture(t);
+  fs.mkdirSync(path.join(fx.mirror, 'team-a', 'app-dox.git'));
+  await withMcpClient(fx.env, async (client) => {
+    for (const mode of ['lexical', 'hybrid']) {
+      const res = await client.callTool({ name: 'search_docs', arguments: { query: 'missing phrase', mode, repo: 'app-docz, team-b/shared-docz' } });
+      assert.notEqual(res.isError, true, res.content[0].text);
+      const text = res.content[0].text;
+      assert.match(text, /REPO_NOT_IN_MIRROR/);
+      if (mode === 'hybrid') assert.match(text, /VECTOR_DEGRADED/);
+      const list = text.match(/^Did you mean: (.+)$/m)?.[1].split(', ');
+      assert.ok(list?.length >= 1 && list.length <= 3, text);
+      assert.equal(list[0], 'team-a/app-docs');
+      assert.ok(list.every((s) => s.startsWith('team-a/')), text);
+      assert.doesNotMatch(text, /team-b\//);
+      const glob = await client.callTool({ name: 'search_docs', arguments: { query: 'missing', mode, repo: 'team-b/*' } });
+      assert.match(glob.content[0].text, /REPO_NOT_IN_MIRROR/);
+      assert.doesNotMatch(glob.content[0].text, /Did you mean/);
+    }
   });
 });
 
@@ -628,6 +678,15 @@ test('search_docs hybrid/semantic/aliases, bare-repo RRF fusion, owner isolation
     assert.notEqual(hyb.isError, true, hyb.content?.[0]?.text);
     const hybText = hyb.content[0].text;
     assert.match(hybText, /FTS5 \+ 向量 RRF/);
+    // v2.0.8 P5：双路均成功的 hybrid 仍使用词法结果的仓名建议（owner 范围内）。
+    const hybMiss = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'hybrid', repo: 'app-docz' } });
+    assert.notEqual(hybMiss.isError, true, hybMiss.content?.[0]?.text);
+    assert.match(hybMiss.content[0].text, /REPO_NOT_IN_MIRROR/);
+    assert.match(hybMiss.content[0].text, /^Did you mean: team-a\/app-docs/m);
+    // 纯 semantic 有独立仓过滤路径，本版不给仓名建议（已知限制）。
+    const semMiss = await client.callTool({ name: 'search_docs', arguments: { query: 'OOM', mode: 'semantic', repo: 'app-docz' } });
+    assert.match(semMiss.content[0].text, /REPO_NOT_IN_MIRROR/);
+    assert.doesNotMatch(semMiss.content[0].text, /Did you mean/);
     assert.match(hybText, /\[team-a\/app-docs@main\] docs\/oom\.md/);
     assert.match(hybText, /FTS5#1\+向量#1/);
     assert.equal(hybText.includes('team-b/secret-docs'), false, 'must isolate owners');

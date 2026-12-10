@@ -25,6 +25,7 @@
 - 不支持搜索未推送到镜像的本地工作区源码；请先推送并完成镜像同步。
 - 不承诺宿主侧工具名、前缀或 GUI 展示名固定；以当前宿主工具表为准。
 - 不内置离线向量切块与建库管线（不包含 `vector_chunker` / `vector_indexer` / `gts --embed-sync` 或本地 `sqlite-vec`）：向量检索仅作为只读 HTTP 查询消费接口对接外部已建索引服务（BYO Index）。
+- 不对外部向量端点做 SSRF 防护：嵌入与向量库地址由部署方配置并信任，适配器只拒绝重定向与内嵌凭据，不拦截环回、私网地址或 DNS 重绑定（见 [`OPERATIONS.md` §4.1](OPERATIONS.md#41-已知限制)）。
 - Windows 原生 PowerShell 不直接运行 `scripts/sync.sh`；需要 Git Bash 或另行配置的镜像获取流程。
 - npm `.tgz` 包已内置 `bin/gts` 与 `lib/*.py`（Linux/macOS 直跑，Windows 未安装原生 `gts.exe` 时自动选用已校验的 Python ≥ 3.10 以 `shell: false` 直跑包内 `bin/gts`，支持三端 `npx <.tgz>` 启动 MCP 服务），但不会在系统 `PATH` 注册全局 `gts` / `gts.exe` 启动器或自动安装 `jieba`；全局 CLI 与中文分词依赖仍通过 `pip install '.[fts]'` 安装。
 - 不提供跨所有 refs 的 FTS 文档索引；需要非默认分支时使用 `search_code` 并按 `ref` 读取。

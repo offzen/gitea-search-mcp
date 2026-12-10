@@ -44,8 +44,17 @@ E2E_SUMMARY = re.compile(r"验收汇总:\s*(\d+)\s*绿")
 E2E_FAIL_SUMMARY = re.compile(r"验收汇总:\s*\d+\s*绿[^/]*/\s*(\d+)\s*红")
 E2E_PASS_LINE = re.compile(r"^\s*✓ \[PASS\]", re.MULTILINE)
 E2E_FAIL_LINE = re.compile(r"^\s*\S+ \[FAIL\]", re.MULTILINE)
+# Native Windows TAP: the node summary footer, in this exact order, must be the trailing lines.
+TAP_FOOTER = ("tests", "suites", "pass", "fail", "cancelled", "skipped", "todo", "duration_ms")
+TAP_FOOTER_LINE = {label: re.compile(rf"^# {label} (\d+(?:\.\d+)?)$" if label == "duration_ms" else rf"^# {label} (\d+)$")
+                   for label in TAP_FOOTER}
+TAP_ANY_FOOTER_LINE = re.compile(r"^# (?:%s) " % "|".join(TAP_FOOTER))
+TAP_TOP_PLAN = re.compile(r"^1\.\.(\d+)$")
+TAP_TOP_POINT = re.compile(r"^(?:not )?ok (\d+)(?:\s|$)")
 
-MIN_NODE_PASS = 250 if sys.platform == "win32" else 370
+WINDOWS_MIN_NODE_PASS = 318
+MIN_NODE_PASS = {"win32": WINDOWS_MIN_NODE_PASS, "darwin": 446}.get(sys.platform, 370)
+LINUX_GATE_MIN_NODE_PASS = 455
 MIN_E2E_PASS = 31
 
 PYTHON_SUITES = (
@@ -183,13 +192,160 @@ def e2e_count() -> tuple[dict[str, int], bool]:
     return {"pass": passed, "fail": failed}, result.returncode == 0 and failed == 0
 
 
+def parse_windows_tap(output: str) -> tuple[dict[str, int] | None, str | None]:
+    """Parse one complete native node TAP run.
+
+    The summary must be the trailing contiguous footer (tests..duration_ms, each exactly once in
+    the whole output), preceded by exactly one top-level plan 1..N that follows top-level test
+    points numbered 1..N, with only '# ' diagnostics between plan and footer. Exactly one
+    'TAP version' header must precede all top-level output (an npm banner may come first). Truncated,
+    concatenated or trailing-garbage output is rejected instead of reusing the last summary seen.
+    """
+    lines = [line.rstrip() for line in output.splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    n_footer = len(TAP_FOOTER)
+    if len(lines) < n_footer:
+        return None, "native Windows TAP is truncated (no complete node summary footer)"
+    footer, body = lines[-n_footer:], lines[:-n_footer]
+    values: dict[str, str] = {}
+    for label, line in zip(TAP_FOOTER, footer):
+        match = TAP_FOOTER_LINE[label].match(line)
+        if match is None:
+            return None, f"native Windows TAP does not end with a complete node summary footer (expected '# {label} <n>')"
+        values[label] = match.group(1)
+    if any(TAP_ANY_FOOTER_LINE.match(line) for line in body):
+        return None, "native Windows TAP contains more than one node summary (concatenated or repeated runs)"
+    headers = [idx for idx, line in enumerate(body) if line.startswith("TAP version")]
+    if len(headers) > 1:
+        return None, "native Windows TAP contains more than one 'TAP version' header (concatenated runs)"
+    if not headers:
+        return None, "native Windows TAP has no 'TAP version' header (truncated or not a TAP run)"
+    if body[headers[0]].rstrip() != "TAP version 13":
+        return None, "native Windows TAP header is not exactly 'TAP version 13'"
+    if any(TAP_TOP_POINT.match(line) or TAP_TOP_PLAN.match(line) for line in body[:headers[0]]):
+        return None, "native Windows TAP has test output before its 'TAP version' header"
+    plans = [(idx, int(m.group(1))) for idx, line in enumerate(body) if (m := TAP_TOP_PLAN.match(line))]
+    if len(plans) != 1:
+        return None, f"native Windows TAP must contain exactly one top-level plan, found {len(plans)}"
+    plan_idx, planned = plans[0]
+    if any(not line.startswith("# ") for line in body[plan_idx + 1:]):
+        return None, "native Windows TAP has non-diagnostic output between the top-level plan and the summary"
+    points = [int(m.group(1)) for line in body[:plan_idx] if (m := TAP_TOP_POINT.match(line))]
+    if points != list(range(1, planned + 1)):
+        return None, (f"native Windows TAP top-level test points ({len(points)}) do not match plan 1..{planned} "
+                      "(truncated or concatenated run)")
+    counts = {"total": int(values["tests"])}
+    for field in NODE_FIELDS[1:]:
+        counts[field] = int(values[NODE_LABELS[field]])
+    return counts, None
+
+
+def check_windows_node_tap(tap_path: pathlib.Path) -> int:
+    try:
+        output = tap_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        print(f"TEST_COUNTS_BLOCKED: cannot read native Windows TAP: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    counts, problem = parse_windows_tap(output)
+    if counts is None:
+        print(f"TEST_COUNTS_BLOCKED: {problem}", file=sys.stderr)
+        return 1
+    problem = validate_node(counts)
+    if problem is None and (counts["fail"] or counts["cancelled"] or counts["todo"]):
+        problem = "native Windows TAP contains failures, cancellations or TODO tests"
+    margin = counts["pass"] - WINDOWS_MIN_NODE_PASS
+    if problem is None and margin < 0:
+        problem = f"node.pass={counts['pass']} below floor {WINDOWS_MIN_NODE_PASS}"
+    if problem:
+        print(f"TEST_COUNTS_BLOCKED: {problem}", file=sys.stderr)
+        return 1
+    print(f"TEST_COUNTS node={counts['pass']}/{counts['total']} fail=0 skipped={counts['skipped']} "
+          f"reporter=tap node_floor={WINDOWS_MIN_NODE_PASS} node_margin={margin}")
+    return 0
+
+
+def _synthetic_tap(passed: int, failed: int = 0, plan: bool = True, duration: bool = True) -> list[str]:
+    lines = ["TAP version 13"]
+    for idx in range(1, passed + failed + 1):
+        lines += [f"# Subtest: t{idx}", f"{'not ok' if idx > passed else 'ok'} {idx} - t{idx}",
+                  "  ---", "  duration_ms: 1.5", "  ...", ]
+    if plan:
+        lines.append(f"1..{passed + failed}")
+    lines += [f"# tests {passed + failed}", "# suites 0", f"# pass {passed}", f"# fail {failed}",
+              "# cancelled 0", "# skipped 0", "# todo 0"]
+    if duration:
+        lines.append("# duration_ms 1234.5")
+    return lines
+
+
+def windows_tap_fault_controls() -> list[tuple[str, int, str]]:
+    """(name, expected rc, TAP text): one positive control and synthetic truncation/concatenation faults."""
+    n = WINDOWS_MIN_NODE_PASS
+    good = _synthetic_tap(n)
+    failing = _synthetic_tap(n, failed=1)
+    footer_at = good.index(f"1..{n}")
+    return [
+        ("complete-run", 0, "\n".join(good) + "\n"),
+        ("complete-run-crlf", 0, "\r\n".join(good) + "\r\n"),
+        ("truncated-no-duration", 1, "\n".join(_synthetic_tap(n, duration=False)) + "\n"),
+        ("truncated-mid-footer", 1, "\n".join(good[:-3]) + "\n"),
+        ("truncated-no-plan", 1, "\n".join(_synthetic_tap(n, plan=False)) + "\n"),
+        ("plan-mismatch", 1, "\n".join(good[:footer_at] + [f"1..{n + 1}"] + good[footer_at + 1:]) + "\n"),
+        ("concat-failing-then-passing", 1, "\n".join(failing + good) + "\n"),
+        ("concat-truncated-then-passing", 1, "\n".join(failing[: len(failing) // 2] + good) + "\n"),
+        ("trailing-output-after-footer", 1, "\n".join(good + ["Error: runner crashed"]) + "\n"),
+        ("complete-run-npm-banner", 0, "\n".join(["> gitea-search-mcp test", "> node --test", ""] + good) + "\n"),
+        ("missing-tap-header", 1, "\n".join(good[1:]) + "\n"),
+        ("malformed-tap-header", 1, "\n".join(["TAP version nonsense"] + good[1:]) + "\n"),
+        ("empty-tap-header-version", 1, "\n".join(["TAP version"] + good[1:]) + "\n"),
+        ("header-after-test-points", 1, "\n".join(good[1:footer_at] + good[:1] + good[footer_at:]) + "\n"),
+        ("footer-out-of-order", 1, "\n".join(good[:-8] + [good[-7], good[-8]] + good[-6:]) + "\n"),
+    ]
+
+
+def selftest_windows_tap() -> int:
+    import contextlib
+    import io
+    import tempfile
+
+    mismatches = 0
+    with tempfile.TemporaryDirectory(prefix="gs-windows-tap-selftest-") as tmp:
+        for name, expected, text in windows_tap_fault_controls():
+            path = pathlib.Path(tmp) / f"{name}.tap"
+            path.write_bytes(text.encode("utf-8"))
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                rc = check_windows_node_tap(path)
+            verdict = "MATCH" if rc == expected else "MISMATCH"
+            mismatches += rc != expected
+            print(f"WINDOWS_TAP_CONTROL {name} expected_rc={expected} rc={rc} {verdict}")
+    print(f"WINDOWS_TAP_SELFTEST controls={len(windows_tap_fault_controls())} mismatches={mismatches}")
+    return 1 if mismatches else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=False, default=None, type=pathlib.Path,
                         help="Optional path to write JSON test counts")
     parser.add_argument("--skip-e2e", action="store_true",
                         help="Skip E2E when exercised by a dedicated job")
+    parser.add_argument("--linux-gate", action="store_true",
+                        help="Apply the Linux gate host's measured Node floor")
+    parser.add_argument("--windows-node-tap", type=pathlib.Path,
+                        help="Check Node TAP emitted by the Windows native runner")
+    parser.add_argument("--selftest-windows-tap", action="store_true",
+                        help="Run the --windows-node-tap parser against synthetic truncation/concatenation fault controls")
     args = parser.parse_args()
+    if args.selftest_windows_tap:
+        if args.output is not None or args.skip_e2e or args.linux_gate or args.windows_node_tap is not None:
+            parser.error("--selftest-windows-tap is a standalone check")
+        return selftest_windows_tap()
+    if args.windows_node_tap is not None:
+        if args.output is not None or args.skip_e2e or args.linux_gate:
+            parser.error("--windows-node-tap is a standalone check")
+        return check_windows_node_tap(args.windows_node_tap)
+    node_floor = LINUX_GATE_MIN_NODE_PASS if args.linux_gate else MIN_NODE_PASS
 
     node, reporter, node_ok = node_counts()
     python, python_ok = python_suites()
@@ -201,8 +357,8 @@ def main() -> int:
         for field in ("pass", "fail"):
             if not strict_count(e2e[field]):
                 problem = f"e2e.{field}={e2e[field]!r} is not a non-negative integer"
-    if problem is None and node["pass"] < MIN_NODE_PASS:
-        problem = f"node.pass={node['pass']} below floor {MIN_NODE_PASS}"
+    if problem is None and node["pass"] < node_floor:
+        problem = f"node.pass={node['pass']} below floor {node_floor}"
     if problem is None and suites < len(PYTHON_SUITES):
         problem = f"python_suites={suites} below required {len(PYTHON_SUITES)}"
     if problem is None and not args.skip_e2e and e2e["pass"] < MIN_E2E_PASS:
@@ -239,7 +395,8 @@ def main() -> int:
 
     print(
         f"TEST_COUNTS node={node['pass']}/{node['total']} fail={node['fail']} skipped={node['skipped']} "
-        f"reporter={reporter} python_suites={suites} e2e={e2e['pass']}"
+        f"reporter={reporter} python_suites={suites} e2e={e2e['pass']} "
+        f"node_floor={node_floor} node_margin={node['pass'] - node_floor}"
     )
 
     if not (node_ok and python_ok and e2e_ok):

@@ -2,6 +2,8 @@
 
 `v2.0+` 将项目从 DeepSeek Harness (DSH) 专属插件演进为**面向任意 MCP 宿主的通用 Gitea / Forgejo / 本地 Git 裸镜像检索引擎**（支持 Claude Desktop、Cursor、Cline、Windsurf、Codex、DSH 等），同时完整继承 `v1.2.3` 的跨平台（Linux / macOS / 原生 Windows）可靠性修复。
 
+> 注（v2.0.8）：从 `v2.0.7` 升级无需改配置、无需重建索引。两处可见输出变化：① 客户端关闭 stdin（EOF）时，子进程已启动、被 EOF 终止的在途只读请求改为返回明确的 `CANCELLED`（文案“已终止：客户端关闭了输入（stdin EOF）”），不再出现 `UNKNOWN_FAILURE` / `GIT_SEARCH_FAILED … rc=null`；在执行槽排队或已获槽但子进程未启动的请求返回 `SHUTTING_DOWN`，不会执行（排队中的 `sync_mirror` 同样不触碰镜像）。EOF 前已确定的结果（超时、输出超限、客户端取消）不变。例外：`search_docs(mode="hybrid")` 词法分支被 EOF 终止而向量分支成功时返回 `FTS_DEGRADED` 与向量结果；`read_file` 的 ref / 路径建议辅助调用被 EOF 终止时仍返回已确定的 `REF_NOT_FOUND` / `PATH_NOT_FOUND`（详见 `docs/OPERATIONS.md` 与 `CHANGELOG.md` Known issues）。清理信号、退出方式与时机不变，也不承诺回包时限。② `search_docs(mode="hybrid")` 降级首行的耗时改为服务端经过时间，词法与向量分支耗时分列、不相加，例如 `耗时 Xms（词法 Yms [OK]，向量失败 Zms 后降级）`；按旧格式解析该行的脚本需要调整。向量未启用的降级、`semantic` 与双路成功的耗时格式不变。
+
 > 注（v2.0.7）：同时配置了同步 token（`GITEA_TOKEN` 等或 `.sync-token`）和 Git 凭据助手的部署，HTTPS 同步现在只用 token：token 路径上的 git 带 `-c credential.helper=`，不再读取或写入凭据助手（`store`、`osxkeychain`、Git Credential Manager）。以前靠凭据助手里的另一份凭据完成认证的部署，需要确认 token 本身有读取权限。没有 token，或者镜像 remote 不属于 `GITEA_URL` 时，凭据助手照常工作。
 
 > 注（v2.0.6）：从 `v2.0.5` 升级无需改配置、无需重建索引。修复 `search_code` 未匹配 `repo` 过滤提示透传与最多 3 条近似仓名建议（`Did you mean`，零原始过滤输入回显）、补充向量适配器结构化脱敏故障码（`VECTOR_BAD_JSON` / `VECTOR_BAD_RESPONSE` / 白名单网络码）、完善 `search_docs` 0 命中非默认分支引导，并细化 `gts-audit` 有效搜索回合与护栏裁剪后 `zero_returned_with_hits_calls` 统计口径。无效运行配置值会给出脱敏回退提示，`doctor-mcp` 支持显式入口，向量请求在符合条件的失败后按阶段冷却，双词 FTS5 零命中可报告缺词位置（详见 `CHANGELOG.md` 与 `docs/OPERATIONS.md`）。

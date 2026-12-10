@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { stripCredentialEnv } from '../lib/security.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const IS_WIN = process.platform === 'win32';
@@ -242,8 +243,8 @@ function loadResolver({ env, moduleDir, home }) {
     'return { resolveSearchCli, safePathDirs };',
   ].join('\n');
   // eslint-disable-next-line no-new-func
-  const api = new Function('fs', 'os', 'path', 'spawnSync', 'process', 'MODULE_DIR', 'IS_WIN', 'log', body)(
-    makeSandboxFs(), { homedir: () => home }, path, spawnSync, { env, platform: process.platform }, moduleDir, false, (...a) => logs.push(a.join(' ')),
+  const api = new Function('fs', 'os', 'path', 'spawnSync', 'process', 'MODULE_DIR', 'IS_WIN', 'log', 'stripCredentialEnv', body)(
+    makeSandboxFs(), { homedir: () => home }, path, spawnSync, { env, platform: process.platform }, moduleDir, false, (...a) => logs.push(a.join(' ')), stripCredentialEnv,
   );
   return { ...api, logs };
 }
