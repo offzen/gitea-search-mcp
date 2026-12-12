@@ -7,6 +7,7 @@ structural invariant distilled across multi-round audits (v0.1.1–v2.0.5).
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import pathlib
 import re
@@ -116,6 +117,17 @@ def check_gate_registry(registry: dict, workflows: dict[str, dict], linux_gate: 
     steps = [s for name, doc in sorted(workflows.items()) for s in workflow_steps(name, doc)]
     by_key = {s["key"]: s for s in steps}
     declared = registry.get("steps", {})
+    # Bind reviewed shell bodies without trying to infer execution from shell text.
+    run_bodies = {"scripts/ci/linux-gate.sh": linux_gate}
+    for key, step in by_key.items():
+        if declared.get(key, "").startswith("gate:") and "run" in step["step"]:
+            run_bodies[key] = str(step["step"]["run"])
+    reviewed_digests = registry.get("run_sha256", {})
+    for key in sorted(run_bodies.keys() | reviewed_digests.keys()):
+        if key not in run_bodies:
+            errs.append(f"{key}: reviewed gate body no longer exists")
+        elif hashlib.sha256(run_bodies[key].encode("utf-8")).hexdigest() != reviewed_digests.get(key):
+            errs.append(f"{key}: gate body differs from its reviewed SHA-256")
     # Rule 0: two-way step coverage.
     for key in sorted(set(by_key) - set(declared)):
         errs.append(f"workflow step not registered: {key}")

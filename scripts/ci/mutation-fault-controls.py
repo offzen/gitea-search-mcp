@@ -113,7 +113,7 @@ def replace_line(text: str | None, old: str, new: str) -> str | None:
 
 
 def safe(text: str, redact) -> str:
-    """v2.0.9 D5 (closes R9): the single exit for every printed line and every evidence file of this script."""
+    """Redact dynamic diagnostics and evidence with the shared mutation redactor."""
     return redact(text)
 
 
@@ -123,18 +123,30 @@ def render_rows(rows: list[dict], redact) -> list[str]:
         out.append(safe(f"[{row['id']}] expected={row['expected']} actual={row['status']} "
                         f"{'OK' if row['match'] else 'MISMATCH'}", redact))
         for a in row.get("assertions") or []:
-            msg = a["message"].splitlines()[0] if a["message"] else ""
+            msg = safe(a["message"], redact).splitlines()[0] if a["message"] else ""
             out.append(safe(f"    {'killed-by' if row['status'] == 'KILLED' else 'assertion-ignored'}: "
                             f"{a['title']} at {a['assertion_at']} message={msg!r}", redact))
     return out
+
+
+def redact_evidence_values(value, redact):
+    """Redact string values before JSON escaping changes their representation."""
+    if isinstance(value, str):
+        return safe(value, redact)
+    if isinstance(value, list):
+        return [redact_evidence_values(item, redact) for item in value]
+    if isinstance(value, dict):
+        return {key: redact_evidence_values(item, redact) for key, item in value.items()}
+    return value
 
 
 def write_evidence(ev: Path, rows: list[dict], synthetic: dict[str, str], redact) -> None:
     for name, text in synthetic.items():
         (ev / f"synthetic-{name}").mkdir(parents=True, exist_ok=True)
         (ev / f"synthetic-{name}" / "stdout.tap").write_text(safe(text, redact), encoding="utf-8")
-    (ev / "fault-controls.json").write_text(safe(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", redact),
-                                            encoding="utf-8")
+    redacted_rows = redact_evidence_values(rows, redact)
+    (ev / "fault-controls.json").write_text(json.dumps(redacted_rows, ensure_ascii=False, indent=2) + "\n",
+                                           encoding="utf-8")
 
 
 def leak_scan(canary: str, printed: list[str], ev: Path) -> tuple[list[str], bool]:
@@ -166,19 +178,29 @@ def group_alive(pgid: int | None) -> bool:
         time.sleep(0.1)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
+def run_controls() -> int:
+    ap = argparse.ArgumentParser(exit_on_error=False)
     ap.add_argument("--timeout", type=int, default=10)
-    ap.add_argument("--evidence-dir", required=True)
-    args = ap.parse_args()
+    ap.add_argument("--evidence-dir")
+    try:
+        args, extra = ap.parse_known_args()
+    except argparse.ArgumentError:
+        print("FAULT_CONTROLS_CONFIG_ERROR: invalid arguments", file=sys.stderr)
+        return 2
+    if extra or not args.evidence_dir:
+        print("FAULT_CONTROLS_CONFIG_ERROR: invalid arguments or missing --evidence-dir", file=sys.stderr)
+        return 2
     if args.timeout < 1:
-        print(safe("FAULT_CONTROLS_CONFIG_ERROR: --timeout must be >= 1", rmc._redactor()), file=sys.stderr)
+        print("FAULT_CONTROLS_CONFIG_ERROR: --timeout must be >= 1", file=sys.stderr)
         return 2
     # v2.0.9 D5: the hang must outlive the gate timeout whatever --timeout is.
-    hang_ms = int(os.environ.get(HANG_ENV) or (args.timeout + 15) * 1000)
+    try:
+        hang_ms = int(os.environ.get(HANG_ENV) or (args.timeout + 15) * 1000)
+    except ValueError:
+        print(f"FAULT_CONTROLS_CONFIG_ERROR: {HANG_ENV} must be an integer", file=sys.stderr)
+        return 2
     if hang_ms <= (args.timeout + 10) * 1000:
-        print(safe(f"FAULT_CONTROLS_CONFIG_ERROR: {HANG_ENV}={hang_ms} must exceed (timeout + 10) s", rmc._redactor()),
-              file=sys.stderr)
+        print(f"FAULT_CONTROLS_CONFIG_ERROR: {HANG_ENV} must exceed (timeout + 10) s", file=sys.stderr)
         return 2
     os.environ[HANG_ENV] = str(hang_ms)
     canary = "gsfc" + secrets.token_hex(16)
@@ -198,7 +220,9 @@ def main() -> int:
     run = rmc.run_selection(selected, args.timeout, ev)
     if run["baseline_failures"]:
         for cmd, b in run["baseline_failures"]:
-            emit(f"{b['verdict']}: {' '.join(cmd)}\n{b['stdout'][-800:]}\n{b['stderr'][-800:]}", err=True)
+            stdout = safe(b["stdout"], redact)[-800:]
+            stderr = safe(b["stderr"], redact)[-800:]
+            emit(f"{b['verdict']}: {' '.join(cmd)}\n{stdout}\n{stderr}", err=True)
         return 2
     rows = []
     ok = True
@@ -285,6 +309,16 @@ def main() -> int:
         emit("FAULT_CONTROLS_CANARY_NOT_EXERCISED: no redaction marker in the evidence", err=True)
     emit(f"FAULT_CONTROLS_REDACTION leaks={len(leaks)} marker_seen={str(marker_seen).lower()}")
     return 0 if ok and not killed_faults and not leaks and marker_seen else 1
+
+
+def main() -> int:
+    try:
+        return run_controls()
+    except OSError:
+        print("FAULT_CONTROLS_IO_ERROR: unable to access evidence or runner resources", file=sys.stderr)
+    except Exception:
+        print("FAULT_CONTROLS_INTERNAL_ERROR: unexpected controller failure", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
