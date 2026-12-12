@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -619,6 +620,15 @@ MUTANTS: tuple[Mutant, ...] = (
         test_cmd=("node", "--test", "--test-name-pattern=^C11 run\\(\\): read child has no credential env", "test/c11-readonly-env.test.mjs"),
         description="C11: read-only children inherit credential env again",
     ),
+    Mutant(
+        id="d5-redact-bypass",
+        rel_path="scripts/ci/mutation-fault-controls.py",
+        target="    return redact(text)",
+        replacement="    return text",
+        test_cmd=(PY, "test/fault-controls-redaction.test.py",
+                  "FaultControlsRedactionTest.test_canary_never_reaches_terminal_or_evidence"),
+        description="v2.0.9 D5: fault-control output and evidence bypass the redaction exit (R9)",
+    ),
 )
 
 
@@ -1075,26 +1085,42 @@ def _effective_cmd(cmd: tuple[str, ...]) -> list[str]:
     return argv
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    """v2.0.9 D5: on timeout kill the whole process group, so `node --test` children cannot outlive the run."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
+    proc.kill()
+
+
 def _run_cmd(sandbox: Path, cmd: tuple[str, ...], timeout_s: int) -> dict:
     t0 = time.monotonic()
+    proc = subprocess.Popen(
+        _effective_cmd(cmd),
+        cwd=sandbox,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=(os.name == "posix"),
+    )
     try:
-        proc = subprocess.run(
-            _effective_cmd(cmd),
-            cwd=sandbox,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-        )
-        return {"returncode": proc.returncode, "timed_out": False, "stdout": proc.stdout or "",
-                "stderr": proc.stderr or "", "elapsed": time.monotonic() - t0}
-    except subprocess.TimeoutExpired as e:
-        def _txt(b):
-            return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
-        return {"returncode": None, "timed_out": True, "stdout": _txt(e.stdout), "stderr": _txt(e.stderr),
-                "elapsed": time.monotonic() - t0}
+        out, err = proc.communicate(timeout=timeout_s)
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        timed_out = True
+        try:
+            out, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+    return {"returncode": None if timed_out else proc.returncode, "timed_out": timed_out, "stdout": out or "",
+            "stderr": err or "", "elapsed": time.monotonic() - t0, "pgid": proc.pid if os.name == "posix" else None}
 
 
 def run_mutant(sandbox: Path, mutant: Mutant, timeout_s: int) -> dict:

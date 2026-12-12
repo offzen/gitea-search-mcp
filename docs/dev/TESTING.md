@@ -6,7 +6,7 @@
 
 | 层级 | 触发时机 | 标准入口 | 核心目标 |
 |---|---|---|---|
-| **L1 静态分析与卫生** | 每次提交 / PR | `npm run test:shellcheck`、`npm run test:invariants`、`npm run test:hygiene` | 拦截 Bash 引号/未定义变量/`SC2034`、23 项全仓同类结构不变量（`INV-01..INV-23`）、公开树与未发布提交历史敏感串及脏文件 |
+| **L1 静态分析与卫生** | 每次提交 / PR | `npm run test:shellcheck`、`npm run test:invariants`、`npm run test:hygiene` | 拦截 Bash 引号/未定义变量/`SC2034`、24 项全仓同类结构不变量（`INV-01..INV-23` 与 v2.0.9 门禁登记表 `INV-27`）、公开树与未发布提交历史敏感串及脏文件 |
 | **L2 单元、契约、属性与故障注入** | 每次提交 / PR | `python3 scripts/collect-test-counts.py`（自动含 `test/property-*.test.*`） | 验证核心逻辑、MCP 契约、脱敏双端一致性、SQLite/Git/API 故障矩阵与 4 表不变式 |
 | **L3 最低依赖与多平台隔离 CI** | PR / 发版前 | U2 `gate2`（[linux-gate.sh](../../scripts/ci/linux-gate.sh)）+ GitHub `ci.yml`（含 `ubuntu:20.04` 原生 Git 2.25.1 / `jq 1.6` + `macos-latest`）+ `windows-ci.yml` | 验证真实最低依赖、跨 OS 路径/CRLF/文件锁与四格打包（`wheel` / `sdist` / `npm .tgz`） |
 | **L4 实机与隔离冒烟** | 改动涉及安装器/同步/索引/MCP 入口或发版前 | Linux 隔离冒烟（`probe-stdio.mjs` + `doctor-mcp.sh --verify`）+ Windows 实机全套与隔离桌面冒烟 | 验证真实 PE `gts.exe`、MCP stdio 握手、诊断脚本与现役数据零破坏 |
@@ -24,6 +24,8 @@ macOS 的 `ci.yml` 下限为 446（修正前实测 448，修正后待重测）�
 `node_margin`，表示通过数减下限。增加测试时同步更新对应入口下限。Linux 与 Windows 下限已按本版修正后的实测重定；macOS 待重测。
 `--windows-node-tap` 只接受单次 TAP 运行：恰好一个 TAP 头且须为 `TAP version 13`（缺头即失败；须位于全部顶层用例与计划之前，前面允许 npm 横幅等非 TAP 行）、一条位于顶层用例 1..N 之后的顶层计划 `1..N`，node 汇总须为输出末尾连续完整的 footer（`# tests/suites/pass/fail/cancelled/skipped/todo/duration_ms` 各一次），计划与汇总之间只允许 `# ` 诊断行；截断、拼接或汇总后另有输出均失败。`python3 scripts/collect-test-counts.py --selftest-windows-tap` 用合成对照自检该解析器（独立运行，Linux 门禁执行）。
 缺少 jieba 或 PyYAML 时门禁失败。
+
+v2.0.9 D3：总数下限只作第二道防线，Linux 门禁运行时先打印 `RUNNER_IDENTITY`（OS、Node、Python 版本，`package-lock.json` 与 `pyproject.toml` 的 sha256，环境变量 `GS_RUNNER_ID` 给出的主机代号），下限只在指定的干净 runner 上测定。主防线是必跑用例清单，见[必跑用例清单](#必跑用例清单v209-d3)。改动 `PATH` 的测试用 `sys.executable` 取真实解释器（`realPython()`），pyenv/asdf 的 shell shim 不再造成假红。
 
 公开卫生扫描：内部主机与域名模式只经 `GITEA_HYGIENE_FORBIDDEN_REGEX` 从私有配置传入，脚本本身不硬编码；该规则也扫描 `scripts/check-public-hygiene.py` 自身。发布前以 `--require-env-rules` 运行，变量未设置、为空或无法编译时以退出码 2 失败。内置规则另报告 `sk-` 型 API key（明显的测试占位串除外）；`--selftest-rules` 用运行时拼装的合成正例与占位串核对内置规则后退出。
 
@@ -105,7 +107,9 @@ npm run test:mutate
 
 未变异基线：每个不同的 `test_cmd` 须退出 0、TAP 完整、至少 1 个通过、0 失败、0 取消，否则以退出码 2 停止。`--evidence-dir <目录>` 按 ID 写 `baseline.stdout.tap`、`mutated.stdout.tap`、对应 stderr、`mutant.diff`、`result.json`（状态、退出码、基线汇总、断言位置/消息/expected/actual），并写 `summary.json`（所选与实际执行 ID 数）；写出或打印前脱敏（含 `killed-by` 测试标题与断言位置）：名称形似凭据（`TOKEN`、`SECRET`、`PASSWORD` 等）且值不短于 8 字符的宿主环境变量值替换为 `<redacted:变量名>`；设置了 `GITEA_HYGIENE_FORBIDDEN_REGEX` 时其匹配（内部主机模式）替换为 `<redacted:internal-host>`，该变量无法编译时以退出码 2 停止；私有 IPv4 字面量（10/8、172.16/12、192.168/16、100.64/10、169.254/16）替换为 `<redacted:private-ip>`。
 
-合成故障对照：`python3 scripts/ci/mutation-fault-controls.py --timeout 10 --evidence-dir <目录>` 用同一沙箱、基线与分类链路运行 [scripts/ci/fixtures/mutation-fault-fixture.mjs](../../scripts/ci/fixtures/mutation-fault-fixture.mjs)（不在默认测试 glob 内）。共选 13 个故障对照（`FAULT_CONTROLS_SELECTED count=13`）。只有正对照 `assert`、`async-eof-assert` 及下述由其真实输出原样或嵌套重分类的合成行可为 `KILLED`；`nested-timeout` / `nested-signal` / `nested-exit` 须为 `INVALID(fixture_infra_failure)`，`test-timeout` 与 `hang` 为 `TIMEOUT`，`runner-signal` 为 `INVALID(child_signal=SIGKILL)`，`runner-exit` 为 `INVALID(no_case_tap_failure)`，`uncaught` 与 `async-after-end` 为 `INVALID(async_crash)`；`async-eof-*` 用真实异步子进程按 `closeAndCollect` 同一顺序（关 stdin → `awaitChildExit` → 帧断言），`async-eof-assert`（正常退出缺帧，正对照）为 `KILLED`，`async-eof-signal`（EOF 时被 SIGKILL 且缺帧）与 `async-eof-exit1`（EOF 时以退出码 1 退出且缺帧，由 `awaitChildExit` 在帧断言之前拒绝）均为 `INVALID(fixture_infra_failure)`；不完整 TAP、截断汇总与 `Bail out!` 由正对照真实输出截去终止计划、在 `# cancelled` 行后截断、前插 `Bail out!` 合成（node 运行器本身不产生这些输出），须为 `INVALID(incomplete_tap)` / `INVALID(incomplete_tap)` / `INVALID(tap_bailout)`；两个正对照（`fault-assert`、`fault-async-eof-assert`）的真实输出原样重分类须仍为 `KILLED`，逐个删去其中任一 YAML `...` 结束行须为 `INVALID(incomplete_tap)`；嵌套 TAP 对照对每个正对照各加 5 行：`-nested`（真实输出整体下移一层、置于合成失败父用例之下，汇总 tests/fail 各加 1）须为 `KILLED`，`-nested-plan-wrong`（嵌套计划加 1）、`-nested-plan-missing`（删去嵌套计划）、`-nested-fail-count`（嵌套输出的 `# fail` 减 1、`# pass` 加 1）、`-fail-count`（未嵌套输出的 `# fail` 与 `# tests` 各加 1）须为 `INVALID(incomplete_tap)`（两个正对照合计 10 行）。任一不符或出现故障击杀即退出 1。
+合成故障对照：`python3 scripts/ci/mutation-fault-controls.py --timeout 10 --evidence-dir <目录>` 用同一沙箱、基线与分类链路运行 [scripts/ci/fixtures/mutation-fault-fixture.mjs](../../scripts/ci/fixtures/mutation-fault-fixture.mjs)（不在默认测试 glob 内）。共选 14 个故障对照（`FAULT_CONTROLS_SELECTED count=14`）。只有正对照 `assert`、`async-eof-assert`、脱敏对照 `canary` 及下述由其真实输出原样或嵌套重分类的合成行可为 `KILLED`；`nested-timeout` / `nested-signal` / `nested-exit` 须为 `INVALID(fixture_infra_failure)`，`test-timeout` 与 `hang` 为 `TIMEOUT`，`runner-signal` 为 `INVALID(child_signal=SIGKILL)`，`runner-exit` 为 `INVALID(no_case_tap_failure)`，`uncaught` 与 `async-after-end` 为 `INVALID(async_crash)`；`async-eof-*` 用真实异步子进程按 `closeAndCollect` 同一顺序（关 stdin → `awaitChildExit` → 帧断言），`async-eof-assert`（正常退出缺帧，正对照）为 `KILLED`，`async-eof-signal`（EOF 时被 SIGKILL 且缺帧）与 `async-eof-exit1`（EOF 时以退出码 1 退出且缺帧，由 `awaitChildExit` 在帧断言之前拒绝）均为 `INVALID(fixture_infra_failure)`；不完整 TAP、截断汇总与 `Bail out!` 由正对照真实输出截去终止计划、在 `# cancelled` 行后截断、前插 `Bail out!` 合成（node 运行器本身不产生这些输出），须为 `INVALID(incomplete_tap)` / `INVALID(incomplete_tap)` / `INVALID(tap_bailout)`；两个正对照（`fault-assert`、`fault-async-eof-assert`）的真实输出原样重分类须仍为 `KILLED`，逐个删去其中任一 YAML `...` 结束行须为 `INVALID(incomplete_tap)`；嵌套 TAP 对照对每个正对照各加 5 行：`-nested`（真实输出整体下移一层、置于合成失败父用例之下，汇总 tests/fail 各加 1）须为 `KILLED`，`-nested-plan-wrong`（嵌套计划加 1）、`-nested-plan-missing`（删去嵌套计划）、`-nested-fail-count`（嵌套输出的 `# fail` 减 1、`# pass` 加 1）、`-fail-count`（未嵌套输出的 `# fail` 与 `# tests` 各加 1）须为 `INVALID(incomplete_tap)`（两个正对照合计 10 行）。任一不符或出现故障击杀即退出 1。
+
+v2.0.9 D5：`hang` 的挂起时长由控制器经 `GS_FAULT_HANG_MS` 传给夹具，取值 `(timeout + 15) × 1000`，夹具用可被信号终止的定时等待；挂起时长不大于 `timeout + 10` 秒时控制器拒绝运行（退出码 2），`--timeout` 小于 1 同样拒绝。`run-mutation-check.py` 在超时后杀掉整个进程组，控制器另核对 `hang` 运行的进程组已不存在（否则 `FAULT_CONTROLS_RESIDUAL`）。脱敏（关闭 R9）：控制器的每条打印和每个证据文件（含 `synthetic-*/stdout.tap`、`fault-controls.json`）都经 `safe()` 调用共用脱敏函数；`canary` 对照由控制器在运行时生成 `GS_FAULT_CANARY_TOKEN`，夹具在 stdout、stderr 和断言消息中各输出一次，运行结束后扫描终端输出与证据目录，出现原文即 `FAULT_CONTROLS_CANARY_LEAK`，证据中没有 `<redacted:GS_FAULT_CANARY_TOKEN>` 即 `FAULT_CONTROLS_CANARY_NOT_EXERCISED`，两者都退出 1。[test/fault-controls-redaction.test.py](../../test/fault-controls-redaction.test.py) 固化正反样本，变异体 `d5-redact-bypass` 让 `safe()` 不再脱敏，须被其击杀。
 
 本版门禁只跑上述 6 个 ID：
 
@@ -133,7 +137,7 @@ v2.0.8 C6：[linux-gate.sh](../../scripts/ci/linux-gate.sh) 从本地 Git 对象
 
 ## 变异测试与外部模型对抗审计准则
 
-- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs` 与 `scripts/session-export-incremental.py` 共 13 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。 v2.0.6 增加 `lib/indexer.py` 的 FTS 敏感路径诊断截断和 `lib/vector-circuit.mjs` 的向量冷却两项定向变异。 v2.0.8 C5-min 增加 P1/P2/P5/C11 六项定向变异（见上文“C5-min 本版变异体”），共 70 个。
+- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs`、`scripts/session-export-incremental.py` 与 `scripts/ci/mutation-fault-controls.py` 共 14 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。 v2.0.6 增加 `lib/indexer.py` 的 FTS 敏感路径诊断截断和 `lib/vector-circuit.mjs` 的向量冷却两项定向变异。 v2.0.8 C5-min 增加 P1/P2/P5/C11 六项定向变异（见上文“C5-min 本版变异体”），共 70 个。v2.0.9 D5 增加 `d5-redact-bypass`，共 71 个。
 - **对抗审计闭环规则**：使用不同模型做发版前审计时，不接受纯口头推断；每条高/中危结论都必须附带**最小可执行复现用例（红测）**，修复后直接合入 L2 测试套成为永久防线。
 
 ## 只读子进程凭据过滤用例（v2.0.8 C11）
@@ -145,3 +149,32 @@ v2.0.8 C6：[linux-gate.sh](../../scripts/ci/linux-gate.sh) 从本地 Git 对象
 - `node bin/mcp-server --show-effective-config`：`GITEA_TOKEN` / `GITEA_API_TOKEN` / `GITQ_API_TOKEN` 仍计 `token_configured: true`、`sources.token: env`；未设置或只设 `API_TOKEN` / `GITQ_ASKPASS_TOKEN` 为 `false`（基线语义）；输出不含 canary。Windows 原生混合大小写键 `Gitea_Token` 用例仅在 win32 执行（POSIX 显式 skip），由 Windows 原生 runner 提供证据。
 
 C5-min 建议注入点：`createRunImpl` 内 `o.opKind === 'sync' ? process.env : stripCredentialEnv(...)` 改为恒 `process.env`（击杀 `C11 run(): read child …`）；`stripCredentialEnv` 内 `isWin ? k.toUpperCase() : k` 改为 `k`（击杀 Windows 大小写用例）。
+
+## 必跑用例清单（v2.0.9 D3）
+
+[scripts/ci/required-tests.json](../../scripts/ci/required-tests.json) 只存完整测试名：`node`（node 用例名）、`python`（unittest 的 `Class.method`）与 `skip_allowlist`（每项须有 `name` 和 `reason`）。[scripts/ci/check-required-tests.py](../../scripts/ci/check-required-tests.py) 在 Linux 门禁中执行：
+
+- 清单必须覆盖三类来源：`linux-gate.sh` 的每个 `--test-name-pattern` 选择器；`run-mutation-check.py` 每个变异体 `test_cmd` 指定的 node 选择器与 unittest 名称；以及脚本内置的两个 shim 敏感用例（`Audit #13`、`F7`）。node 选择器按来源原样运行（同一模式、同一文件）展开，每个选择器至少匹配 1 个用例，展开出的全部用例名都必须在清单中；
+- 对清单内每个名称，全量运行中缺失、`# SKIP`、`# TODO` 或 `not ok` 都失败；全量运行中任何未在 `skip_allowlist` 中的 SKIP 都失败；`skip_allowlist` 与清单不得相交；
+- 全量 TAP 与 Python 详细日志由 `collect-test-counts.py --node-tap-out/--python-log-out` 写出；`--selftest` 用合成样本核对上述每条失败条件（Linux 门禁先运行），`--emit` 打印展开结果，用于更新清单。
+
+## 门禁登记表（v2.0.9 W2）
+
+[scripts/ci/gates.json](../../scripts/ci/gates.json) 登记三个 workflow 的全部 step（`gate:<id>`、`setup` 或 `publish`）与全部门禁及其入口，由静态不变量 INV-27 核对：
+
+- step 与登记表双向一一对应；分类按内容复核（运行测试、门禁脚本或断言型控制流的 step 必须是门禁；`setup` 只限 `setup_actions` 中的 action 与 `setup_patterns` 中的安装命令；`publish` 只限 `release.yml`）；
+- `auto` 入口必须真实出现在对应 step 或 `linux-gate.sh` 的非注释行中，不得带 `continue-on-error`，`if:` 条件原文记录在 `conditions`；
+- 每个门禁 step 结尾打印 `GATE_OK id=<id>`（pwsh step 先按 runner 包装器规则在 `$LASTEXITCODE` 非零时退出），`linux-gate.sh` 每个门禁通过后打印 `GATE_OK id=<id>`，其集合必须等于登记表中 linux-gate 入口的集合；
+- `scripts/ci/` 下每个文件、`package.json` 中 `test:*` 引用的脚本都必须登记为门禁脚本或 `helpers`。
+
+### 手动门禁
+
+以下门禁**目前不自动执行**，在发布阶段手动运行，并按发布方案附执行证据（命令、候选 OID、汇总行、证据目录）。
+
+| id | 入口 | 阶段 | 汇总行 |
+|---|---|---|---|
+| `linux-gate` | `bash scripts/ci/linux-gate.sh`（U2 gate2 主机） | release | 各门禁的 `GATE_OK id=…` |
+| `mutation` | `python3 scripts/ci/run-mutation-check.py --evidence-dir <目录>` | release | `MUTATION_SUMMARY`，`survived=0` |
+| `fault-controls` | `python3 scripts/ci/mutation-fault-controls.py --timeout 10 --evidence-dir <目录>` | release | `FAULT_CONTROLS_EXECUTED selected=N executed=N matched=N killed_faults=0 ok=true leaks=0 marker_seen=true`（单行同时覆盖执行与脱敏，impl-r1 #5） |
+| `coverage` | `bash scripts/ci/run-coverage.sh` | release | 覆盖率报告 |
+

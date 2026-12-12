@@ -7,11 +7,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
+// v2.0.9 D3: resolve the real interpreter behind a possible pyenv/asdf shell shim. A shim is a script that
+// needs its version manager on PATH, so it breaks as soon as a test narrows PATH; sys.executable is the binary.
+function realPython(cmd = 'python3') {
+  const r = spawnSync(cmd, ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+  const exe = (r.stdout || '').trim();
+  return r.status === 0 && exe && fs.existsSync(exe) ? exe : '';
+}
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SETUP = path.join(ROOT, 'scripts', 'setup-macos.sh');
 const SETUP_LINUX = path.join(ROOT, 'scripts', 'setup.sh');
 const IS_POSIX = process.platform !== 'win32';
-const PYTHON = IS_POSIX ? spawnSync('sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).stdout.trim() : '';
+const PYTHON = IS_POSIX ? realPython() : '';
 
 function makeStub(dir, name, body) {
   const file = path.join(dir, name);

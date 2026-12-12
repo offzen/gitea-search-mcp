@@ -47,6 +47,8 @@ jobs:
             exit 1
           fi
           python3 scripts/check-public-hygiene.py --require-history
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=release-preflight"
 
   ci:
     name: Linux + macOS + Packaging Gate
@@ -108,6 +110,8 @@ jobs:
           python scripts/test-python-package.py release-dist
           node scripts/test-npm-package.mjs release-dist/gitea-search-mcp-*.tgz
           (cd release-dist && rm -f SHA256SUMS && sha256sum *.whl *.tar.gz *.tgz > SHA256SUMS)
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=release-build-verify"
 
       - name: Attest build provenance (Sigstore / GitHub Attestations)
         if: ${{ github.event.repository.private == false }}
@@ -173,6 +177,8 @@ jobs:
             [[ "$(gh release view "$tag" --json assets --jq '.assets | map([.id,.name,.digest,.state]) | sort')" == "$asset_state" ]]
             gh release edit "$tag" --draft=false --verify-tag
           fi
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=release-attach"
 
       - name: Report private release candidate verification
         if: ${{ github.event.repository.private == true }}

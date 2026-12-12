@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.9] - 2026-12-12
+
+This release changes only tests, CI gates and documentation. Runtime behaviour of the MCP server, `gts` and the sync scripts is unchanged.
+
+### Changed
+
+- **Gate registry (W2)**: `scripts/ci/gates.json` registers every step of `ci.yml`, `windows-ci.yml` and `release.yml` as `gate:<id>`, `setup` or `publish`, plus every gate script and its entry points. The new static invariant INV-27 re-derives each step's class from its content (a step that runs tests, gate scripts or fail-closed checks must be a gate; `setup` is limited to listed actions and install commands), and fails on an unregistered or removed step, a gate missing from its declared entry, `continue-on-error`, an unrecorded `if:` condition, an unregistered `scripts/ci/` file or `test:*` script, and a manual gate missing from the TESTING.md table. Each gate step and each `scripts/ci/linux-gate.sh` gate now prints `GATE_OK id=<id>` after it succeeds, so release evidence can show that it actually ran.
+- **Required tests and skip allowlist (D3)**: the Linux gate now checks `scripts/ci/required-tests.json`. Every name produced by the `linux-gate.sh` and mutant test selectors, plus the shim-sensitive tests, must be a plain `ok` in the full run; a missing, skipped, TODO or failing required test fails the gate, as does a skip that is not allowlisted with a reason. The aggregate pass floor stays as a secondary check and the gate prints the runner identity it was measured on.
+- **Fault controls (D5)**: the `hang` control now waits for a controller-supplied time (`--timeout` + 15 s) instead of a fixed 25 s busy loop, so it is classified `TIMEOUT` for any `--timeout`; a timed-out mutation or control run is killed as a whole process group.
+
+### Fixed
+
+- **pyenv/asdf shim false failures (C4)**: tests that narrow `PATH` now resolve the real Python interpreter (`sys.executable`) instead of the `command -v python3` result, which can be a shell shim that needs its version manager on `PATH`.
+- **Fault-control evidence is redacted (closes R9)**: every printed line and every evidence file of `scripts/ci/mutation-fault-controls.py` goes through the shared redactor. A runtime canary control fails the run if the raw value reaches the terminal or any evidence file; the new mutant `d5-redact-bypass` (suite total: 71 targeted mutants) checks that bypassing the redaction is detected.
+
+### Known limitations
+
+- **Slow vector failures do not open the circuit breaker (VC-1; fix planned for v2.1)**: only 401, 403 and repeated `ECONNREFUSED` open the vector circuit. Timeouts, 5xx, 429 and connection resets do not, so while the vector service hangs every `hybrid` or `semantic` query waits up to one stage timeout (`vector.embedding.timeout_ms` / `vector.store.timeout_ms`, default 15000 ms) before degrading. Results stay correct. Mitigation: lower the stage timeouts.
+- **Read-only child processes still inherit some credentials (I-1, I-4; fix planned for v2.1)**: the C11 filter removes the Gitea tokens only. Read-only children (`git grep`, the Python indexer, `gts`) still inherit `GITEA_EMBED_API_KEY` and `GITEA_VECTOR_API_KEY`, and the `zstd`, `ps` and `taskkill` helpers inherit the full environment, Gitea tokens included. They are trusted local binaries. Mitigation: do not install untrusted wrappers for these tools on the server host.
+- **`GITEA_MAX_LINE_BYTES` has no lower bound (I-3, with R7; fix planned for v2.1)**: any positive value is accepted, and a very small value truncates result and suggestion lines.
+- **X-01: the sync worker environment still exposes the API token (unchanged from 2.0.8; fix planned for v2.1)**: `scripts/sync.sh` still exports `API_TOKEN` to the sync worker and the processes it starts. Mitigation: a least-privilege read-only token and no untrusted git extensions on the sync host (see 2.0.8).
+
+### Known issues
+
+These are deferred to v2.1.
+
+- **`gts -c` with `-m` or `-p` counts 0 (C1)**: the count mode reads the wrong field for commit-message and path searches.
+- **Commit-message search can report the hit limit too early across branches (C2)**: commits reached from several branches are counted before deduplication.
+- **Sensitive paths are filtered after truncation (C3)**: `search_code` can return fewer visible results than the limit when sensitive paths were cut first.
+- **A lock conflict during a query is reported as `FTS_QUERY_ERROR` (C10)** instead of the index-lock error and its hint.
+- **An invalid `search_code` `mode` falls back to content search (C12)** instead of returning `INVALID_ARGS`.
+- **Pure `semantic` `search_docs` gives no repository suggestions (P5)**; `lexical` and `hybrid` do.
+- **A `Did you mean` line can be truncated (R7, unchanged from 2.0.8)**: the per-line byte cap applies to the repository suggestion line, so a long line can be cut instead of being kept or omitted as a whole.
+- **`hybrid` `search_docs` under stdin EOF is not guaranteed to return `CANCELLED` (R8, unchanged from 2.0.8)**: the vector request is not cancelled on stdin EOF, so a successful vector branch can still return an `FTS_DEGRADED` vector-only result; more generally, results that are already in flight are still delivered after stdin EOF instead of being drained.
+- **A very small search budget can crowd out results (C8)**: when the search budget is set very low, status and hint lines use it up before any result line is shown. Not reachable with the default budget. Mitigation: keep the default budget. Planned for v2.1.
+- **No `search_code` hint for non-UTF-8 content (C13)**: when a document hit contains U+FFFD because the file is not valid UTF-8, `search_docs` does not suggest switching to `search_code`. Reachable with default settings, depending on repository content. Mitigation: use `search_code` for such files. Planned for v2.1.
+- **`sync.sh --list` returns 0 after a parent-level read failure with several owners (C14)**: scripts that rely on the exit code can treat a failed listing as success. Mitigation: check the output, not only the exit code. Planned for v2.1.
+- **`sync_mirror` reports `SYNC_FAILED` although the mirror was updated (D-03)**: this happens when the index lock is held by another process. The mirror fetch has succeeded; only the index update was skipped. Mitigation: run `sync_mirror` again once the lock is free. Planned for v2.1.
+- **Windows: stopping the server during a sync has no guaranteed cleanup bound (X-07)**: on Windows, shutting the server down while a sync is running force-terminates it, and there is no Job Object to reclaim the remaining sync processes or the sync lock, so they can outlive the server. POSIX is not affected. Mitigation: avoid stopping the server during a sync on Windows and check for leftover `gts` processes afterwards. Planned for v2.1.
+- **Each lexical `search_docs` query pays the jieba start-up cost (JB-1)**: every query initialises the jieba dictionary again, which adds about 0.7–1.1 s of latency. Results are correct. Reachable with default settings. Planned for v2.1 (resident worker, subject to measurement).
+
 ## [2.0.8] - 2026-12-08
 
 ### Added

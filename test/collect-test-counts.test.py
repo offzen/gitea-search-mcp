@@ -58,7 +58,7 @@ class CollectCountsTest(unittest.TestCase):
                 self.assertIn(text, mod.validate_node(value) or "")
 
     def test_suite_inventory_includes_all_product_regressions(self) -> None:
-        self.assertEqual(len(mod.PYTHON_SUITES), 11)
+        self.assertEqual(len(mod.PYTHON_SUITES), 13)
         for suite in (
             "test/collect-test-counts.test.py",
             "test/dependency-missing.test.py",
@@ -71,6 +71,8 @@ class CollectCountsTest(unittest.TestCase):
             "test/documentation-contract.test.py",
             "test/vector-config.test.py",
             "test/a2-credential-helper.test.py",
+            "test/fault-controls-redaction.test.py",
+            "test/gate-registry.test.py",
         ):
             self.assertIn(suite, mod.PYTHON_SUITES)
 

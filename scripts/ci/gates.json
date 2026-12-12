@@ -1,0 +1,837 @@
+{
+  "schema": "gs-gates/1",
+  "setup_actions": [
+    "actions/checkout",
+    "actions/setup-node",
+    "actions/setup-python"
+  ],
+  "publish_actions": [
+    "actions/attest-build-provenance"
+  ],
+  "setup_patterns": [
+    "sudo apt-get (?:update|install)(?: -[\\w-]+)*(?: [\\w.+-]+)*",
+    "(?:python3? -m )?pip install(?: --upgrade)? [\\w .\\[\\]\\\"'-]+",
+    "npm ci(?: --[\\w-]+)*",
+    "command -v [\\w.-]+ \\|\\| brew install [\\w.-]+"
+  ],
+  "helpers": [
+    "scripts/ci/gates.json",
+    "scripts/ci/required-tests.json",
+    "scripts/ci/norm-timing.mjs",
+    "scripts/ci/fixtures/",
+    "scripts/run-e2e-test.sh"
+  ],
+  "steps": {
+    "ci.yml::test::Checkout Code": "setup",
+    "ci.yml::test::Set up Python ${{ matrix.python }}": "setup",
+    "ci.yml::test::Set up Node.js ${{ matrix.node }}": "setup",
+    "ci.yml::test::Install System Dependencies": "setup",
+    "ci.yml::test::Install Python & Node Dependencies": "setup",
+    "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors": "gate:ci-linux-suite",
+    "ci.yml::git-minimum::uses:actions/checkout": "setup",
+    "ci.yml::git-minimum::uses:actions/setup-node": "setup",
+    "ci.yml::git-minimum::run#2": "setup",
+    "ci.yml::git-minimum::Exercise CLI, MCP, and jq 1.6 pagination inside Ubuntu 20.04 (Git 2.25.1 + jq 1.6 + SQLite 3.31)": "gate:ci-git-minimum",
+    "ci.yml::package::Checkout Code": "setup",
+    "ci.yml::package::Set up Python 3.12": "setup",
+    "ci.yml::package::Set up Node.js 22": "setup",
+    "ci.yml::package::Build & Validate Python wheel and sdist outside checkout": "gate:ci-python-package",
+    "ci.yml::package::Build & Validate npm tarball outside checkout": "gate:ci-npm-package",
+    "ci.yml::package::Check public-tree hygiene": "gate:ci-hygiene",
+    "ci.yml::test-macos::Checkout Code": "setup",
+    "ci.yml::test-macos::Set up Python 3.12": "setup",
+    "ci.yml::test-macos::Set up Node.js 22": "setup",
+    "ci.yml::test-macos::Install System Dependencies": "setup",
+    "ci.yml::test-macos::Install Python & Node Dependencies": "setup",
+    "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors": "gate:ci-macos-suite",
+    "ci.yml::test-macos::V7-04 targeted zero-budget consistency (per-ID, fail-closed)": "gate:ci-macos-v7-04",
+    "release.yml::preflight::Checkout tag": "setup",
+    "release.yml::preflight::Set up Python 3.12": "setup",
+    "release.yml::preflight::Set up Node.js 22": "setup",
+    "release.yml::preflight::Verify version metadata & public hygiene": "gate:release-preflight",
+    "release.yml::release::Checkout tag": "setup",
+    "release.yml::release::Set up Python 3.12": "setup",
+    "release.yml::release::Set up Node.js 22": "setup",
+    "release.yml::release::Build & verify Python (wheel + sdist) and npm (.tgz) artifacts": "gate:release-build-verify",
+    "release.yml::release::Attest build provenance (Sigstore / GitHub Attestations)": "publish",
+    "release.yml::release::Attach verified artifacts to GitHub Release": "gate:release-attach",
+    "release.yml::release::Report private release candidate verification": "publish",
+    "windows-ci.yml::windows-pe::uses:actions/checkout": "setup",
+    "windows-ci.yml::windows-pe::uses:actions/setup-python": "setup",
+    "windows-ci.yml::windows-pe::uses:actions/setup-node": "setup",
+    "windows-ci.yml::windows-pe::pip install .": "gate:win-pip-install",
+    "windows-ci.yml::windows-pe::断言 gts.exe 存在且为 PE（MZ 头）": "gate:win-pe-mz",
+    "windows-ci.yml::windows-pe::冒烟 —— gts.exe 能真正执行（且不是自我递归）": "gate:win-gts-smoke",
+    "windows-ci.yml::windows-pe::断言 data-files 未与 Scripts 入口撞名": "gate:win-datafiles",
+    "windows-ci.yml::windows-pe::Build and validate wheel, sdist, and npm pack from a neutral directory": "gate:win-package",
+    "windows-ci.yml::windows-pe::W9 记录并固定 checkout 后的行尾与路径形态（CRLF）": "gate:win-w9-crlf",
+    "windows-ci.yml::windows-pe::W9 端到端 —— 真实建一个 bare 仓并走 git grep": "gate:win-w9-grep",
+    "windows-ci.yml::windows-ps::uses:actions/checkout": "setup",
+    "windows-ci.yml::windows-ps::语法检查（AST Parser：setup-windows / onboarding / doctor-mcp）": "gate:win-ps-ast",
+    "windows-ci.yml::windows-ps::参数契约检查（Owners / MirrorRoot / SkipIndex / RegisterDsh / Profile / DshHome）": "gate:win-ps-params",
+    "windows-ci.yml::windows-ps::Windows PowerShell 5.1 和 PowerShell 7 真实执行 WhatIf": "gate:win-ps-whatif",
+    "windows-ci.yml::windows-ps::uses:actions/setup-python": "setup",
+    "windows-ci.yml::windows-ps::uses:actions/setup-node": "setup",
+    "windows-ci.yml::windows-ps::隔离 DSH_HOME profile runtime smoke": "gate:win-profile-smoke",
+    "windows-ci.yml::windows-ps::Clean Windows first install with FTS and MCP dependencies": "gate:win-first-install",
+    "windows-ci.yml::windows-tests::uses:actions/checkout": "setup",
+    "windows-ci.yml::windows-tests::uses:actions/setup-python": "setup",
+    "windows-ci.yml::windows-tests::uses:actions/setup-node": "setup",
+    "windows-ci.yml::windows-tests::安装 npm 依赖": "setup",
+    "windows-ci.yml::windows-tests::安装 Python 测试依赖": "setup",
+    "windows-ci.yml::windows-tests::npm test 并断言 Windows 专属用例没有被静默跳过": "gate:win-npm-test",
+    "windows-ci.yml::windows-git-bash::uses:actions/checkout": "setup",
+    "windows-ci.yml::windows-git-bash::uses:actions/setup-python": "setup",
+    "windows-ci.yml::windows-git-bash::uses:actions/setup-node": "setup",
+    "windows-ci.yml::windows-git-bash::Install Node dependencies": "setup",
+    "windows-ci.yml::windows-git-bash::Install Python launcher and test dependencies": "setup",
+    "windows-ci.yml::windows-git-bash::Install Windows CLI dependencies used by fallback gates": "gate:win-cli-deps",
+    "windows-ci.yml::windows-git-bash::Git Bash full E2E": "gate:win-git-bash-e2e"
+  },
+  "conditions": {
+    "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "ci.yml::git-minimum::Exercise CLI, MCP, and jq 1.6 pagination inside Ubuntu 20.04 (Git 2.25.1 + jq 1.6 + SQLite 3.31)": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "ci.yml::package::Build & Validate Python wheel and sdist outside checkout": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "ci.yml::package::Build & Validate npm tarball outside checkout": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "ci.yml::package::Check public-tree hygiene": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors": "github.server_url == 'https://github.com'",
+    "ci.yml::test-macos::V7-04 targeted zero-budget consistency (per-ID, fail-closed)": "github.server_url == 'https://github.com'",
+    "release.yml::preflight::Verify version metadata & public hygiene": "github.server_url == 'https://github.com'",
+    "release.yml::release::Build & verify Python (wheel + sdist) and npm (.tgz) artifacts": "always() && github.server_url == 'https://github.com' && needs.preflight.result == 'success' && needs.ci.result == 'success' && (needs.windows-ci.result == 'success' ||\n  (github.event.repository.private == true && needs.windows-ci.result == 'skipped'))",
+    "release.yml::release::Attach verified artifacts to GitHub Release": "always() && github.server_url == 'https://github.com' && needs.preflight.result == 'success' && needs.ci.result == 'success' && (needs.windows-ci.result == 'success' ||\n  (github.event.repository.private == true && needs.windows-ci.result == 'skipped')) && ${{ github.event.repository.private == false }}",
+    "windows-ci.yml::windows-pe::pip install .": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-pe::断言 gts.exe 存在且为 PE（MZ 头）": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-pe::冒烟 —— gts.exe 能真正执行（且不是自我递归）": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-pe::断言 data-files 未与 Scripts 入口撞名": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-pe::Build and validate wheel, sdist, and npm pack from a neutral directory": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-pe::W9 记录并固定 checkout 后的行尾与路径形态（CRLF）": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-pe::W9 端到端 —— 真实建一个 bare 仓并走 git grep": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-ps::语法检查（AST Parser：setup-windows / onboarding / doctor-mcp）": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-ps::参数契约检查（Owners / MirrorRoot / SkipIndex / RegisterDsh / Profile / DshHome）": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-ps::Windows PowerShell 5.1 和 PowerShell 7 真实执行 WhatIf": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-ps::隔离 DSH_HOME profile runtime smoke": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-ps::Clean Windows first install with FTS and MCP dependencies": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-tests::npm test 并断言 Windows 专属用例没有被静默跳过": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-git-bash::Install Windows CLI dependencies used by fallback gates": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)",
+    "windows-ci.yml::windows-git-bash::Git Bash full E2E": "github.server_url == 'https://github.com' && (github.event.repository.private == false || inputs.run_all_platforms == true)"
+  },
+  "gates": [
+    {
+      "id": "ci-linux-suite",
+      "script": null,
+      "desc": "shellcheck + 静态不变量 + 全量测试计数下限 + respawn 自检（Ubuntu）",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "GATE_OK id=ci-linux-suite",
+          "marker": "GATE_OK id=ci-linux-suite"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "ci-git-minimum",
+      "script": null,
+      "desc": "Ubuntu 20.04 / Git 2.25.1 / jq 1.6 最低依赖基线",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::git-minimum::Exercise CLI, MCP, and jq 1.6 pagination inside Ubuntu 20.04 (Git 2.25.1 + jq 1.6 + SQLite 3.31)",
+          "match": "GATE_OK id=ci-git-minimum",
+          "marker": "GATE_OK id=ci-git-minimum"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "ci-python-package",
+      "script": null,
+      "desc": "wheel + sdist 构建与内容校验",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::package::Build & Validate Python wheel and sdist outside checkout",
+          "match": "GATE_OK id=ci-python-package",
+          "marker": "GATE_OK id=ci-python-package"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "ci-npm-package",
+      "script": null,
+      "desc": "npm tarball 构建与内容校验",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::package::Build & Validate npm tarball outside checkout",
+          "match": "GATE_OK id=ci-npm-package",
+          "marker": "GATE_OK id=ci-npm-package"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "ci-hygiene",
+      "script": null,
+      "desc": "公开树卫生（含历史）",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::package::Check public-tree hygiene",
+          "match": "GATE_OK id=ci-hygiene",
+          "marker": "GATE_OK id=ci-hygiene"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "ci-macos-suite",
+      "script": null,
+      "desc": "macOS 全量测试计数下限",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "GATE_OK id=ci-macos-suite",
+          "marker": "GATE_OK id=ci-macos-suite"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "ci-macos-v7-04",
+      "script": null,
+      "desc": "macOS 上 V7-04 两个零预算一致性用例按 ID 必须 ok",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test-macos::V7-04 targeted zero-budget consistency (per-ID, fail-closed)",
+          "match": "GATE_OK id=ci-macos-v7-04",
+          "marker": "GATE_OK id=ci-macos-v7-04"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "release-preflight",
+      "script": null,
+      "desc": "tag 与三处版本元数据一致 + 卫生",
+      "entries": [
+        {
+          "file": "release.yml",
+          "kind": "auto",
+          "step": "release.yml::preflight::Verify version metadata & public hygiene",
+          "match": "GATE_OK id=release-preflight",
+          "marker": "GATE_OK id=release-preflight"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "release-build-verify",
+      "script": null,
+      "desc": "发布产物构建与校验（SHA256SUMS）",
+      "entries": [
+        {
+          "file": "release.yml",
+          "kind": "auto",
+          "step": "release.yml::release::Build & verify Python (wheel + sdist) and npm (.tgz) artifacts",
+          "match": "GATE_OK id=release-build-verify",
+          "marker": "GATE_OK id=release-build-verify"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "release-attach",
+      "script": null,
+      "desc": "发布资产上传、回读比对、证明校验与草稿转正",
+      "entries": [
+        {
+          "file": "release.yml",
+          "kind": "auto",
+          "step": "release.yml::release::Attach verified artifacts to GitHub Release",
+          "match": "GATE_OK id=release-attach",
+          "marker": "GATE_OK id=release-attach"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-pip-install",
+      "script": null,
+      "desc": "pip install . 成功",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::pip install .",
+          "match": "GATE_OK id=win-pip-install",
+          "marker": "GATE_OK id=win-pip-install"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-pe-mz",
+      "script": null,
+      "desc": "gts.exe 存在且为 PE",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::断言 gts.exe 存在且为 PE（MZ 头）",
+          "match": "GATE_OK id=win-pe-mz",
+          "marker": "GATE_OK id=win-pe-mz"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-gts-smoke",
+      "script": null,
+      "desc": "gts.exe 可执行且非递归",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::冒烟 —— gts.exe 能真正执行（且不是自我递归）",
+          "match": "GATE_OK id=win-gts-smoke",
+          "marker": "GATE_OK id=win-gts-smoke"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-datafiles",
+      "script": null,
+      "desc": "data-files 未覆盖 Scripts 入口",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::断言 data-files 未与 Scripts 入口撞名",
+          "match": "GATE_OK id=win-datafiles",
+          "marker": "GATE_OK id=win-datafiles"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-package",
+      "script": null,
+      "desc": "Windows 上 wheel/sdist/npm pack 校验",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::Build and validate wheel, sdist, and npm pack from a neutral directory",
+          "match": "GATE_OK id=win-package",
+          "marker": "GATE_OK id=win-package"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-w9-crlf",
+      "script": null,
+      "desc": "W9 CRLF 行尾与路径形态",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::W9 记录并固定 checkout 后的行尾与路径形态（CRLF）",
+          "match": "GATE_OK id=win-w9-crlf",
+          "marker": "GATE_OK id=win-w9-crlf"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-w9-grep",
+      "script": null,
+      "desc": "W9 bare 仓 git grep 端到端",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::W9 端到端 —— 真实建一个 bare 仓并走 git grep",
+          "match": "GATE_OK id=win-w9-grep",
+          "marker": "GATE_OK id=win-w9-grep"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-ps-ast",
+      "script": null,
+      "desc": "PowerShell 脚本 AST 语法",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-ps::语法检查（AST Parser：setup-windows / onboarding / doctor-mcp）",
+          "match": "GATE_OK id=win-ps-ast",
+          "marker": "GATE_OK id=win-ps-ast"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-ps-params",
+      "script": null,
+      "desc": "setup-windows.ps1 参数契约",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-ps::参数契约检查（Owners / MirrorRoot / SkipIndex / RegisterDsh / Profile / DshHome）",
+          "match": "GATE_OK id=win-ps-params",
+          "marker": "GATE_OK id=win-ps-params"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-ps-whatif",
+      "script": null,
+      "desc": "PS 5.1 / 7 WhatIf 不改文件",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-ps::Windows PowerShell 5.1 和 PowerShell 7 真实执行 WhatIf",
+          "match": "GATE_OK id=win-ps-whatif",
+          "marker": "GATE_OK id=win-ps-whatif"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-profile-smoke",
+      "script": null,
+      "desc": "隔离 DSH_HOME profile 冒烟",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-ps::隔离 DSH_HOME profile runtime smoke",
+          "match": "GATE_OK id=win-profile-smoke",
+          "marker": "GATE_OK id=win-profile-smoke"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-first-install",
+      "script": null,
+      "desc": "Windows 干净首装（FTS + MCP）",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-ps::Clean Windows first install with FTS and MCP dependencies",
+          "match": "GATE_OK id=win-first-install",
+          "marker": "GATE_OK id=win-first-install"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-npm-test",
+      "script": null,
+      "desc": "npm test 且 Windows 专属用例未被跳过",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-tests::npm test 并断言 Windows 专属用例没有被静默跳过",
+          "match": "GATE_OK id=win-npm-test",
+          "marker": "GATE_OK id=win-npm-test"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-cli-deps",
+      "script": null,
+      "desc": "sqlite3 CLI 可用（回退门禁依赖）",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-git-bash::Install Windows CLI dependencies used by fallback gates",
+          "match": "GATE_OK id=win-cli-deps",
+          "marker": "GATE_OK id=win-cli-deps"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "win-git-bash-e2e",
+      "script": null,
+      "desc": "Git Bash 全量 E2E（npm run test:all）",
+      "entries": [
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-git-bash::Git Bash full E2E",
+          "match": "GATE_OK id=win-git-bash-e2e",
+          "marker": "GATE_OK id=win-git-bash-e2e"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "shellcheck",
+      "script": "scripts/ci/check-shellcheck.sh",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "bash scripts/ci/check-shellcheck.sh",
+          "marker": "GATE_OK id=ci-linux-suite"
+        },
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "bash scripts/ci/check-shellcheck.sh",
+          "marker": "GATE_OK id=shellcheck"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "static-invariants",
+      "script": "scripts/ci/check-static-invariants.py",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "python3 scripts/ci/check-static-invariants.py",
+          "marker": "GATE_OK id=ci-linux-suite"
+        },
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/ci/check-static-invariants.py",
+          "marker": "GATE_OK id=static-invariants"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "test-counts",
+      "script": "scripts/collect-test-counts.py",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "python3 scripts/collect-test-counts.py",
+          "marker": "GATE_OK id=ci-linux-suite"
+        },
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "python3 scripts/collect-test-counts.py",
+          "marker": "GATE_OK id=ci-macos-suite"
+        },
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/collect-test-counts.py --linux-gate",
+          "marker": "GATE_OK id=test-counts"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "windows-tap-selftest",
+      "script": null,
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/collect-test-counts.py --selftest-windows-tap",
+          "marker": "GATE_OK id=windows-tap-selftest"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "required-tests-selftest",
+      "script": null,
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/ci/check-required-tests.py --selftest",
+          "marker": "GATE_OK id=required-tests-selftest"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "required-tests",
+      "script": "scripts/ci/check-required-tests.py",
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/ci/check-required-tests.py --node-tap",
+          "marker": "GATE_OK id=required-tests"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "p1d-baseline",
+      "script": null,
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "--test-name-pattern=\"^P1-D-baseline \"",
+          "marker": "GATE_OK id=p1d-baseline"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "v7-04",
+      "script": null,
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "--test-name-pattern=\"V7-04-(code|docs)-zero-budget-consistency\"",
+          "marker": "GATE_OK id=v7-04"
+        },
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test-macos::V7-04 targeted zero-budget consistency (per-ID, fail-closed)",
+          "match": "V7-04-(code|docs)-zero-budget-consistency",
+          "marker": "GATE_OK id=ci-macos-v7-04"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "respawn-selftest",
+      "script": "scripts/respawn-mcp.sh",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "bash scripts/respawn-mcp.sh --selftest",
+          "marker": "GATE_OK id=ci-linux-suite"
+        },
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "bash scripts/respawn-mcp.sh --selftest",
+          "marker": "GATE_OK id=respawn-selftest"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "query-contract",
+      "script": "scripts/ci/compare-query-contract.mjs",
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "node scripts/ci/compare-query-contract.mjs",
+          "marker": "GATE_OK id=query-contract"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "python-package",
+      "script": "scripts/test-python-package.py",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::package::Build & Validate Python wheel and sdist outside checkout",
+          "match": "scripts/test-python-package.py",
+          "marker": "GATE_OK id=ci-python-package"
+        },
+        {
+          "file": "release.yml",
+          "kind": "auto",
+          "step": "release.yml::release::Build & verify Python (wheel + sdist) and npm (.tgz) artifacts",
+          "match": "scripts/test-python-package.py",
+          "marker": "GATE_OK id=release-build-verify"
+        },
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::Build and validate wheel, sdist, and npm pack from a neutral directory",
+          "match": "scripts/test-python-package.py",
+          "marker": "GATE_OK id=win-package"
+        },
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/test-python-package.py",
+          "marker": "GATE_OK id=python-package"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "npm-package",
+      "script": "scripts/test-npm-package.mjs",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::package::Build & Validate npm tarball outside checkout",
+          "match": "scripts/test-npm-package.mjs",
+          "marker": "GATE_OK id=ci-npm-package"
+        },
+        {
+          "file": "release.yml",
+          "kind": "auto",
+          "step": "release.yml::release::Build & verify Python (wheel + sdist) and npm (.tgz) artifacts",
+          "match": "scripts/test-npm-package.mjs",
+          "marker": "GATE_OK id=release-build-verify"
+        },
+        {
+          "file": "windows-ci.yml",
+          "kind": "auto",
+          "step": "windows-ci.yml::windows-pe::Build and validate wheel, sdist, and npm pack from a neutral directory",
+          "match": "scripts/test-npm-package.mjs",
+          "marker": "GATE_OK id=win-package"
+        },
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "node scripts/test-npm-package.mjs",
+          "marker": "GATE_OK id=npm-package"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "hygiene-rules-selftest",
+      "script": null,
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/check-public-hygiene.py --selftest-rules",
+          "marker": "GATE_OK id=hygiene-rules-selftest"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "hygiene",
+      "script": "scripts/check-public-hygiene.py",
+      "entries": [
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::package::Check public-tree hygiene",
+          "match": "scripts/check-public-hygiene.py --require-history",
+          "marker": "GATE_OK id=ci-hygiene"
+        },
+        {
+          "file": "release.yml",
+          "kind": "auto",
+          "step": "release.yml::preflight::Verify version metadata & public hygiene",
+          "match": "scripts/check-public-hygiene.py --require-history",
+          "marker": "GATE_OK id=release-preflight"
+        },
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "python3 scripts/check-public-hygiene.py --require-history",
+          "marker": "GATE_OK id=hygiene"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "tree-clean",
+      "script": null,
+      "entries": [
+        {
+          "file": "scripts/ci/linux-gate.sh",
+          "kind": "auto",
+          "match": "git_safe diff --no-ext-diff --no-textconv --check",
+          "marker": "GATE_OK id=tree-clean"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "linux-gate",
+      "script": "scripts/ci/linux-gate.sh",
+      "entries": [
+        {
+          "kind": "manual",
+          "stage": "release",
+          "note": "在 U2 gate2 主机上对候选 OID 执行",
+          "summary_regex": "^GATE_OK id=tree-clean$"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "mutation",
+      "script": "scripts/ci/run-mutation-check.py",
+      "entries": [
+        {
+          "kind": "manual",
+          "stage": "release",
+          "summary_regex": "^MUTATION_SUMMARY killed=(\\d+)/\\1 survived=0 invalid=0 score=100\\.0%$"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "fault-controls",
+      "script": "scripts/ci/mutation-fault-controls.py",
+      "entries": [
+        {
+          "kind": "manual",
+          "stage": "release",
+          "summary_regex": "^FAULT_CONTROLS_EXECUTED selected=(\\d+) executed=\\1 matched=\\1 killed_faults=0 ok=true leaks=0 marker_seen=true$"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    },
+    {
+      "id": "coverage",
+      "script": "scripts/ci/run-coverage.sh",
+      "entries": [
+        {
+          "kind": "manual",
+          "stage": "release",
+          "summary_regex": "^(?:# )?all files\\s*\\|"
+        }
+      ],
+      "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
+    }
+  ]
+}

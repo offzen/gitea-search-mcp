@@ -76,6 +76,8 @@ jobs:
           python3 scripts/ci/check-static-invariants.py
           python3 scripts/collect-test-counts.py
           bash scripts/respawn-mcp.sh --selftest
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=ci-linux-suite"
 
   git-minimum:
     name: Minimum dependency baseline (Ubuntu 20.04, Git 2.25.1, jq 1.6)
@@ -113,6 +115,8 @@ jobs:
               node --test test/sync-stage6-contract.test.mjs
               GITEA_ALLOW_NO_JIEBA=1 node --test test/vector-search.test.mjs test/v205-stage-b.test.mjs
             '
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=ci-git-minimum"
 
   package:
     name: Packaging (wheel + sdist + npm pack) & Hygiene
@@ -142,14 +146,21 @@ jobs:
           python -m pip install --upgrade build
           python -m build
           python scripts/test-python-package.py dist
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=ci-python-package"
 
       - name: Build & Validate npm tarball outside checkout
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           node scripts/test-npm-package.mjs
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=ci-npm-package"
 
       - name: Check public-tree hygiene
-        run: python scripts/check-public-hygiene.py --require-history
+        run: |
+          python scripts/check-public-hygiene.py --require-history
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=ci-hygiene"
 
   test-macos:
     name: Unit + E2E + Floors (macOS, py3.12, node22)
@@ -187,6 +198,8 @@ jobs:
           python3 -V
           node -v
           python3 scripts/collect-test-counts.py
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=ci-macos-suite"
 
       - name: V7-04 targeted zero-budget consistency (per-ID, fail-closed)
         shell: bash
@@ -208,3 +221,5 @@ jobs:
             fi
             echo "V7-04 PASS ${id}"
           done
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=ci-macos-v7-04"

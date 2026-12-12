@@ -78,13 +78,15 @@ test('private GitHub repositories default to macOS-only CI while public reposito
 });
 
 test('R1: Linux gate applies its Node floor through the host-neutral --linux-gate flag', () => {
-  assert.match(gate, /^python3 scripts\/collect-test-counts\.py --linux-gate$/m);
+  // v2.0.9 D3: the call may continue onto following lines (`\`) with the TAP/log output flags.
+  const joined = gate.replace(/[ \t]*\\\n[ \t]*/g, ' ');
+  assert.match(joined, /^python3 scripts\/collect-test-counts\.py --linux-gate(?: --(?:node-tap-out|python-log-out) "\$SCRATCH\/[^"\n]+")*$/m);
   assert.match(counts, /^LINUX_GATE_MIN_NODE_PASS = \d+$/m);
   assert.match(counts, /add_argument\("--linux-gate", action="store_true"/);
   assert.match(counts, /node_floor = LINUX_GATE_MIN_NODE_PASS if args\.linux_gate else MIN_NODE_PASS/);
   const defined = new Set([...counts.matchAll(/add_argument\("(--[a-z0-9-]+)"/g)].map((m) => m[1]));
-  for (const m of gate.matchAll(/collect-test-counts\.py((?: --[a-z0-9-]+)*)/g)) {
-    for (const flag of m[1].trim().split(/\s+/).filter(Boolean)) {
+  for (const m of joined.matchAll(/collect-test-counts\.py((?: --[a-z0-9-]+(?: "[^"\n]*")?)*)/g)) {
+    for (const flag of [...m[1].matchAll(/--[a-z0-9-]+/g)].map((f) => f[0])) {
       assert.ok(defined.has(flag), `gate passes ${flag}, which collect-test-counts.py does not define`);
     }
   }
@@ -173,4 +175,28 @@ test('item 7: the private env rule also scans the hygiene script itself; built-i
   assert.match(hygieneScript, /"--worktree-only"/);
   assert.match(hygieneScript, /"--rev-range"/);
   assert.match(hygieneScript, /git\("log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", rev\)/, '--rev-range must keep scanning commit messages');
+});
+
+// v2.0.9 impl-r1 P1 #1: in pwsh a later successful native command resets $LASTEXITCODE, so a
+// GATE_OK step must check it right after every native command, not only once before the marker.
+function uncheckedNativeCommands(runText) {
+  const lines = runText.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  return lines.filter((l, i) => /^(python|npm|node)\s/.test(l) && !/\$LASTEXITCODE -ne 0/.test(lines[i + 1] || ''));
+}
+
+function windowsStepRun(name) {
+  const start = windowsCi.indexOf(`- name: ${name}`);
+  assert.ok(start >= 0, `windows-ci.yml step not found: ${name}`);
+  const end = windowsCi.indexOf('\n      - name:', start + 1);
+  return windowsCi.slice(start, end < 0 ? undefined : end);
+}
+
+test('impl-r1 P1: win-package and win-pip-install check $LASTEXITCODE after every native command', () => {
+  const masked = 'python -m build\npython scripts/test-python-package.py dist\nnpm ci\n'
+    + 'if ((Test-Path -LiteralPath variable:\\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n';
+  assert.deepEqual(uncheckedNativeCommands(masked), ['python -m build', 'python scripts/test-python-package.py dist'],
+    'reverse sample: a failure masked by a later success must be detected');
+  for (const name of ['Build and validate wheel, sdist, and npm pack from a neutral directory', 'pip install .']) {
+    assert.deepEqual(uncheckedNativeCommands(windowsStepRun(name)), [], `${name}: unchecked native command`);
+  }
 });
