@@ -57,8 +57,12 @@ jobs:
       - name: pip install .
         run: |
           python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip 升级失败: $LASTEXITCODE" }
           python -m pip install .
           if ($LASTEXITCODE -ne 0) { throw "pip install . 失败" }
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-pip-install"
 
       - name: 断言 gts.exe 存在且为 PE（MZ 头）
         shell: pwsh
@@ -75,6 +79,9 @@ jobs:
           Write-Host "magic = $magic"
           if ($magic -ne '4D 5A') { throw "不是 PE 文件（期望 4D 5A = MZ，实际 $magic）" }
           Write-Host "✅ W5 通过：gts.exe 是真实 PE（MZ）"
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-pe-mz"
 
       - name: 冒烟 —— gts.exe 能真正执行（且不是自我递归）
         shell: pwsh
@@ -88,6 +95,9 @@ jobs:
           if ($out -match 'RecursionError|maximum recursion') { throw "gts 发生自我递归，判据无效" }
           if ($out -notmatch 'usage') { throw "gts --help 未打印 usage，输出异常" }
           Write-Host "✅ gts.exe 可执行且非递归"
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-gts-smoke"
 
       - name: 断言 data-files 未与 Scripts 入口撞名
         shell: pwsh
@@ -103,15 +113,27 @@ jobs:
                    Where-Object { $_.Length -gt 4096 }
           if ($bad) { throw "Scripts 下的 gts 被数据文件覆盖（$($bad.FullName), $($bad.Length) B）" }
           Write-Host "✅ Scripts 入口未被数据文件覆盖"
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-datafiles"
 
       - name: Build and validate wheel, sdist, and npm pack from a neutral directory
         shell: pwsh
         run: |
+          # impl-r1 P1: a later success resets $LASTEXITCODE, so check every native command at once.
           python -m pip install --upgrade build
+          if ($LASTEXITCODE -ne 0) { throw "pip install build 失败: $LASTEXITCODE" }
           python -m build
+          if ($LASTEXITCODE -ne 0) { throw "python -m build 失败: $LASTEXITCODE" }
           python scripts/test-python-package.py dist
+          if ($LASTEXITCODE -ne 0) { throw "test-python-package 失败: $LASTEXITCODE" }
           npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci 失败: $LASTEXITCODE" }
           node scripts/test-npm-package.mjs
+          if ($LASTEXITCODE -ne 0) { throw "test-npm-package 失败: $LASTEXITCODE" }
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-package"
 
       - name: W9 记录并固定 checkout 后的行尾与路径形态（CRLF）
         shell: pwsh
@@ -134,6 +156,9 @@ jobs:
           } else {
             Write-Host "✅ 路径使用正斜杠"
           }
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-w9-crlf"
 
       - name: W9 端到端 —— 真实建一个 bare 仓并走 git grep
         shell: pwsh
@@ -158,6 +183,9 @@ jobs:
           if ($r -match "`r") { Write-Host "⚠️ git grep 输出含 CR —— 调用方需 strip" }
           Write-Host "✅ W9 通过：bare 仓检索可用"
           Pop-Location
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-w9-grep"
 
   # ── W6：PowerShell 5.1 / 7 安装器真实 WhatIf + AST 契约 ───────────────
   windows-ps:
@@ -184,6 +212,9 @@ jobs:
             }
             Write-Host "✅ AST 通过：$rel（$($tokens.Count) tokens）"
           }
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-ps-ast"
 
       - name: 参数契约检查（Owners / MirrorRoot / SkipIndex / RegisterDsh / Profile / DshHome）
         shell: pwsh
@@ -196,6 +227,9 @@ jobs:
             if ($params -notcontains $p) { throw "缺少参数 -$p" }
           }
           Write-Host "✅ 参数契约完整"
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-ps-params"
 
       - name: Windows PowerShell 5.1 和 PowerShell 7 真实执行 WhatIf
         shell: pwsh
@@ -207,6 +241,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "PowerShell 7 WhatIf 失败: $LASTEXITCODE" }
           $after = (Get-FileHash scripts/setup-windows.ps1 -Algorithm SHA256).Hash
           if ($before -ne $after) { throw 'WhatIf 意外修改了安装器文件' }
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-ps-whatif"
 
       - uses: actions/setup-python@v5
         with:
@@ -250,6 +287,9 @@ jobs:
             $decoyFile = Join-Path $decoy "profiles\$name\cordis.patch.yml"
             if ((Get-FileHash $decoyFile -Algorithm SHA256).Hash -ne $decoyBefore[$name]) { throw "-DshHome 未优先于 ambient DSH_HOME: $name" }
           }
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-profile-smoke"
 
       - name: Clean Windows first install with FTS and MCP dependencies
         shell: pwsh
@@ -310,6 +350,9 @@ jobs:
             throw "doctor-mcp.ps1 under PS 5.1 did not execute embedded Python vector probe:`n$docVecOut"
           }
           Remove-Item Env:\GITEA_VECTOR_ENABLED,Env:\GITEA_EMBED_QUERY_URL,Env:\GITEA_VECTOR_URL -ErrorAction SilentlyContinue
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-first-install"
 
   # ── W7/W8：运行时行为测试（锁排他 / 引号往返）在真实 Windows 上跑 ────────
   windows-tests:
@@ -341,6 +384,9 @@ jobs:
       - name: 安装 npm 依赖
         run: npm ci
 
+      - name: 安装 Python 测试依赖
+        run: python -m pip install PyYAML
+
       - name: npm test 并断言 Windows 专属用例没有被静默跳过
         shell: pwsh
         run: |
@@ -357,6 +403,9 @@ jobs:
             throw 'Windows PowerShell 5.1 explicit entrypoint test did not pass'
           }
           Write-Host "✅ Windows 专属用例均已真实执行"
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-npm-test"
 
   windows-git-bash:
     name: W10 Git Bash full E2E
@@ -389,6 +438,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "sqlite CLI install failed: $LASTEXITCODE" }
           sqlite3 --version
           if ($LASTEXITCODE -ne 0) { throw "sqlite3 CLI is not available: $LASTEXITCODE" }
+          # v2.0.9 W2-d: success marker, printed only when the step would exit 0 (same rule as the runner wrapper).
+          if ((Test-Path -LiteralPath variable:\LASTEXITCODE) -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "GATE_OK id=win-cli-deps"
 
       - name: Git Bash full E2E
         shell: bash
@@ -397,3 +449,5 @@ jobs:
           test -n "$GTS_BIN"
           export GTS_BIN
           npm run test:all
+          # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
+          echo "GATE_OK id=win-git-bash-e2e"

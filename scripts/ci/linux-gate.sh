@@ -67,9 +67,17 @@ if ! command -v shellcheck >/dev/null 2>&1; then
   echo "SHELLCHECK_FAIL: required by the Linux release gate" >&2
   exit 69
 fi
+# v2.0.9 W2: every gate prints `GATE_OK id=<id>` right after it passes (set -e: never reached on failure). The
+# set of ids printed must equal the linux-gate entries of scripts/ci/gates.json (INV-27 statically, the
+# release log check dynamically).
 bash scripts/ci/check-shellcheck.sh
+echo "GATE_OK id=shellcheck"
 python3 scripts/ci/check-static-invariants.py
+echo "GATE_OK id=static-invariants"
 python3 scripts/collect-test-counts.py --selftest-windows-tap
+echo "GATE_OK id=windows-tap-selftest"
+python3 scripts/ci/check-required-tests.py --selftest
+echo "GATE_OK id=required-tests-selftest"
 
 # v2.0.8 C6: query contract vs. the fixed baseline, materialized from local Git objects
 # (works for U2 clones and offline bundles alike). A missing baseline commit fails the gate.
@@ -89,7 +97,15 @@ if [ ! -f "$GS_P1_BASELINE_ENTRY" ]; then
 fi
 export GS_P1_BASELINE_ENTRY
 
-python3 scripts/collect-test-counts.py --linux-gate
+python3 scripts/collect-test-counts.py --linux-gate \
+  --node-tap-out "$SCRATCH/full-suite.tap" --python-log-out "$SCRATCH/python-suites.log"
+echo "GATE_OK id=test-counts"
+
+# v2.0.9 D3: fixed must-run test names (scripts/ci/required-tests.json): each must be a plain `ok` in the
+# full run, every selector source must be covered, and every skip must be allowlisted with a reason.
+python3 scripts/ci/check-required-tests.py --node-tap "$SCRATCH/full-suite.tap" \
+  --python-log "$SCRATCH/python-suites.log"
+echo "GATE_OK id=required-tests"
 
 # v2.0.8 R6: P1-D-baseline must report a plain `ok` (a skipped, todo, `not ok` or missing line fails the
 # gate, independently of the aggregate floor).
@@ -107,6 +123,7 @@ if ! grep -Eq '^[[:space:]]*ok [0-9]+ - P1-D-baseline [^#]*$' "$p1d_out"; then
   exit 1
 fi
 echo "P1-D-baseline PASS"
+echo "GATE_OK id=p1d-baseline"
 
 # v2.0.7 V7-04: the two mandatory zero-budget consistency cases must each report a plain `ok`
 # (missing, skipped/todo, or `not ok` fails the gate independently of the aggregate counts).
@@ -126,11 +143,14 @@ for v704_id in V7-04-code-zero-budget-consistency V7-04-docs-zero-budget-consist
   fi
   echo "V7-04 PASS ${v704_id}"
 done
+echo "GATE_OK id=v7-04"
 bash scripts/respawn-mcp.sh --selftest
+echo "GATE_OK id=respawn-selftest"
 
 node scripts/ci/compare-query-contract.mjs "$QC_BASELINE" \
   --expect-baseline-oid "$QUERY_CONTRACT_BASELINE_OID" \
   --expect-baseline-version 2.0.7 --docs-description baseline
+echo "GATE_OK id=query-contract"
 
 BUILD_ROOT="$SCRATCH/python-build"
 if python3 -c 'import build' >/dev/null 2>&1; then
@@ -143,10 +163,15 @@ else
   exit 68
 fi
 python3 scripts/test-python-package.py "$BUILD_ROOT/dist"
+echo "GATE_OK id=python-package"
 node scripts/test-npm-package.mjs
+echo "GATE_OK id=npm-package"
 python3 scripts/check-public-hygiene.py --selftest-rules
+echo "GATE_OK id=hygiene-rules-selftest"
 python3 scripts/check-public-hygiene.py --require-history
+echo "GATE_OK id=hygiene"
 
 git_safe diff --no-ext-diff --no-textconv --check
 git_safe diff --no-ext-diff --no-textconv --quiet
 git_safe diff --no-ext-diff --no-textconv --cached --quiet
+echo "GATE_OK id=tree-clean"

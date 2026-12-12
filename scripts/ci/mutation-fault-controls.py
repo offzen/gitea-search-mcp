@@ -21,8 +21,11 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
+import secrets
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("rmc_fault_controls", HERE / "run-mutation-check.py")
@@ -51,7 +54,12 @@ EXPECTED = {
     # The `none` case EOF child exits 1 without its frame: an unexpected exit code is a fixture
     # infrastructure failure, never a kill of the missing-frame assertion.
     "async-eof-exit1": "INVALID(fixture_infra_failure)",
+    # v2.0.9 D5: redaction reverse evidence. The fixture prints a runtime canary to stdout/stderr and in an
+    # assertion message; KILLED like a positive control, but its raw value must never reach any output.
+    "canary": "KILLED",
 }
+CANARY_ENV = "GS_FAULT_CANARY_TOKEN"
+HANG_ENV = "GS_FAULT_HANG_MS"
 # Faults injected by a different edit of the fixture than the FAULT selector line.
 EDITS = {
     "async-eof-exit1": ("""(await eofCollect("process.stdout.write('frame');")).out""",
@@ -104,18 +112,93 @@ def replace_line(text: str | None, old: str, new: str) -> str | None:
     return "\n".join(lines)
 
 
+def safe(text: str, redact) -> str:
+    """v2.0.9 D5 (closes R9): the single exit for every printed line and every evidence file of this script."""
+    return redact(text)
+
+
+def render_rows(rows: list[dict], redact) -> list[str]:
+    out = []
+    for row in rows:
+        out.append(safe(f"[{row['id']}] expected={row['expected']} actual={row['status']} "
+                        f"{'OK' if row['match'] else 'MISMATCH'}", redact))
+        for a in row.get("assertions") or []:
+            msg = a["message"].splitlines()[0] if a["message"] else ""
+            out.append(safe(f"    {'killed-by' if row['status'] == 'KILLED' else 'assertion-ignored'}: "
+                            f"{a['title']} at {a['assertion_at']} message={msg!r}", redact))
+    return out
+
+
+def write_evidence(ev: Path, rows: list[dict], synthetic: dict[str, str], redact) -> None:
+    for name, text in synthetic.items():
+        (ev / f"synthetic-{name}").mkdir(parents=True, exist_ok=True)
+        (ev / f"synthetic-{name}" / "stdout.tap").write_text(safe(text, redact), encoding="utf-8")
+    (ev / "fault-controls.json").write_text(safe(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", redact),
+                                            encoding="utf-8")
+
+
+def leak_scan(canary: str, printed: list[str], ev: Path) -> tuple[list[str], bool]:
+    """Places where the raw canary survived (never the value itself), and whether the redaction marker was seen."""
+    leaks, marker_seen = [], False
+    marker = f"<redacted:{CANARY_ENV}>"
+    if any(canary in line for line in printed):
+        leaks.append("terminal")
+    for path in sorted(ev.rglob("*")):
+        if path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if canary in text:
+                leaks.append(path.relative_to(ev).as_posix())
+            marker_seen |= marker in text
+    return leaks, marker_seen
+
+
+def group_alive(pgid: int | None) -> bool:
+    if pgid is None or os.name != "posix":
+        return False
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        if time.monotonic() > deadline:
+            return True
+        time.sleep(0.1)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--timeout", type=int, default=10)
     ap.add_argument("--evidence-dir", required=True)
     args = ap.parse_args()
+    if args.timeout < 1:
+        print(safe("FAULT_CONTROLS_CONFIG_ERROR: --timeout must be >= 1", rmc._redactor()), file=sys.stderr)
+        return 2
+    # v2.0.9 D5: the hang must outlive the gate timeout whatever --timeout is.
+    hang_ms = int(os.environ.get(HANG_ENV) or (args.timeout + 15) * 1000)
+    if hang_ms <= (args.timeout + 10) * 1000:
+        print(safe(f"FAULT_CONTROLS_CONFIG_ERROR: {HANG_ENV}={hang_ms} must exceed (timeout + 10) s", rmc._redactor()),
+              file=sys.stderr)
+        return 2
+    os.environ[HANG_ENV] = str(hang_ms)
+    canary = "gsfc" + secrets.token_hex(16)
+    os.environ[CANARY_ENV] = canary  # set before any redactor is built: env values named *TOKEN* are redacted
+    redact = rmc._redactor()
     ev = Path(args.evidence_dir).resolve()
+    ev.mkdir(parents=True, exist_ok=True)
+    printed: list[str] = []
+
+    def emit(line: str, err: bool = False) -> None:
+        line = safe(line, redact)
+        printed.append(line)
+        print(line, file=sys.stderr if err else sys.stdout)
+
     selected = [mutant(f) for f in EXPECTED]
-    print(f"FAULT_CONTROLS_SELECTED count={len(selected)} ids={','.join(m.id for m in selected)}")
+    emit(f"FAULT_CONTROLS_SELECTED count={len(selected)} ids={','.join(m.id for m in selected)} hang_ms={hang_ms}")
     run = rmc.run_selection(selected, args.timeout, ev)
     if run["baseline_failures"]:
         for cmd, b in run["baseline_failures"]:
-            print(f"{b['verdict']}: {' '.join(cmd)}\n{b['stdout'][-800:]}\n{b['stderr'][-800:]}", file=sys.stderr)
+            emit(f"{b['verdict']}: {' '.join(cmd)}\n{b['stdout'][-800:]}\n{b['stderr'][-800:]}", err=True)
         return 2
     rows = []
     ok = True
@@ -126,6 +209,9 @@ def main() -> int:
         if fault in POSITIVE:
             good = good and bool(r["assertions"]) and all(
                 a["assertion_at"].startswith(FIXTURE + ":") and POSITIVE[fault] in a["message"] for a in r["assertions"])
+        if fault == "hang" and group_alive(r.get("pgid")):
+            good = False
+            emit("FAULT_CONTROLS_RESIDUAL: processes of the timed-out `hang` run survived the group kill", err=True)
         rows.append({"id": m.id, "expected": EXPECTED[fault], "status": r["status"], "returncode": r["returncode"],
                      "assertions": r["assertions"], "match": good})
         ok &= good
@@ -175,24 +261,30 @@ def main() -> int:
             replace_line(src_out or None, f"# fail {n_fail}", f"# fail {n_fail + 1}"), f"# tests {n_tests}", f"# tests {n_tests + 1}")
         for name in ("nested-plan-wrong", "nested-plan-missing", "nested-fail-count", "fail-count"):
             expected_t[f"{src}-{name}"] = "INVALID(incomplete_tap)"
+    synthetic: dict[str, str] = {}
     for name, text in transforms.items():
         status = rmc.classify_nonzero_test_output(text, "", CMD, 1) if text is not None else "MISSING_INPUT"
         good = status == expected_t[name]
         if text is not None:
-            (ev / f"synthetic-{name}").mkdir(parents=True, exist_ok=True)
-            (ev / f"synthetic-{name}" / "stdout.tap").write_text(text, encoding="utf-8")
+            synthetic[name] = text
         rows.append({"id": f"synthetic-{name}", "expected": expected_t[name], "status": status, "match": good})
         ok &= good
-    for row in rows:
-        print(f"[{row['id']}] expected={row['expected']} actual={row['status']} {'OK' if row['match'] else 'MISMATCH'}")
-        for a in row.get("assertions") or []:
-            print(f"    {'killed-by' if row['status'] == 'KILLED' else 'assertion-ignored'}: {a['title']} at {a['assertion_at']} message={a['message'].splitlines()[0] if a['message'] else ''!r}")
+    for line in render_rows(rows, redact):
+        emit(line)
     # Only rows whose expected status is KILLED (the real positive controls) may be KILLED.
     killed_faults = [r["id"] for r in rows if r["status"] == "KILLED" and r["expected"] != "KILLED"]
-    print(f"FAULT_CONTROLS_EXECUTED selected={len(selected) + len(transforms)} executed={len(rows)} "
-          f"matched={sum(r['match'] for r in rows)} killed_faults={len(killed_faults)}")
-    (ev / "fault-controls.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 0 if ok and not killed_faults else 1
+    write_evidence(ev, rows, synthetic, redact)
+    leaks, marker_seen = leak_scan(canary, printed, ev)
+    # impl-r1 P1 #5: one release summary line covering execution and redaction (gates.json summary_regex).
+    emit(f"FAULT_CONTROLS_EXECUTED selected={len(selected) + len(transforms)} executed={len(rows)} "
+         f"matched={sum(r['match'] for r in rows)} killed_faults={len(killed_faults)} ok={str(ok).lower()} "
+         f"leaks={len(leaks)} marker_seen={str(marker_seen).lower()}")
+    for where in leaks:
+        emit(f"FAULT_CONTROLS_CANARY_LEAK where={where}", err=True)
+    if not marker_seen:
+        emit("FAULT_CONTROLS_CANARY_NOT_EXERCISED: no redaction marker in the evidence", err=True)
+    emit(f"FAULT_CONTROLS_REDACTION leaks={len(leaks)} marker_seen={str(marker_seen).lower()}")
+    return 0 if ok and not killed_faults and not leaks and marker_seen else 1
 
 
 if __name__ == "__main__":

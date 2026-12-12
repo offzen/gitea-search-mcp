@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L1 static invariant gate for gitea-search-mcp (class-wide sibling audit).
 
-Runs in <1s with zero third-party dependencies and mechanically locks every
+Runs in seconds; INV-27 needs PyYAML (installed wherever this gate runs), everything else is stdlib and mechanically locks every
 structural invariant distilled across multi-round audits (v0.1.1–v2.0.5).
 """
 from __future__ import annotations
@@ -46,6 +46,186 @@ PROD_JS = [ROOT / "bin" / "mcp-server", ROOT / "src" / "index.js", *sorted((ROOT
 
 def rel(path: pathlib.Path) -> str:
     return path.relative_to(ROOT).as_posix()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# INV-27 (v2.0.9 W2): gate registry scripts/ci/gates.json <-> actual mounting.
+# Pure functions over parsed inputs so test/gate-registry.test.py can feed reverse samples.
+GATE_FEATURES = tuple(re.compile(p) for p in (
+    r"scripts/ci/", r"scripts/check-", r"scripts/test-", r"scripts/collect-test-counts\.py", r"node --test",
+    r"\bnpm test\b", r"\bnpm run test", r"python\S* -m unittest", r"python\S* test/", r"\bpytest\b", r"e2e",
+    r"\bexit 1\b", r"\|\| exit", r"(?:^|[\s;&|(])test ", r"(?:^|\s)\[ ", r"(?:^|\s)\[\[ ", r"\bthrow\b",
+    r"Write-Error", r"\$LASTEXITCODE",
+))
+PUBLISH_FEATURES = tuple(re.compile(p) for p in (
+    r"\bnpm pack\b", r"\bnpm publish\b", r"\bgh release\b", r"^echo \"::notice::",
+))
+GATE_OK_LINE = re.compile(r'^\s*echo "GATE_OK id=([a-z0-9][a-z0-9-]*)"\s*$')
+
+
+def workflow_steps(name: str, doc: dict) -> list[dict]:
+    """Every step of a parsed workflow, keyed `<file>::<job>::<name | uses:<action> | run#<idx>>`."""
+    out: list[dict] = []
+    for job_id, job in (doc.get("jobs") or {}).items():
+        seen: dict[str, int] = {}
+        for idx, step in enumerate(job.get("steps") or []):
+            label = step.get("name") or (f"uses:{step['uses'].split('@')[0]}" if "uses" in step else f"run#{idx}")
+            seen[label] = seen.get(label, 0) + 1
+            if seen[label] > 1:
+                label = f"{label}#{seen[label]}"
+            out.append({"key": f"{name}::{job_id}::{label}", "file": name, "job": job_id, "step": step,
+                        "job_if": job.get("if"), "job_coe": job.get("continue-on-error")})
+    return out
+
+
+def _commands(run: str) -> list[str]:
+    joined = run.replace("\\\n", " ")
+    return [ln.strip() for ln in joined.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+
+
+def derive_class(entry: dict, registry: dict) -> str:
+    """'gate' (must be gate:<id>), 'setup', 'publish', or 'unclassified' (must be registered as a gate)."""
+    step = entry["step"]
+    if "uses" in step:
+        action = step["uses"].split("@")[0]
+        if action in registry.get("setup_actions", []):
+            return "setup"
+        if entry["file"] == "release.yml" and action in registry.get("publish_actions", []):
+            return "publish"
+        return "gate"
+    run = str(step.get("run", ""))
+    if any(f.search(run) for f in GATE_FEATURES):
+        return "gate"
+    cmds = _commands(run)
+    pats = [re.compile(p) for p in registry.get("setup_patterns", [])]
+    if cmds and all(any(p.fullmatch(c) for p in pats) for c in cmds):
+        return "setup"
+    if entry["file"] == "release.yml" and any(f.search(c) for c in cmds for f in PUBLISH_FEATURES):
+        return "publish"
+    return "unclassified"
+
+
+def check_gate_registry(registry: dict, workflows: dict[str, dict], linux_gate: str, testing_md: str,
+                        ci_files: list[str], package_scripts: dict[str, str]) -> list[str]:
+    errs: list[str] = []
+    if registry.get("schema") != "gs-gates/1":
+        errs.append("gates.json: schema must be gs-gates/1")
+    for pat in registry.get("setup_patterns", []):
+        if any(f.search(pat) for f in GATE_FEATURES):
+            errs.append(f"setup_patterns entry contains a gate feature: {pat!r}")
+    steps = [s for name, doc in sorted(workflows.items()) for s in workflow_steps(name, doc)]
+    by_key = {s["key"]: s for s in steps}
+    declared = registry.get("steps", {})
+    # Rule 0: two-way step coverage.
+    for key in sorted(set(by_key) - set(declared)):
+        errs.append(f"workflow step not registered: {key}")
+    for key in sorted(set(declared) - set(by_key)):
+        errs.append(f"registered step no longer exists: {key}")
+    gates = {g.get("id"): g for g in registry.get("gates", [])}
+    if len(gates) != len(registry.get("gates", [])):
+        errs.append("duplicate gate id in gates.json")
+    # Rule 0a: classification is re-derived from content.
+    step_gate_ids: dict[str, str] = {}
+    for key, cls in sorted(declared.items()):
+        if key not in by_key:
+            continue
+        derived = derive_class(by_key[key], registry)
+        if cls.startswith("gate:"):
+            gid = cls[5:]
+            if gid not in gates:
+                errs.append(f"{key}: declared {cls} but no such gate id")
+            step_gate_ids[key] = gid
+        elif cls in ("setup", "publish"):
+            if derived != cls:
+                errs.append(f"{key}: declared {cls} but content classifies as {derived}")
+        else:
+            errs.append(f"{key}: unknown class {cls!r}")
+    conditions = registry.get("conditions", {})
+    lg_lines = [ln for ln in linux_gate.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    has_set_e = re.search(r"^set -e(?:uo pipefail)?\s*$", linux_gate, re.M) is not None
+    lg_ok_ids = {m.group(1) for ln in linux_gate.splitlines() if (m := GATE_OK_LINE.match(ln))}
+    lg_registered: set[str] = set()
+    manual_table = re.search(r"(?ms)^#+ 手动门禁\s*$(.*?)(?=^#+ |\Z)", testing_md)
+    for gid, gate in sorted(gates.items()):
+        entries = gate.get("entries") or []
+        if not entries:
+            errs.append(f"gate {gid}: no entries")
+        for ent in entries:
+            kind, fname = ent.get("kind"), ent.get("file")
+            match = ent.get("match") or gate.get("script")
+            if kind == "manual":
+                if ent.get("stage") not in ("pr", "nightly", "release"):
+                    errs.append(f"gate {gid}: manual entry needs stage pr|nightly|release")
+                if manual_table is None or f"`{gid}`" not in manual_table.group(1):
+                    errs.append(f"gate {gid}: manual gate missing from TESTING.md 手动门禁 table")
+                continue
+            if kind != "auto":
+                errs.append(f"gate {gid}: entry kind must be auto|manual")
+                continue
+            if fname == "scripts/ci/linux-gate.sh":
+                lg_registered.add(gid)
+                if not has_set_e:
+                    errs.append("scripts/ci/linux-gate.sh: missing set -e")
+                if not match or not any(match in ln for ln in lg_lines):
+                    errs.append(f"gate {gid}: {match!r} not on a non-comment line of linux-gate.sh")
+                if ent.get("marker") != f"GATE_OK id={gid}":
+                    errs.append(f"gate {gid}: linux-gate entry marker must be GATE_OK id={gid}")
+                continue
+            st = by_key.get(ent.get("step", ""))
+            if st is None or st["file"] != fname:
+                errs.append(f"gate {gid}: auto entry step {ent.get('step')!r} not found in {fname}")
+                continue
+            if declared.get(st["key"], "")[5:] != gid and not declared.get(st["key"], "").startswith("gate:"):
+                errs.append(f"gate {gid}: hosting step {st['key']} is not registered as a gate step")
+            run = str(st["step"].get("run", ""))
+            if "uses" in st["step"] and match != st["step"]["uses"].split("@")[0]:
+                errs.append(f"gate {gid}: uses-step entry must match its action")
+            elif "run" in st["step"] and (not match or match not in run):
+                errs.append(f"gate {gid}: {match!r} not in the run of {st['key']}")
+            if st["step"].get("continue-on-error") or st["job_coe"]:
+                errs.append(f"gate {gid}: {st['key']} (or its job) has continue-on-error")
+            cond = " && ".join(str(c) for c in (st["job_if"], st["step"].get("if")) if c)
+            if cond and conditions.get(st["key"]) != cond:
+                errs.append(f"gate {gid}: condition of {st['key']} must be recorded verbatim in conditions")
+            host_id = step_gate_ids.get(st["key"])
+            if ent.get("marker") != f"GATE_OK id={host_id}":
+                errs.append(f"gate {gid}: marker must be the hosting step marker GATE_OK id={host_id}")
+            if "run" in st["step"] and f"GATE_OK id={host_id}" not in run:
+                errs.append(f"{st['key']}: run does not print GATE_OK id={host_id}")
+    # Every gate step is referenced by its own gate; linux-gate GATE_OK set equality.
+    for key, gid in sorted(step_gate_ids.items()):
+        if gid in gates and not any(e.get("step") == key for e in gates[gid].get("entries") or []):
+            errs.append(f"{key}: gate {gid} has no entry for this step")
+    for gid in sorted(lg_ok_ids - lg_registered):
+        errs.append(f"linux-gate.sh prints GATE_OK id={gid} but no registered linux-gate entry")
+    for gid in sorted(lg_registered - lg_ok_ids):
+        errs.append(f"linux-gate entry {gid} has no GATE_OK line in linux-gate.sh")
+    # Rule 3: every scripts/ci file is a gate script or a listed helper.
+    scripts = {g.get("script") for g in gates.values() if g.get("script")}
+    helpers = registry.get("helpers", [])
+    for f in ci_files:
+        if f not in scripts and not any(f == h or (h.endswith("/") and f.startswith(h)) for h in helpers):
+            errs.append(f"{f}: not registered as a gate script or helper")
+    # Rule 4: package.json test:* scripts that name a repo script.
+    for name, cmd in sorted(package_scripts.items()):
+        if name.startswith("test"):
+            for path in re.findall(r"\bscripts/[\w./-]+", cmd):
+                if path not in scripts and path not in helpers:
+                    errs.append(f"package.json {name}: {path} not registered")
+    return errs
+
+
+def load_gate_registry_inputs() -> tuple:
+    import json
+    import yaml  # PyYAML: installed by every gate entry that runs this script (ci.yml, linux-gate.sh)
+    registry = json.loads((ROOT / "scripts" / "ci" / "gates.json").read_text(encoding="utf-8"))
+    workflows = {p.name: yaml.safe_load(p.read_text(encoding="utf-8"))
+                 for p in sorted((ROOT / ".github" / "workflows").glob("*.yml"))}
+    ci_files = sorted(rel(p) for p in (ROOT / "scripts" / "ci").rglob("*")
+                      if p.is_file() and "__pycache__" not in p.parts)
+    pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8")).get("scripts", {})
+    return (registry, workflows, (ROOT / "scripts" / "ci" / "linux-gate.sh").read_text(encoding="utf-8"),
+            (ROOT / "docs" / "dev" / "TESTING.md").read_text(encoding="utf-8"), ci_files, pkg)
 
 
 def check_invariants() -> list[tuple[str, str]]:
@@ -659,6 +839,15 @@ def check_invariants() -> list[tuple[str, str]]:
             finally:
                 sys.modules.pop("_gts_mutation_defs", None)
 
+    # INV-27 (v2.0.9 W2): every workflow step and gate is registered in scripts/ci/gates.json and mounted as declared.
+    try:
+        inputs = load_gate_registry_inputs()
+    except Exception as exc:  # missing PyYAML, unreadable or invalid registry: fail closed
+        fail("INV-27", f"cannot load gate registry inputs: {type(exc).__name__}: {exc}")
+    else:
+        for msg in check_gate_registry(*inputs):
+            fail("INV-27", msg)
+
     return failures
 
 
@@ -669,7 +858,7 @@ def main() -> int:
             print(f"FAIL [{inv}] {msg}", file=sys.stderr)
         print(f"STATIC_INVARIANTS_FAILED: {len(failures)} violation(s)", file=sys.stderr)
         return 1
-    print(f"STATIC_INVARIANTS_OK: 23/23 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
+    print(f"STATIC_INVARIANTS_OK: 24/24 invariants verified across {len(SHELL_SCRIPTS)} shell, {len(PS1_SCRIPTS)} ps1, {len(PROD_PY)} python, {len(PROD_JS)} js files")
     return 0
 
 

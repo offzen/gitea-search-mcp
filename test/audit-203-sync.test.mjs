@@ -20,6 +20,14 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { readSyncState } from '../lib/mirror-state.mjs';
 
+// v2.0.9 D3: resolve the real interpreter behind a possible pyenv/asdf shell shim. A shim is a script that
+// needs its version manager on PATH, so it breaks as soon as a test narrows PATH; sys.executable is the binary.
+function realPython(cmd = 'python3') {
+  const r = spawnSync(cmd, ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' });
+  const exe = (r.stdout || '').trim();
+  return r.status === 0 && exe && fs.existsSync(exe) ? exe : '';
+}
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const POSIX = process.platform !== 'win32';
 const SYNC_SRC = path.join(ROOT, 'scripts', 'sync.sh');
@@ -488,7 +496,8 @@ test('Audit #13: no-flock lock paths (python3 fcntl.flock and hardened mkdir fal
     fs.mkdirSync(b, { recursive: true });
     for (const cmd of ['bash', 'sh', 'awk', 'sed', 'grep', 'tr', 'cat', 'mkdir', 'rm', 'mv', 'date', 'stat', 'mktemp', 'chmod', 'xargs', 'sleep', 'timeout', 'hostname', 'head', 'tail', 'kill', 'basename', 'dirname', 'python3']) {
       if (omit.includes(cmd)) continue;
-      const loc = spawnSync('/bin/sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).stdout.trim();
+      const loc = cmd === 'python3' ? realPython()
+        : spawnSync('/bin/sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).stdout.trim();
       if (loc && fs.existsSync(loc)) fs.symlinkSync(loc, path.join(b, cmd));
     }
     return b;

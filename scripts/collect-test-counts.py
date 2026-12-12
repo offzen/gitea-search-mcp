@@ -69,6 +69,8 @@ PYTHON_SUITES = (
     "test/documentation-contract.test.py",
     "test/vector-config.test.py",
     "test/a2-credential-helper.test.py",
+    "test/fault-controls-redaction.test.py",
+    "test/gate-registry.test.py",
 )
 
 
@@ -119,10 +121,13 @@ def validate_node(counts: dict[str, int]) -> str | None:
     return None
 
 
-def node_counts() -> tuple[dict[str, int], str, bool]:
+def node_counts(tap_out: pathlib.Path | None = None) -> tuple[dict[str, int], str, bool]:
     result = run(["node", "--test", "--test-reporter=tap"])
     output = (result.stdout or "") + (result.stderr or "")
     reporter = "tap"
+    if tap_out is not None:
+        # v2.0.9 D3: the full-suite TAP is the input of scripts/ci/check-required-tests.py.
+        tap_out.write_text(result.stdout or "", encoding="utf-8")
     counts = parse_node_summary(output, TAP_SUMMARY)
     if counts is None:
         result = run(["node", "--test"])
@@ -158,12 +163,15 @@ def node_counts() -> tuple[dict[str, int], str, bool]:
     return counts, reporter, result.returncode == 0 and counts["fail"] == 0
 
 
-def python_suites() -> tuple[list[dict[str, object]], bool]:
+def python_suites(log_out: pathlib.Path | None = None) -> tuple[list[dict[str, object]], bool]:
     records: list[dict[str, object]] = []
     all_ok = True
+    logs: list[str] = []
     for suite in PYTHON_SUITES:
-        result = run([sys.executable, suite])
+        # -v lists every test with its outcome (v2.0.9 D3: required unittest names are checked by name).
+        result = run([sys.executable, suite, "-v"])
         output = (result.stdout or "") + (result.stderr or "")
+        logs.append(f"### {suite}\n{output}")
         ran_match = PYTHON_RAN.search(output)
         tests = int(ran_match.group(1)) if ran_match else 0
         skipped_match = PYTHON_SKIPPED.search(output)
@@ -175,6 +183,8 @@ def python_suites() -> tuple[list[dict[str, object]], bool]:
             for line in output.splitlines()[-12:]:
                 print("  " + line[:300], file=sys.stderr)
             all_ok = False
+    if log_out is not None:
+        log_out.write_text("\n".join(logs), encoding="utf-8")
     return records, all_ok
 
 
@@ -190,6 +200,25 @@ def e2e_count() -> tuple[dict[str, int], bool]:
         for line in output.splitlines()[-25:]:
             print("  " + line[:300], file=sys.stderr)
     return {"pass": passed, "fail": failed}, result.returncode == 0 and failed == 0
+
+
+def _sha256(path: pathlib.Path) -> str:
+    import hashlib
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def runner_identity() -> str:
+    """v2.0.9 D3: the aggregate floor is only meaningful on the designated clean runner, so record which one ran."""
+    import platform
+    root = pathlib.Path(__file__).resolve().parents[1]
+    node_v = run(["node", "--version"]).stdout.strip() or "unknown"
+    runner = re.sub(r"[^A-Za-z0-9_.-]", "_", os.environ.get("GS_RUNNER_ID", "unset"))[:40]
+    return (f"RUNNER_IDENTITY os={sys.platform}-{platform.machine()} node={node_v} python={platform.python_version()} "
+            f"package_lock_sha256={_sha256(root / 'package-lock.json')} pyproject_sha256={_sha256(root / 'pyproject.toml')} "
+            f"runner={runner}")
 
 
 def parse_windows_tap(output: str) -> tuple[dict[str, int] | None, str | None]:
@@ -332,6 +361,10 @@ def main() -> int:
                         help="Skip E2E when exercised by a dedicated job")
     parser.add_argument("--linux-gate", action="store_true",
                         help="Apply the Linux gate host's measured Node floor")
+    parser.add_argument("--node-tap-out", type=pathlib.Path,
+                        help="Write the full-suite node TAP here (input of check-required-tests.py)")
+    parser.add_argument("--python-log-out", type=pathlib.Path,
+                        help="Write the verbose Python suite log here (input of check-required-tests.py)")
     parser.add_argument("--windows-node-tap", type=pathlib.Path,
                         help="Check Node TAP emitted by the Windows native runner")
     parser.add_argument("--selftest-windows-tap", action="store_true",
@@ -347,8 +380,10 @@ def main() -> int:
         return check_windows_node_tap(args.windows_node_tap)
     node_floor = LINUX_GATE_MIN_NODE_PASS if args.linux_gate else MIN_NODE_PASS
 
-    node, reporter, node_ok = node_counts()
-    python, python_ok = python_suites()
+    if args.linux_gate:
+        print(runner_identity())
+    node, reporter, node_ok = node_counts(args.node_tap_out)
+    python, python_ok = python_suites(args.python_log_out)
     e2e, e2e_ok = ({"pass": 0, "fail": 0}, True) if args.skip_e2e else e2e_count()
     suites = sum(1 for record in python if record["ran"])
 

@@ -68,7 +68,7 @@ def assert_members(artifact):
             metadata_name = next(name for name in names if name.endswith('.dist-info/METADATA'))
             metadata = archive.read(metadata_name)
         required = WHEEL_SUFFIXES
-    expected = json.loads((pathlib.Path(__file__).resolve().parents[1] / 'package.json').read_text())['version']
+    expected = json.loads((pathlib.Path(__file__).resolve().parents[1] / 'package.json').read_text(encoding='utf-8'))['version']
     actual = BytesParser().parsebytes(metadata)['Version']
     if actual != expected:
         raise AssertionError(f'{artifact.name}: internal Version {actual!r} != {expected!r}')

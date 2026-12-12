@@ -297,14 +297,14 @@ test('SA-07 setup.sh and setup-macos.sh reject uppercase and multi-owner placeho
 });
 
 // ── SA-10: L1 static invariant gate runs clean on repository ──
-test('SA-10 L1 check-static-invariants.py passes all 23 structural invariants', () => {
+test('SA-10 L1 check-static-invariants.py passes all 24 structural invariants', () => {
   const r = spawnSync(PY, [path.join(ROOT, 'scripts', 'ci', 'check-static-invariants.py')], {
     encoding: 'utf8',
     env: cleanEnv,
     timeout: 15000,
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 23\/23/);
+  assert.match(r.stdout, /STATIC_INVARIANTS_OK: 24\/24/);
 });
 
 // ── SA-11: bin/gts path (-p) & files-only (-l) modes use NUL-delimited Git output ──

@@ -1,0 +1,76 @@
+{
+  "schema": "gs-required-tests/1",
+  "note": "v2.0.9 D3: generated from `check-required-tests.py --emit` on the private Linux gate host; skip_allowlist = the skips of the Linux full run (Windows/cmd.exe only, exercised by windows-ci).",
+  "node": [
+    "401 opens immediately and isolates stage, endpoint, Qdrant collection, and trimmed credential",
+    "Audit #13: no-flock lock paths (python3 fcntl.flock and hardened mkdir fallback) prevent concurrent entry and stale/alien clobber",
+    "Audit #16: UTF-8 branch names round-trip from search_code to read_file and gts --read while invalid refs stay rejected",
+    "C11 run(): read child has no credential env, sync child keeps it (isWin=false)",
+    "C11 run(): read child has no credential env, sync child keeps it (isWin=true)",
+    "F7 a failed decompression is not stamped as exported and is retried",
+    "F9 read_file rejects option-like or malformed refs without spawning git show",
+    "GS204 #1/#2: session-rule deletion reconciliation, failure rollback, and multi-owner per-repo policy_fp isolation",
+    "GS204 #3: targeted sync_mirror({ repo }) scopes indexing strictly to exact owner/repo and isolates sibling errors",
+    "GS204 #4: full-source secret redaction precedes snippet windowing/highlighting and oversized single-line truncation",
+    "GS204 #6: FTS bounded OR fallback enforces true token/prefix matching (rejecting substring noise) and surfaces FTS_QUERY_ERROR",
+    "Multi-dim v2.0.4 RC2: O(n) kv_secret + escaped quotes, shared-line PEM, POSIX backslash/LF sensitive paths, and ISO stale parity",
+    "P1-A search_docs in flight at stdin EOF yields one EOF CANCELLED frame (no rc=null)",
+    "P1-B search_code in flight at stdin EOF yields one EOF CANCELLED frame (no GIT_SEARCH_FAILED rc=null)",
+    "P1-C queued waiters are drained at EOF: abort listener removed first, never granted, SHUTTING_DOWN",
+    "P1-C with concurrency 1 the in-flight call is CANCELLED and the queued call is SHUTTING_DOWN without spawning",
+    "P1-C2 EOF between slot grant and run() does not spawn, releases the slot and returns SHUTTING_DOWN",
+    "P1-D-baseline active sync_mirror result at stdin EOF is identical to the c2a611c baseline",
+    "P1-D-unit sync is excluded by opKind even when _gracefulCancel is false (forced isWin)",
+    "P1-E earlier termination reasons (timeout, output cap, client cancel) win over stdin EOF",
+    "P2-timing-fast-vector-failure: elapsed is wall clock, not lexical internal plus vector time",
+    "P5 gts -D --json reports repo_suggestions with rc=0, same owner scope and algorithm as code search",
+    "PEP-668 & YAML v2.0.4 RC24: PEP-668 .venv discovery/trust boundary + cross-line YAML & escaped JSON redaction parity",
+    "Post-RC3 tail sign-off & Boundary 5-Pack (T-01..T-09): 512017..512023 blob reader, clipped commit subject/title/legacy FTS, non-string sync_mirror repo, policy_fp sensitive toggle, re-import empty guard, and unclosed PEM parity",
+    "SA-01 read_file default ref resolves refs/heads/main instead of same-name tag refs/tags/main",
+    "SA-02 session-export-incremental redacts unclosed/PGP PEM, prefixed secrets, and runs in O(n) time",
+    "SA-04 sync.sh --list with missing ROOT does not error on sync.log, and SIGTERM cleans askpass/lock",
+    "SA-06 audit-usage Codex read_file is never marked zero-hit and T3 truncation/errors align",
+    "SA-11 gts -p and -l preserve raw POSIX backslash and quote filenames without C-quoting",
+    "SA-12 dsh-session-health.mjs and indexer.py skip symlinked session directories",
+    "SA-18 session-export-incremental.py extracts string data.message for assistant/message",
+    "SA-19 dsh-session-health.mjs preserves real SQLite schema error instead of masking behind sqlite3 fallback",
+    "SA-20/22/23 doctor-mcp.ps1 embedded Python survives cp1252 on v1 DB and Python3xx sorting is numeric",
+    "SA-24 audit-usage parseAuditLogs never marks read_file (even hits=0 blocked_sensitive) as isZeroHit",
+    "SA01-03 audit closure (SA-01..SA-03): get_stats locked/corrupt guard, YAML dash-list redaction parity, and leading-quote display path",
+    "V7-04-code-zero-budget-consistency",
+    "V7-04-docs-zero-budget-consistency",
+    "v2.0.4 search peels annotated tags without rev-parse and skips blob tags cleanly",
+    "v2.0.4 search pins branch/tag collisions and scans identical tips once"
+  ],
+  "python": [
+    "FaultControlsRedactionTest.test_canary_never_reaches_terminal_or_evidence",
+    "FtsResultContractTest.test_two_term_diagnostics_bound_sensitive_scan",
+    "OwnerQualifiedReposTest.test_scoped_full_build_fails_boundedly_on_locked_delete_mode_reader"
+  ],
+  "skip_allowlist": [
+    {
+      "name": "C11 --show-effective-config honours mixed-case key on Windows",
+      "reason": "Windows-only: native case-insensitive environment (runs in windows-ci)"
+    },
+    {
+      "name": "F10 (Windows) aborting a request kills the whole process tree, not just the .cmd shell",
+      "reason": "Windows-only: .cmd shell process tree (runs in windows-ci)"
+    },
+    {
+      "name": "W8-5 命令注入实证：若不加引号，& 会被 shell 解释（反向证明引号有效）",
+      "reason": "win32-only: POSIX & semantics differ (runs in windows-ci)"
+    },
+    {
+      "name": "W8-6 经 cmd.exe /d /s /c 往返后参数原样（排除 %VAR% 展开项）",
+      "reason": "needs cmd.exe (runs in windows-ci)"
+    },
+    {
+      "name": "W8-7 命令注入防护：& 等元字符不得脱离引号成为独立命令",
+      "reason": "needs cmd.exe (runs in windows-ci)"
+    },
+    {
+      "name": "W8-8 已知限制（非缺陷）：%VAR% 经 cmd.exe 必然被展开",
+      "reason": "needs cmd.exe (runs in windows-ci)"
+    }
+  ]
+}

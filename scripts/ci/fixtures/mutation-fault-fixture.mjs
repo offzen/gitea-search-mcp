@@ -11,6 +11,9 @@ import { awaitChildExit, requireCleanExit } from './child-exit.mjs';
 const FAULT = "none";
 const node = (src, opts = {}) => spawnSync(process.execPath, ['-e', src], { encoding: 'utf8', ...opts });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// v2.0.9 D5: the controller passes the hang length (GS_FAULT_HANG_MS = (timeout + 15) s), so `hang` always
+// outlives the gate timeout whatever --timeout is; 0 when unset (only the `hang` case requires it).
+const HANG_MS = Number.parseInt(process.env.GS_FAULT_HANG_MS || '0', 10);
 
 /**
  * 与 test/eof-shutdown.test.mjs closeAndCollect 同一顺序：关闭子进程 stdin，经 awaitChildExit 等退出，
@@ -27,7 +30,8 @@ async function eofCollect(onEof) {
   return { exit, out };
 }
 
-test('fault fixture case', { timeout: FAULT === 'test-timeout' ? 200 : 20000 }, async () => {
+const CASE_TIMEOUT = FAULT === 'test-timeout' ? 200 : (FAULT === 'hang' ? HANG_MS + 60000 : 20000);
+test('fault fixture case', { timeout: CASE_TIMEOUT }, async () => {
   switch (FAULT) {
     case 'none':
       assert.equal(requireCleanExit(node('process.stdout.write("1")'), 'probe child').stdout, '1');
@@ -66,9 +70,19 @@ test('fault fixture case', { timeout: FAULT === 'test-timeout' ? 200 : 20000 }, 
       await sleep(3000);
       break;
     case 'hang': {
-      // 有界忙等（25s）：超过门禁超时，又保证被遗留的孙进程最终自行退出。
-      const end = Date.now() + 25000;
-      while (Date.now() < end) { /* spin */ }
+      // v2.0.9 D5：可被信号终止的定时等待（不再同步忙等）。时长由控制器给出，必大于门禁超时；
+      // 超时后控制器杀掉整个进程组，不留孙进程。
+      if (!Number.isInteger(HANG_MS) || HANG_MS <= 0) throw new Error('GS_FAULT_HANG_MS is not set by the controller');
+      await sleep(HANG_MS);
+      break;
+    }
+    case 'canary': {
+      // v2.0.9 D5 脱敏反向证据：canary 由控制器在运行时生成（GS_FAULT_CANARY_TOKEN），在 stdout、stderr
+      // 与断言消息中各出现一次；控制器的终端输出与全部落盘证据中都不得出现其原文。
+      const canary = process.env.GS_FAULT_CANARY_TOKEN || '';
+      process.stdout.write(`# canary-stdout ${canary}\n`);
+      process.stderr.write(`canary-stderr ${canary}\n`);
+      assert.equal(canary, '', `canary control: ${canary}`);
       break;
     }
     case 'runner-signal':
