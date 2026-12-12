@@ -100,6 +100,21 @@ class GateRegistryTest(unittest.TestCase):
             st["run"] = st["run"].replace('echo "GATE_OK id=ci-hygiene"', "")
         self.assert_fails(mutate, "does not print GATE_OK id=ci-hygiene")
 
+    def test_workflow_gate_body_cannot_be_bypassed_under_reviewed_digest(self):
+        command = "python3 scripts/check-public-hygiene.py --require-history"
+        marker = 'echo "GATE_OK id=ci-hygiene"'
+        for replacement in (f"# {command}\n{marker}", marker, f"{marker}\n{command}"):
+            with self.subTest(replacement=replacement):
+                def mutate(box):
+                    self.step(box, "ci.yml", "package", "Check public-tree hygiene")["run"] = replacement + "\n"
+                self.assert_fails(mutate, "gate body differs from its reviewed SHA-256")
+
+    def test_linux_gate_body_cannot_bypass_a_command_under_reviewed_digest(self):
+        command = "bash scripts/ci/check-shellcheck.sh"
+        self.assert_fails(lambda box: box.__setitem__(
+            "linux_gate", box["linux_gate"].replace(command, f"true || {command}", 1)),
+            "scripts/ci/linux-gate.sh: gate body differs from its reviewed SHA-256")
+
     def test_unregistered_ci_script(self):
         self.assert_fails(lambda b: b["ci_files"].append("scripts/ci/x.py"), "scripts/ci/x.py: not registered")
 

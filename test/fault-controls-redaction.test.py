@@ -6,9 +6,12 @@ so the shared run-mutation-check redactor replaces it. The reverse sample swaps 
 requires the leak scanner to report every output; mutant d5-redact-bypass makes the same bypass in the
 controller itself and must be killed by the positive test.
 """
-from pathlib import Path
+from contextlib import redirect_stderr
 import importlib.util
+import io
+import json
 import os
+from pathlib import Path
 import secrets
 import sys
 import tempfile
@@ -54,6 +57,33 @@ class FaultControlsRedactionTest(unittest.TestCase):
         leaks, marker_seen = self.outputs(lambda text: text)
         self.assertEqual(sorted(leaks), ["fault-controls.json", "synthetic-canary-copy/stdout.tap", "terminal"])
         self.assertFalse(marker_seen)
+
+    def test_json_redacts_values_before_escaping(self):
+        escaped_value = self.canary + '"\\tail'
+        self.rows[0]["assertions"][0]["message"] = escaped_value
+        with tempfile.TemporaryDirectory(prefix="gs-fault-redaction-") as td:
+            ev = Path(td)
+            with mock.patch.dict(os.environ, {self.mod.CANARY_ENV: escaped_value}):
+                self.mod.write_evidence(ev, self.rows, {}, self.mod.rmc._redactor())
+            rows = json.loads((ev / "fault-controls.json").read_text(encoding="utf-8"))
+        self.assertEqual(rows[0]["assertions"][0]["message"], f"<redacted:{self.mod.CANARY_ENV}>")
+
+    def test_invalid_hang_value_uses_fixed_diagnostic(self):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", ["fault-controls", "--evidence-dir", "unused"]), \
+                mock.patch.dict(os.environ, {self.mod.HANG_ENV: self.canary}), redirect_stderr(stderr):
+            self.assertEqual(self.mod.main(), 2)
+        self.assertEqual(stderr.getvalue(),
+                         f"FAULT_CONTROLS_CONFIG_ERROR: {self.mod.HANG_ENV} must be an integer\n")
+
+    def test_evidence_io_failure_uses_fixed_diagnostic(self):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", ["fault-controls", "--evidence-dir", "unused"]), \
+                mock.patch.dict(os.environ, {self.mod.HANG_ENV: "25000"}), \
+                mock.patch.object(Path, "mkdir", side_effect=OSError(self.canary)), redirect_stderr(stderr):
+            self.assertEqual(self.mod.main(), 2)
+        self.assertEqual(stderr.getvalue(),
+                         "FAULT_CONTROLS_IO_ERROR: unable to access evidence or runner resources\n")
 
 
 if __name__ == "__main__":

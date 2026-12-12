@@ -163,7 +163,7 @@ C5-min 建议注入点：`createRunImpl` 内 `o.opKind === 'sync' ? process.env 
 [scripts/ci/gates.json](../../scripts/ci/gates.json) 登记三个 workflow 的全部 step（`gate:<id>`、`setup` 或 `publish`）与全部门禁及其入口，由静态不变量 INV-27 核对：
 
 - step 与登记表双向一一对应；分类按内容复核（运行测试、门禁脚本或断言型控制流的 step 必须是门禁；`setup` 只限 `setup_actions` 中的 action 与 `setup_patterns` 中的安装命令；`publish` 只限 `release.yml`）；
-- `auto` 入口必须真实出现在对应 step 或 `linux-gate.sh` 的非注释行中，不得带 `continue-on-error`，`if:` 条件原文记录在 `conditions`；
+- `auto` 入口核对登记命令、`continue-on-error` 和原样记录的 `if:` 条件。对带 `run` 的门禁 step 和完整 `linux-gate.sh` 另核对 `run_sha256`。摘要取 YAML 解析后的 `run` 或 Python 文本读取的脚本内容，以 UTF-8 编码计算 SHA-256，保留文本末尾换行。脚本体改动时同批审阅脚本差异和摘要，实际命令执行及标记顺序由远端运行证据验收；
 - 每个门禁 step 结尾打印 `GATE_OK id=<id>`（pwsh step 先按 runner 包装器规则在 `$LASTEXITCODE` 非零时退出），`linux-gate.sh` 每个门禁通过后打印 `GATE_OK id=<id>`，其集合必须等于登记表中 linux-gate 入口的集合；
 - `scripts/ci/` 下每个文件、`package.json` 中 `test:*` 引用的脚本都必须登记为门禁脚本或 `helpers`。
 
@@ -177,4 +177,3 @@ C5-min 建议注入点：`createRunImpl` 内 `o.opKind === 'sync' ? process.env 
 | `mutation` | `python3 scripts/ci/run-mutation-check.py --evidence-dir <目录>` | release | `MUTATION_SUMMARY`，`survived=0` |
 | `fault-controls` | `python3 scripts/ci/mutation-fault-controls.py --timeout 10 --evidence-dir <目录>` | release | `FAULT_CONTROLS_EXECUTED selected=N executed=N matched=N killed_faults=0 ok=true leaks=0 marker_seen=true`（单行同时覆盖执行与脱敏，impl-r1 #5） |
 | `coverage` | `bash scripts/ci/run-coverage.sh` | release | 覆盖率报告 |
-
