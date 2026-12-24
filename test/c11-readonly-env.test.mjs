@@ -88,7 +88,7 @@ test('C11 stripCredentialEnv: POSIX exact match, Windows case-insensitive, input
   assert.equal(posix.GITEA_TOKEN, undefined);
   assert.equal(posix.GITQ_API_TOKEN, undefined);
   // POSIX 区分大小写：小写/混合大小写名是不同变量，按精确名匹配
-  assert.ok('Gitea_Api_Token' in posix && 'gitq_askpass_token' in posix && 'api_TOKEN' in posix);
+  assert.ok('Gitea_Api_Token' in posix && 'gitq_askpass_token' in posix && !('api_TOKEN' in posix));
   assert.equal(posix.GITEA_TOKEN_FILE, 'keep-me');
   const win = stripCredentialEnv(env, true);
   assertNoCanary(win, 'win-strip');

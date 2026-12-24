@@ -19,20 +19,21 @@
     "scripts/ci/required-tests.json",
     "scripts/ci/norm-timing.mjs",
     "scripts/ci/fixtures/",
-    "scripts/run-e2e-test.sh"
+    "scripts/run-e2e-test.sh",
+    "scripts/ci/check-m1-structure.cjs"
   ],
   "run_sha256": {
     "ci.yml::git-minimum::Exercise CLI, MCP, and jq 1.6 pagination inside Ubuntu 20.04 (Git 2.25.1 + jq 1.6 + SQLite 3.31)": "c7290831b60f3661559df239e4230b3d7d3f4edd621c98a8ac4a2516757ad48f",
     "ci.yml::package::Build & Validate Python wheel and sdist outside checkout": "37289201291336de18616537669b416639c0daa6d1be8f8e22c494840137ed18",
     "ci.yml::package::Build & Validate npm tarball outside checkout": "8b9df8e0b06a0c29c6d8a56d6cef0f57017333675927211d566d40861a62c4a0",
     "ci.yml::package::Check public-tree hygiene": "9c69c480667be2dff0cab107dbf00b8929c65c38b2c495f6a86b465808ec2b69",
-    "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors": "c87c6804d79bd97d16f4e46f02840e4281525679a4ea8dd7c24a5ce226b8f0ad",
+    "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors": "a9b410be8546164661cc5ffa8f4653c9fcfeaf466a68412b7308232fbff4dfda",
     "ci.yml::test-macos::V7-04 targeted zero-budget consistency (per-ID, fail-closed)": "15b8bc980fe69258ecea0cf9efa44c5f2be014ccc225cf6ccd16ad83e3166d8b",
     "ci.yml::test::Run Full Test Suite with Fail-Closed Count Floors": "632bf954ebb089edb117dca3fee55ddb616ba3bdafc02941bb81cb15eeb68b4a",
     "release.yml::preflight::Verify version metadata & public hygiene": "feae543778dce5a7fd08d4f67399cd08b0e65c476f949fa8dbf3bc60913ce60e",
     "release.yml::release::Attach verified artifacts to GitHub Release": "e03957591bf0f3a667232b6cc732b4592de2a1770859915cab55a8cffeddba95",
     "release.yml::release::Build & verify Python (wheel + sdist) and npm (.tgz) artifacts": "4c3135abd062f6c76966435309bbd7d83242c49295ff65cf5ce5c603147295d7",
-    "scripts/ci/linux-gate.sh": "13551fd5bedcd421ae49a6e7dbd0b60d08470de12961dc18f6773f9403ae1fa5",
+    "scripts/ci/linux-gate.sh": "f705b84d60e89f998ada0178bfb34f1f1b4a8e0dd08cf3b23182ebe52c67e6d8",
     "windows-ci.yml::windows-git-bash::Git Bash full E2E": "82d162b166e54fec94917458faaa47009e99a08c90a1fa75bbbc5e6540461c7c",
     "windows-ci.yml::windows-git-bash::Install Windows CLI dependencies used by fallback gates": "3f500620b3ab7cedc315db004d43e6b300a5549de7699b45f6a2132993b55f41",
     "windows-ci.yml::windows-pe::Build and validate wheel, sdist, and npm pack from a neutral directory": "a60a201d4831cb3233356ae549eaed3f37d857ab4f06bdfdc91e2305c14cbd05",
@@ -222,7 +223,7 @@
     {
       "id": "ci-macos-suite",
       "script": null,
-      "desc": "macOS 全量测试计数下限",
+      "desc": "macOS ShellCheck、静态不变量、Node/Python/E2E、必跑清单与计数下限全量门禁",
       "entries": [
         {
           "file": "ci.yml",
@@ -535,6 +536,13 @@
           "kind": "auto",
           "match": "bash scripts/ci/check-shellcheck.sh",
           "marker": "GATE_OK id=shellcheck"
+        },
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "bash scripts/ci/check-shellcheck.sh",
+          "marker": "GATE_OK id=ci-macos-suite"
         }
       ],
       "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
@@ -555,6 +563,13 @@
           "kind": "auto",
           "match": "python3 scripts/ci/check-static-invariants.py",
           "marker": "GATE_OK id=static-invariants"
+        },
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "python3 scripts/ci/check-static-invariants.py",
+          "marker": "GATE_OK id=ci-macos-suite"
         }
       ],
       "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
@@ -621,6 +636,13 @@
           "kind": "auto",
           "match": "python3 scripts/ci/check-required-tests.py --node-tap",
           "marker": "GATE_OK id=required-tests"
+        },
+        {
+          "file": "ci.yml",
+          "kind": "auto",
+          "step": "ci.yml::test-macos::Run Full Test Suite with Fail-Closed Count Floors",
+          "match": "python3 scripts/ci/check-required-tests.py",
+          "marker": "GATE_OK id=ci-macos-suite"
         }
       ],
       "doc": "docs/dev/TESTING.md#门禁登记表v209-w2"
@@ -793,7 +815,7 @@
         {
           "file": "scripts/ci/linux-gate.sh",
           "kind": "auto",
-          "match": "python3 scripts/check-public-hygiene.py --require-history",
+          "match": "python3 scripts/check-public-hygiene.py --require-history --require-env-rules",
           "marker": "GATE_OK id=hygiene"
         }
       ],

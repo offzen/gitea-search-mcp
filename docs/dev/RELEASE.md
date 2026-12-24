@@ -17,7 +17,8 @@ bash scripts/respawn-mcp.sh --selftest
 python3 -m build --outdir /tmp/gts-dist && python3 scripts/test-python-package.py /tmp/gts-dist
 npm run test:pack
 
-# 3) 公开树脱敏与干净工作区检查（可通过 GITEA_HYGIENE_FORBIDDEN_REGEX 附加自定义词表）
+# 3) 公共 CI 扫描公开树和历史；私有发布预检另以 --require-env-rules 强制注入内部坐标规则。
+#    规则只通过私有受控环境注入，不传入公开 GitHub Actions。
 npm run test:hygiene
 ```
 

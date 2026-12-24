@@ -187,6 +187,8 @@ jobs:
         run: |
           command -v sqlite3 || brew install sqlite
           command -v zstd || brew install zstd
+          command -v shellcheck || brew install shellcheck
+          command -v jq || brew install jq
 
       - name: Install Python & Node Dependencies
         run: |
@@ -195,9 +197,26 @@ jobs:
 
       - name: Run Full Test Suite with Fail-Closed Count Floors
         run: |
+          set -euo pipefail
+          baseline_oid="c2a611c1ad350281e2d74f28fad26c552392d88b"
+          git cat-file -e "$baseline_oid^{commit}"
+          baseline_checkout="$RUNNER_TEMP/gs-query-contract-baseline"
+          git clone -q --no-checkout --no-hardlinks "$GITHUB_WORKSPACE" "$baseline_checkout"
+          git -C "$baseline_checkout" -c advice.detachedHead=false checkout -q --detach "$baseline_oid"
+          (cd "$baseline_checkout" && npm ci --ignore-scripts --no-audit --no-fund)
+          export GS_P1_BASELINE_ENTRY="$baseline_checkout/lib/server.mjs"
+          test -f "$GS_P1_BASELINE_ENTRY"
+          python3 scripts/collect-test-counts.py --print-runner-identity
           python3 -V
           node -v
-          python3 scripts/collect-test-counts.py
+          bash scripts/ci/check-shellcheck.sh
+          python3 scripts/ci/check-static-invariants.py
+          python3 scripts/collect-test-counts.py \
+            --node-tap-out "$RUNNER_TEMP/macos-node.tap" \
+            --python-log-out "$RUNNER_TEMP/macos-python.log"
+          python3 scripts/ci/check-required-tests.py \
+            --node-tap "$RUNNER_TEMP/macos-node.tap" \
+            --python-log "$RUNNER_TEMP/macos-python.log"
           # v2.0.9 W2-d: success marker (bash -e: reached only when every command above succeeded).
           echo "GATE_OK id=ci-macos-suite"
 

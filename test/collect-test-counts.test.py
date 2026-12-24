@@ -121,6 +121,13 @@ class CollectCountsTest(unittest.TestCase):
              mock.patch.object(sys, "argv", ["collect-test-counts.py"]):
             self.assertEqual(mod.main(), 1)
 
+    def test_print_runner_identity_standalone(self) -> None:
+        with mock.patch.object(mod, "runner_identity", return_value="RUNNER_IDENTITY fixture"), \
+             mock.patch.object(sys, "argv", ["collect-test-counts.py", "--print-runner-identity"]), \
+             mock.patch("builtins.print") as printer:
+            self.assertEqual(mod.main(), 0)
+        printer.assert_called_once_with("RUNNER_IDENTITY fixture")
+
 
 if __name__ == "__main__":
     unittest.main()

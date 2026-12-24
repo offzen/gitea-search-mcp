@@ -371,17 +371,22 @@ print(json.dumps(m.redact('we discuss the token bucket algorithm')))
 });
 
 // ── F11: sync.sh global lock ──────────────────────────────────────────────────────────────
-const hasFlock = POSIX && spawnSync('bash', ['-c', 'command -v flock']).status === 0;
-test('F11 a second sync.sh exits 75 (SYNC_BUSY) while another holds the lock', { skip: !hasFlock }, () => {
+const hasFcntl = POSIX && spawnSync(PY, ['-c', 'import fcntl'], { encoding: 'utf8' }).status === 0;
+test('F11 a second sync.sh exits 75 (SYNC_BUSY) while another holds the lock', { skip: !hasFcntl }, () => {
   const root = path.join(dir, 'sync-root');
   fs.mkdirSync(path.join(root, 'state'), { recursive: true });
-  const script = [
-    `exec 9>"${root}/state/sync.lock"`,
-    'flock -n 9 || exit 99',
-    `GITEA_MIRROR_ROOT="${root}" GITEA_OWNERS=own bash "${path.join(ROOT, 'scripts', 'sync.sh')}" -q -r demo 2>&1`,
-    'echo "rc=$?"',
+  const code = [
+    'import fcntl, os, subprocess, sys',
+    'with open(sys.argv[1], "w") as lock:',
+    '    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)',
+    '    result = subprocess.run(["bash", sys.argv[2], "-q", "-r", "demo"], env=os.environ.copy(), capture_output=True, text=True, timeout=18)',
+    '    sys.stdout.write(result.stdout + result.stderr)',
+    '    print("rc=" + str(result.returncode))',
   ].join('\n');
-  const holder = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: cleanEnv, timeout: 20000 });
+  const holder = spawnSync(PY, ['-c', code, path.join(root, 'state', 'sync.lock'), path.join(ROOT, 'scripts', 'sync.sh')], {
+    encoding: 'utf8', env: { ...cleanEnv, GITEA_MIRROR_ROOT: root, GITEA_OWNERS: 'own' }, timeout: 20000,
+  });
+  assert.equal(holder.status, 0, holder.stdout + holder.stderr);
   assert.match(holder.stdout, /SYNC_BUSY/, holder.stdout + holder.stderr);
   assert.match(holder.stdout, /rc=75/);
 });
