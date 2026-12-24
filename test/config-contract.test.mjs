@@ -495,7 +495,7 @@ test('invalid runtime-policy numbers warn without echoing values and preserve so
     GITEA_MAX_SEARCH_BYTES: '',
     GITQ_MAX_SEARCH_BYTES: canary,
     GITEA_MAX_LINE_BYTES: ' \t ',
-    GITQ_MAX_LINE_BYTES: '12',
+    GITQ_MAX_LINE_BYTES: '250',
     GITEA_MAX_READ_BYTES: '0',
     GITEA_READ_DEFAULT_LINES: '-1',
     GITEA_MAX_BLOB_BYTES: '9'.repeat(5000),

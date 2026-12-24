@@ -422,7 +422,7 @@ test('V7-04-code-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   const r = await call(fx, V704_BUDGET, 'search_code', { query: 'needle', max_results: 10 });
   assertZeroBudgetConsistency(r, 'search_code', /^acme\/very-long-repository-name-/);
   assert.equal(r.rec.matched_total, rows.length, 'search_code: matched_total keeps the pre-budget hit count');
-  const rSmallLine = await call(fx, 64, 'search_code', { query: 'needle', max_results: 10 }, { GITEA_MAX_LINE_BYTES: '64' });
+  const rSmallLine = await call(fx, 64, 'search_code', { query: 'needle', max_results: 10 }, { GITEA_MAX_LINE_BYTES: '200' });
   assertZeroBudgetConsistency(rSmallLine, 'search_code', /^acme\/very-long-repository-name-/, 64);
 });
 
@@ -433,18 +433,50 @@ test('V7-04-docs-zero-budget-consistency', { timeout: 60000 }, async (t) => {
   fs.writeFileSync(fx.codeJson, JSON.stringify({ results: [], total: 0, repos_hit: 0, repos_scanned: 1 }));
   const r = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' });
   assertZeroBudgetConsistency(r, 'search_docs', /^• \[/);
-  const rLine1 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '1' });
+  const rLine1 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '200' });
   assertZeroBudgetConsistency(rLine1, 'search_docs', /^• \[/);
   fs.writeFileSync(fx.docsJson, JSON.stringify({ results: [{ repo: 'r', ref: 'x', path: 'docs/report final.md', title: 'a deliberately long title', snippet: 'needle' }], total: 1, total_relation: 'eq' }));
-  const rSpace = await call(fx, 512, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '39' });
-  assertZeroBudgetConsistency(rSpace, 'search_docs', /^•/, 512);
+  const rSpace = await call(fx, 64, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '200' });
+  assertZeroBudgetConsistency(rSpace, 'search_docs', /^•/, 64);
   fs.writeFileSync(fx.docsJson, JSON.stringify({ results: rows, total: rows.length, total_relation: 'eq' }));
-  const rLine5 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '5' });
+  const rLine5 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '200' });
   assertZeroBudgetConsistency(rLine5, 'search_docs', /^•/);
-  const rLine3 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '3' });
+  const rLine3 = await call(fx, V704_BUDGET, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '200' });
   assertZeroBudgetConsistency(rLine3, 'search_docs', /^•/);
-  const rSmallLine = await call(fx, 64, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '64' });
+  const rSmallLine = await call(fx, 64, 'search_docs', { query: 'needle', mode: 'lexical' }, { GITEA_MAX_LINE_BYTES: '200' });
   assertZeroBudgetConsistency(rSmallLine, 'search_docs', /^• \[/, 64);
+});
+
+test('R7 MCP search_code keeps 200B multibyte suggestions and omits 201B lines intact', { timeout: 60000 }, async (t) => {
+  const fx = makeV704Fixture(t);
+  const exactRepo = 'acme/' + '仓'.repeat(60) + 'x';
+  const longRepo = 'acme/' + '仓'.repeat(60) + 'xy';
+  const exact = 'Did you mean: ' + exactRepo;
+  assert.equal(bytes(exact), 200); assert.equal(bytes('Did you mean: ' + longRepo), 201);
+  for (const repo of [exactRepo, longRepo]) {
+    fs.writeFileSync(fx.codeJson, JSON.stringify({ results: [], total: 0, repos_hit: 0, repos_scanned: 1, repo_unmatched: ['acme/missing'], repo_suggestions: [repo], note: 'REPO_NOT_IN_MIRROR' }));
+    const result = await call(fx, 131072, 'search_code', { query: 'needle', repo: 'acme/missing' }, { GITEA_MAX_LINE_BYTES: '200' });
+    assert.equal(result.isError, false);
+    if (repo === exactRepo) assert.ok(result.text.split('\n').includes(exact));
+    else assert.ok(!result.text.split('\n').some(line => line.startsWith('Did you mean:')));
+    assert.doesNotMatch(result.text, /输出护栏|OUTPUT_TRUNCATED/);
+  }
+});
+
+test('R7 MCP search_docs keeps 200B multibyte suggestions and omits 201B lines intact', { timeout: 60000 }, async (t) => {
+  const fx = makeV704Fixture(t);
+  const exactRepo = 'acme/' + '仓'.repeat(60) + 'x';
+  const longRepo = 'acme/' + '仓'.repeat(60) + 'xy';
+  const exact = 'Did you mean: ' + exactRepo;
+  assert.equal(bytes(exact), 200); assert.equal(bytes('Did you mean: ' + longRepo), 201);
+  for (const repo of [exactRepo, longRepo]) {
+    fs.writeFileSync(fx.docsJson, JSON.stringify({ results: [], total: 0, total_relation: 'eq', repo_unmatched: ['acme/missing'], repo_suggestions: [repo], note: 'REPO_NOT_IN_MIRROR' }));
+    const result = await call(fx, 131072, 'search_docs', { query: 'needle', mode: 'lexical', repo: 'acme/missing' }, { GITEA_MAX_LINE_BYTES: '200' });
+    assert.equal(result.isError, false);
+    if (repo === exactRepo) assert.ok(result.text.split('\n').includes(exact));
+    else assert.ok(!result.text.split('\n').some(line => line.startsWith('Did you mean:')));
+    assert.doesNotMatch(result.text, /Did you mean:.*\[…201B\]/);
+  }
 });
 
 // ── M1-5：suppressZeroScopeHint 经 budgetSearchResponse 与 wrap() 的最终 MCP 文本（跨平台假 CLI）────────

@@ -361,6 +361,8 @@ def main() -> int:
                         help="Skip E2E when exercised by a dedicated job")
     parser.add_argument("--linux-gate", action="store_true",
                         help="Apply the Linux gate host's measured Node floor")
+    parser.add_argument("--print-runner-identity", action="store_true",
+                        help="Print runner identity and exit without running tests")
     parser.add_argument("--node-tap-out", type=pathlib.Path,
                         help="Write the full-suite node TAP here (input of check-required-tests.py)")
     parser.add_argument("--python-log-out", type=pathlib.Path,
@@ -370,6 +372,12 @@ def main() -> int:
     parser.add_argument("--selftest-windows-tap", action="store_true",
                         help="Run the --windows-node-tap parser against synthetic truncation/concatenation fault controls")
     args = parser.parse_args()
+    if args.print_runner_identity:
+        if (args.output is not None or args.skip_e2e or args.linux_gate or args.node_tap_out is not None or
+                args.python_log_out is not None or args.windows_node_tap is not None or args.selftest_windows_tap):
+            parser.error("--print-runner-identity is a standalone check")
+        print(runner_identity())
+        return 0
     if args.selftest_windows_tap:
         if args.output is not None or args.skip_e2e or args.linux_gate or args.windows_node_tap is not None:
             parser.error("--selftest-windows-tap is a standalone check")

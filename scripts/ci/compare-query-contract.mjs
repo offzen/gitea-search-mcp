@@ -196,21 +196,20 @@ async function runCases(root, embedPort) {
   const { Client } = await import(path.join(CURRENT, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client', 'index.js'));
   const { StdioClientTransport } = await import(path.join(CURRENT, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client', 'stdio.js'));
   const out = [];
-  for (const vector of [true, false]) {
+  for (const c of CASES) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-a3-contract-'));
     try {
-      const fx = makeFixture(dir, embedPort, vector);
+      // Each sample gets a fresh server: simulated 5xx failures otherwise trip the
+      // stateful vector circuit and make later alias comparisons depend on order.
+      const fx = makeFixture(dir, embedPort, c.vector);
       const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, 'bin', 'mcp-server')], env: fx.env, stderr: 'pipe' });
       const client = new Client({ name: 'a3-contract', version: '1.0.0' }, { capabilities: {} });
       await client.connect(transport);
       try {
-        for (const c of CASES.filter((x) => x.vector === vector)) {
-          fs.rmSync(fx.spawnLog, { force: true });
-          const res = await client.callTool({ name: c.name, arguments: c.arguments });
-          const argv = fs.existsSync(fx.spawnLog) ? fs.readFileSync(fx.spawnLog, 'utf8') : '';
-          const norm = (s) => String(s).split(dir).join('<FIXTURE>');
-          out.push({ case: c, isError: Boolean(res.isError), text: norm(res.content?.[0]?.text ?? ''), argv: norm(argv) });
-        }
+        const res = await client.callTool({ name: c.name, arguments: c.arguments });
+        const argv = fs.existsSync(fx.spawnLog) ? fs.readFileSync(fx.spawnLog, 'utf8') : '';
+        const norm = (s) => String(s).split(dir).join('<FIXTURE>');
+        out.push({ case: c, isError: Boolean(res.isError), text: norm(res.content?.[0]?.text ?? ''), argv: norm(argv) });
       } finally {
         await client.close().catch(() => {});
       }

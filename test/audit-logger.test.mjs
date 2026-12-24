@@ -380,6 +380,6 @@ test('search_code records accurate post-guardrail returned_count when GITEA_MAX_
   const oneShort = await searchWithCap(fullBytes - 1);
   assert.match(oneShort, /输出护栏/);
   assert.ok(Buffer.byteLength(oneShort) < fullBytes);
-  const tiny = await searchWithCap(4, { GITEA_MAX_LINE_BYTES: '2' });
+  const tiny = await searchWithCap(4, { GITEA_MAX_LINE_BYTES: '200' });
   assert.equal(tiny, '返');
 });

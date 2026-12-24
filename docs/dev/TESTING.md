@@ -18,14 +18,36 @@
 
 v2.0.8 私有门禁按实测通过数减 2 设 Node 下限。Linux 门禁机入口为
 `scripts/ci/linux-gate.sh`，启用 `--linux-gate` 后下限为 455（实测 457/463）。
-macOS 的 `ci.yml` 下限为 446（修正前实测 448，修正后待重测）。Windows 原生 runner 运行结束后用
+macOS 的 `ci.yml` 保留既有 Node 通过数下限 446，本轮没有按实测数减 2 重定下限。
+2026-12-16 私有验证仓库 run `49799217356` 在实现候选
+`cac3e089ab674819dc5639a3862fa65261285cb0` 上通过两次：
+
+| attempt / job ID | runner | Node | Python | Node pass / total | skip | floor / margin | Python / E2E |
+|---|---|---|---|---|---|---|---|
+| 1 / `153426678477` | `darwin-arm64` | 22.24.0 | 3.12.10 | 475 / 482 | 7 | 446 / 29 | 13 套件 / 31 项 |
+| 2 / `153443324677` | `darwin-arm64` | 22.23.5 | 3.12.10 | 475 / 482 | 7 | 446 / 29 | 13 套件 / 31 项 |
+
+两轮都只执行 `test-macos`；私有仓未启用 `run_all_platforms=true`，因此 Ubuntu 的 `test`、
+`git-minimum`、`package` job 均跳过，伴随 Windows CI run `49799217470` 的四个 Windows job 也全部跳过。
+这些结果不能作为该候选的 Windows、Ubuntu 最低依赖或打包/卫生门禁通过证据。
+
+macOS job 在套件前检出固定基线 `c2a611c1ad350281e2d74f28fad26c552392d88b`、安装其 Node 依赖，
+并导出 `GS_P1_BASELINE_ENTRY` 运行 `P1-D-baseline`；然后执行 ShellCheck、静态不变量、
+Node/Python/E2E 全套及必跑用例逐项核验，另有 `ci-macos-v7-04` 对两个 V7-04 用例逐 ID 核验。
+两轮的必跑清单均为 57 项 Node、3 项 Python、34 个来源选择器通过，V7-04 两项均通过。
+F11 锁竞争用例用 Python `fcntl.flock`（Unix `flock(2)` 文件锁）持锁，可在没有 `flock(1)` 的
+macOS 上验证 `sync.sh` 的 Perl/Python `flock(2)` 回退路径。
+`respawn-mcp.sh --selftest` 只在 Linux 门禁运行，因为其进程枚举依赖 Linux `/proc`。
+上述原生 CI 结果绑定实现候选 OID，后续文档提交不自动继承为同一 OID 的 CI 结果。
+
+Windows 原生 runner 运行结束后用
 `python scripts/collect-test-counts.py --windows-node-tap out-full/node-full-tap.txt`
 核对 TAP，下限为 318（实测 320/463），同时核对原生运行的各套件退出码。`TEST_COUNTS` 输出
-`node_margin`，表示通过数减下限。增加测试时同步更新对应入口下限。Linux 与 Windows 下限已按本版修正后的实测重定；macOS 待重测。
+`node_margin`，表示通过数减下限。增加测试时同步更新对应入口下限。Linux、Windows 与 macOS 下限均已有对应 runner 实测记录；runner 镜像升级后需重新核验计数余量。
 `--windows-node-tap` 只接受单次 TAP 运行：恰好一个 TAP 头且须为 `TAP version 13`（缺头即失败；须位于全部顶层用例与计划之前，前面允许 npm 横幅等非 TAP 行）、一条位于顶层用例 1..N 之后的顶层计划 `1..N`，node 汇总须为输出末尾连续完整的 footer（`# tests/suites/pass/fail/cancelled/skipped/todo/duration_ms` 各一次），计划与汇总之间只允许 `# ` 诊断行；截断、拼接或汇总后另有输出均失败。`python3 scripts/collect-test-counts.py --selftest-windows-tap` 用合成对照自检该解析器（独立运行，Linux 门禁执行）。
 缺少 jieba 或 PyYAML 时门禁失败。
 
-v2.0.9 D3：总数下限只作第二道防线，Linux 门禁运行时先打印 `RUNNER_IDENTITY`（OS、Node、Python 版本，`package-lock.json` 与 `pyproject.toml` 的 sha256，环境变量 `GS_RUNNER_ID` 给出的主机代号），下限只在指定的干净 runner 上测定。主防线是必跑用例清单，见[必跑用例清单](#必跑用例清单v209-d3)。改动 `PATH` 的测试用 `sys.executable` 取真实解释器（`realPython()`），pyenv/asdf 的 shell shim 不再造成假红。
+v2.0.9 D3：总数下限只作第二道防线，Linux 门禁和 macOS CI 在全量套件前打印 `RUNNER_IDENTITY`（OS、Node、Python 版本，`package-lock.json` 与 `pyproject.toml` 的 sha256，环境变量 `GS_RUNNER_ID` 给出的主机代号），下限只在指定的干净 runner 上测定。macOS CI 通过 `collect-test-counts.py --print-runner-identity` 输出同一身份格式。主防线是必跑用例清单，见[必跑用例清单](#必跑用例清单v209-d3)。改动 `PATH` 的测试用 `sys.executable` 取真实解释器（`realPython()`），pyenv/asdf 的 shell shim 不再造成假红。
 
 公开卫生扫描：内部主机与域名模式只经 `GITEA_HYGIENE_FORBIDDEN_REGEX` 从私有配置传入，脚本本身不硬编码；该规则也扫描 `scripts/check-public-hygiene.py` 自身。发布前以 `--require-env-rules` 运行，变量未设置、为空或无法编译时以退出码 2 失败。内置规则另报告 `sk-` 型 API key（明显的测试占位串除外）；`--selftest-rules` 用运行时拼装的合成正例与占位串核对内置规则后退出。
 
@@ -37,6 +59,7 @@ python3 scripts/check-public-hygiene.py --selftest-rules
 
 # L2: 全量 Node + Python（含属性测试）+ 31 项 E2E（带计数底线防静默跳过）
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/collect-test-counts.py
+# Linux only: /proc 进程枚举自检
 bash scripts/respawn-mcp.sh --selftest
 
 # L3: 树外打包核验
@@ -73,7 +96,7 @@ npm run test:mutate
 |---|---|
 | `GS_P1_SERVER_ENTRY=<树>/lib/server.mjs` | 被测入口（默认本树） |
 | `GS_P1_EXPECT=baseline` | 改为断言 `c2a611c` 基线签名（A：`UNKNOWN_FAILURE … rc=null`；B：`GIT_SEARCH_FAILED … rc=null`；C：EOF 后排队子进程被启动）；单元场景与 D-baseline 跳过 |
-| `GS_P1_BASELINE_ENTRY=<c2a611c 检出>/lib/server.mjs` | 候选模式下启用 `P1-D-baseline`：同夹具先后跑基线与候选，断言 `sync_mirror` 文本、信号、退出状态逐项相等；未设置时该用例显式 skip。Linux 门禁 `linux-gate.sh` 在套件之前检出固定基线并导出该变量（基线入口缺失以退出码 69 失败），套件后再单独运行 `P1-D-baseline`，跳过、失败或缺失均使门禁失败 |
+| `GS_P1_BASELINE_ENTRY=<c2a611c 检出>/lib/server.mjs` | 候选模式下启用 `P1-D-baseline`：同夹具先后跑基线与候选，断言 `sync_mirror` 文本、信号、退出状态逐项相等；未设置时该用例显式 skip。Linux 门禁 `linux-gate.sh` 在套件之前检出固定基线并导出该变量（基线入口缺失以退出码 69 失败），套件后再单独运行 `P1-D-baseline`，跳过、失败或缺失均使门禁失败；macOS `ci.yml::test-macos` 同样在套件前检出该完整 OID、安装基线依赖并导出变量，在全量套件及必跑清单中强制该用例通过（基线缺失直接失败） |
 | `GS_TEST_SLOT_TRACE=1`（服务端测试接口） | 请求进入 `acquireSlot` 等待队列后 stderr 写 `[gitea-search-mcp] test-trace slot-queued waiting=<N>`；场景 C 以此确认排队（ping 往返只能说明已分派）。默认关闭；开启时增加 stderr I/O，不改变调度与协议响应 |
 
 单元场景的子进程环境删除全部 `GITEA_*`、`GITQ_*`、`GTS_*`、`GS_*` 变量。
@@ -137,7 +160,7 @@ v2.0.8 C6：[linux-gate.sh](../../scripts/ci/linux-gate.sh) 从本地 Git 对象
 
 ## 变异测试与外部模型对抗审计准则
 
-- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs`、`scripts/session-export-incremental.py` 与 `scripts/ci/mutation-fault-controls.py` 共 14 个核心模块/脚本的守卫条件，在隔离临时副本中逐一注入定向变异并运行快速单测；任何“存活变异体（SURVIVED）”代表断言存在盲区，发版前应补齐回归用例将其杀死。 v2.0.6 增加 `lib/indexer.py` 的 FTS 敏感路径诊断截断和 `lib/vector-circuit.mjs` 的向量冷却两项定向变异。 v2.0.8 C5-min 增加 P1/P2/P5/C11 六项定向变异（见上文“C5-min 本版变异体”），共 70 个。v2.0.9 D5 增加 `d5-redact-bypass`，共 71 个。
+- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs`、`scripts/session-export-incremental.py`、`scripts/ci/mutation-fault-controls.py`、`lib/endpoint-url.mjs`、`lib/line-clipping.mjs`、`lib/mcp-response.mjs` 共 17 个核心模块/脚本的守卫条件；当前注册 81 个靶向变异体，均在隔离临时副本中执行。
 - **对抗审计闭环规则**：使用不同模型做发版前审计时，不接受纯口头推断；每条高/中危结论都必须附带**最小可执行复现用例（红测）**，修复后直接合入 L2 测试套成为永久防线。
 
 ## 只读子进程凭据过滤用例（v2.0.8 C11）
@@ -152,7 +175,7 @@ C5-min 建议注入点：`createRunImpl` 内 `o.opKind === 'sync' ? process.env 
 
 ## 必跑用例清单（v2.0.9 D3）
 
-[scripts/ci/required-tests.json](../../scripts/ci/required-tests.json) 只存完整测试名：`node`（node 用例名）、`python`（unittest 的 `Class.method`）与 `skip_allowlist`（每项须有 `name` 和 `reason`）。[scripts/ci/check-required-tests.py](../../scripts/ci/check-required-tests.py) 在 Linux 门禁中执行：
+[scripts/ci/required-tests.json](../../scripts/ci/required-tests.json) 只存完整测试名：`node`（node 用例名）、`python`（unittest 的 `Class.method`）与 `skip_allowlist`（每项须有 `name` 和 `reason`）。[scripts/ci/check-required-tests.py](../../scripts/ci/check-required-tests.py) 在 Linux `linux-gate.sh` 与 macOS `ci.yml::test-macos` 中执行：
 
 - 清单必须覆盖三类来源：`linux-gate.sh` 的每个 `--test-name-pattern` 选择器；`run-mutation-check.py` 每个变异体 `test_cmd` 指定的 node 选择器与 unittest 名称；以及脚本内置的两个 shim 敏感用例（`Audit #13`、`F7`）。node 选择器按来源原样运行（同一模式、同一文件）展开，每个选择器至少匹配 1 个用例，展开出的全部用例名都必须在清单中；
 - 对清单内每个名称，全量运行中缺失、`# SKIP`、`# TODO` 或 `not ok` 都失败；全量运行中任何未在 `skip_allowlist` 中的 SKIP 都失败；`skip_allowlist` 与清单不得相交；

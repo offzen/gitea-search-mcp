@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-18
+
+### M1 verification
+
+- **M1 mutation controls**: The current candidate registers 81 targeted mutants covering the structure split and D1 R7/I-1/I-3/I-4/I-2 boundaries.
+- **Search line width**: `GITEA_MAX_LINE_BYTES` and `GITQ_MAX_LINE_BYTES` reject positive values below 200; the default remains 2000.
+- **Read-only helper environments**: credential-suffix variables are filtered from read-only child processes and helper probes; sync children retain the inherited environment for sync compatibility and may expose the API token (I-1, I-4, X-01). Search suggestion lines over the 200-byte boundary are omitted whole rather than truncated (R7).
+
+### M2 implementation
+
+- Vector store deadlines and retry delays use monotonic time (injected uniformly across `embedQuery`, `QdrantHttpStore`, and `GenericHttpVectorStore`). Overflow unretained calls recheck live circuit and probe state before later dispatches. A different counted failure breaks the preceding streak, including a change of HTTP 5xx status.
+
+- **Vector retry and circuit policy**: vector embedding and storage requests use a 30-second shared request budget, a 15-second per-call timeout, at most two upstream calls per stage, and a 250 ms retry backoff. Single-leg stages retry eligible timeout, HTTP 408/5xx and connection-reset failures once; Qdrant grouped and supplement/fallback legs each use at most one call to preserve the two-call stage cap. HTTP 429 is not retried and concurrent responses can only extend the circuit cooldown. Half-open recovery is limited to one upstream probe.
+
+### Known limitations
+
+- **X-01: the sync worker environment still exposes the API token**: the v2.1.0 changes do not redesign `scripts/sync.sh` credential handling; use a least-privilege read-only token and avoid untrusted git extensions on the sync host.
+- **Hybrid stdin-EOF draining remains outside this release (R8)**: in-flight vector work is not guaranteed to be cancelled when the client closes stdin.
+- **Search and indexer follow-up issues remain deferred (C1, C2, C3, C10, C12, P5)**: count mode for message/path searches, cross-branch commit deduplication, sensitive-path filtering order, lock-conflict classification, invalid-mode handling, and pure-semantic repository suggestions are unchanged.
+- **Output and sync follow-up issues remain deferred (C8, C13, C14, D-03)**: very small search budgets may crowd out results; non-UTF-8 content has no `search_code` hint; multi-owner `sync.sh --list` read failures may return success; and `sync_mirror` may report `SYNC_FAILED` after a successful mirror fetch when index update is skipped.
+- **Windows sync cleanup remains deferred (X-07)**: stopping the server during a sync has no guaranteed bound for reclaiming remaining sync processes and the sync lock.
+- **ASCII lexical queries still pay jieba start-up cost (JB-1)**: no resident worker or fast path is introduced in v2.1.0.
+
 ## [2.0.9] - 2026-12-12
 
 This release changes only tests, CI gates and documentation. Runtime behaviour of the MCP server, `gts` and the sync scripts is unchanged.

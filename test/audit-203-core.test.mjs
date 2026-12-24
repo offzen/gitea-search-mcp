@@ -106,7 +106,8 @@ async function withMcpClient(env, fn) {
   }
 }
 
-test('Audit #1 & #7: shared index enforces owner scope in search_docs/CLI/indexer and search_code annotations reflect sync:true', { timeout: 30000 }, async (t) => {
+// Native Windows full-suite runs of the two multi-process audits reached 30s and 42s.
+test('Audit #1 & #7: shared index enforces owner scope in search_docs/CLI/indexer and search_code annotations reflect sync:true', { timeout: POSIX ? 30000 : 60000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-1-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const mirror = path.join(dir, 'mirror');
@@ -248,7 +249,7 @@ test('Audit #3: --reindex --full rejects missing owner dir and preserves healthy
   }
 });
 
-test('Audit #5: multiline PEM private key is redacted across read_file pagination, search_code line hits, and search_docs snippets', { timeout: 30000 }, async (t) => {
+test('Audit #5: multiline PEM private key is redacted across read_file pagination, search_code line hits, and search_docs snippets', { timeout: POSIX ? 30000 : 60000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gts-audit-5-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const mirror = path.join(dir, 'mirror');

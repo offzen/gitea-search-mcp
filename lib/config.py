@@ -973,7 +973,7 @@ def _resolve_effective_session_paths():
     return (extra if replace_defaults else [*_DEFAULT_SESSION_PATHS, *extra]), "env"
 
 
-def _resolve_runtime_policy(warnings):
+def _resolve_runtime_policy(warnings, errors):
     sources = {}
     redact_secrets, s_redact = _parse_policy_opt_out_bool("GITEA_REDACT_SECRETS")
     sources["redact_secrets"] = s_redact
@@ -987,6 +987,9 @@ def _resolve_runtime_policy(warnings):
     max_search_bytes, s_max_search = _parse_policy_pos_int(warnings, "GITEA_MAX_SEARCH_BYTES", "GITQ_MAX_SEARCH_BYTES", 131072)
     sources["max_search_bytes"] = s_max_search
     max_line_bytes, s_max_line = _parse_policy_pos_int(warnings, "GITEA_MAX_LINE_BYTES", "GITQ_MAX_LINE_BYTES", 2000)
+    max_line_key = "GITEA_MAX_LINE_BYTES" if os.environ.get("GITEA_MAX_LINE_BYTES") else ("GITQ_MAX_LINE_BYTES" if os.environ.get("GITQ_MAX_LINE_BYTES") else "")
+    if max_line_key and s_max_line == "env" and max_line_bytes < 200:
+        errors.append("invalid env " + max_line_key + ": must be at least 200 bytes")
     sources["max_line_bytes"] = s_max_line
     max_read_bytes, s_max_read = _parse_policy_pos_int(warnings, "GITEA_MAX_READ_BYTES", "GITQ_MAX_READ_BYTES", 60000)
     sources["max_read_bytes"] = s_max_read
@@ -1100,7 +1103,7 @@ def resolve_config(cli_root=None, cli_owners=None, config_path=None, project_dir
     abs_mirror_root = os.path.abspath(os.path.expanduser(str(root)))
     gitea_conn = _resolve_gitea_connection(cfg, file_source, abs_mirror_root, errors)
     vector = _resolve_vector_config(cfg, file_source, errors)
-    runtime_policy = _resolve_runtime_policy(warnings)
+    runtime_policy = _resolve_runtime_policy(warnings, errors)
 
     return {
         "mirror_root": abs_mirror_root,

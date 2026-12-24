@@ -215,13 +215,17 @@ function makeSandboxFs() {
   };
 }
 
+function sliceFnFromPathUtils() {
+  return fs.readFileSync(new URL('../lib/path-utils.mjs', import.meta.url), 'utf8').replace(/^import .*;$/gm, '').replace(/export /g, '');
+}
+
 function loadResolver({ env, moduleDir, home }) {
   const logs = [];
   const body = [
     "const WIN_EXEC_EXTS = ['.exe', '.com']; const WIN_SHELL_EXTS = ['.cmd', '.bat'];",
     "const GTS_IDENTITY_RE = /gitea|gitq|dsh-search/i;",
+    sliceFnFromPathUtils(),
     ...[
-      'expandHome',
       'classifyWinExecutable',
       'probeExecutable',
       'looksLikeGtsCli',

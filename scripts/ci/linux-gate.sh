@@ -168,7 +168,7 @@ node scripts/test-npm-package.mjs
 echo "GATE_OK id=npm-package"
 python3 scripts/check-public-hygiene.py --selftest-rules
 echo "GATE_OK id=hygiene-rules-selftest"
-python3 scripts/check-public-hygiene.py --require-history
+python3 scripts/check-public-hygiene.py --require-history --require-env-rules
 echo "GATE_OK id=hygiene"
 
 git_safe diff --no-ext-diff --no-textconv --check
