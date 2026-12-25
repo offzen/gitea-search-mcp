@@ -7,9 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Vector `Retry-After` upper bound (`RETRY-AFTER-CAP`)**: `parseRetryAfter` and `createVectorCircuit` now cap numeric overflows (`1e306`, `1e308`, `1e309`), far-future HTTP-dates, and non-finite `retryAfterMs` at `3600s` (`3,600,000 ms`), and reject negative numeric strings without falling through to `Date.parse`.
+- **Half-open budget semantics (`F06` / `A4`)**: `runVectorUpstream` tags `VECTOR_REQUEST_BUDGET` with `beforeDispatch` and preserves any retryable upstream `cause`; pre-dispatch budget exhaustion in half-open state releases the probe slot without reopening for 60s, while post-timeout exhaustion still counts the underlying cause. Qdrant second-leg budget expiry now reports `VECTOR_REQUEST_BUDGET` when the shared 30s request budget is exhausted.
+- **Response budget invisible-unit count (`RB-INVISIBLE-UNIT`)**: `budgetSearchResponse` counts filtered visible units instead of `rawUnits.length` when calculating `reservedNotice` and `dropped`.
+- **NFD repository suggestions (`REPO-SUGG-UNICODE`)**: `repoSuggestionLine` allows Unicode combining marks (`\p{M}`) so NFD-decomposed repository names receive `Did you mean` suggestions.
+- **Structured I-3 config-failure suppression (`R21-CONFIG-STRUCT`)**: `configFailureText()` checks `EFFECTIVE_CONFIG.runtime_policy` structurally instead of relying on an error-message regex.
+- **External abort precedence (`W2-ABORT`)**: `combineSignals().isTimedOut()` returns `false` whenever the external signal has already aborted.
+- **Test/gate hardening (`F05`, `F07`, `M1-CHECKER-HARDEN`, `MUT-M2-R2`, `MUT-EVIDENCE-DIR`, `DOC-CONTRACT-LINK`, `A9`)**: fixed the half-open overflow test to invoke `checkUnretained()` directly; removed dead `splitException` and hardened `check-m1-structure.cjs` against `c1`–`c7` synthetic bypasses; added 7 M2/R2 targeted mutants; cleared stale `result.json` and wrote `BASELINE_FAILED` in `summary.json` on mutation baseline failure; upgraded `[2.0.8]` changelog contract checks to bullet-scoped bindings; registered new test IDs in `required-tests.json`; scoped `TMPDIR` in Audit #13 so `gitq-workers.*` directories are cleaned up.
+
+### Known limitations (carried over / clarified from `v2.1.0`)
+
+- **Bounded circuit cache eviction (`F04`, `v2.1.0` carryover — default-reachable only under `> 256` distinct stage/endpoint/collection/credential keys)**: when all 256 slots are idle and cooling, `evictIfNeeded` evicts the oldest cooling idle slot so new keys can proceed (that evicted key may retry early); when all 256 slots are actively in flight, new keys run unretained while rechecking live circuit and probe state before each dispatch. Deterministic regression coverage is now enforced (`F04`); eviction ceiling remains 256 entries.
+
 ### Documentation
 
-- `W0-DOCS`: aligned `TESTING.md` (macOS historical run binding `cac3e089` / `49799217356`, private `summary_regex` consumer, `13` Python suites / `109` static `def test_` methods), `OPERATIONS.md` (HTTP-date wall-clock note, half-open Qdrant probe parameters, same-epoch completion-order streak updates, silent omission of oversized suggestion lines), and `README.md` / `CONTRIBUTING.md` runtime-vs-test dependency cross-links.
+- `W0-DOCS`: aligned `TESTING.md` (macOS historical run binding `cac3e089` / `49799217356`, private `summary_regex` consumer, `13` Python suites / `109` static `def test_` methods), `OPERATIONS.md` (HTTP-date wall-clock note, half-open Qdrant probe parameters, same-epoch completion-order streak updates, silent omission of oversized suggestion lines, and `A3` `gts --reindex --full --owners` stale-row warning), and `README.md` / `CONTRIBUTING.md` runtime-vs-test dependency cross-links.
 - Known-limitations convention (`MTH-06`): new or updated `Known limitations` entries in `v2.1.1+` should state five elements — default reachability, trigger condition, visible consequence, mitigation, and target version.
 
 ## [2.1.0] - 2026-12-18

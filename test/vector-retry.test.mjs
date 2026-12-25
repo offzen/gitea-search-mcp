@@ -357,3 +357,44 @@ test('injected monotonic clock flows end-to-end across embed and store 30s share
     retryAfterMs: 90_000,
   });
 });
+
+test('RETRY-AFTER-CAP bounds numeric overflow, far-future dates, and negative values', () => {
+  assert.equal(parseRetryAfter('1e306', 0), 3_600_000);
+  assert.equal(parseRetryAfter('1e308', 0), 3_600_000);
+  assert.equal(parseRetryAfter('1e309', 0), 3_600_000);
+  assert.equal(parseRetryAfter('Infinity', 0), 0);
+  assert.equal(parseRetryAfter('Fri, 31 Dec 9999 23:59:59 GMT', 0), 3_600_000);
+  assert.equal(parseRetryAfter('-1', 0), 0);
+  assert.equal(parseRetryAfter('-1'), 0);
+  assert.equal(parseRetryAfter('   '), 0);
+  assert.equal(parseRetryAfter(''), 0);
+});
+
+test('F06 budget exhaustion tags beforeDispatch and preserves retryable cause', async () => {
+  const expired = createVectorRetryContext({ deadline: 0 });
+  await assert.rejects(
+    runVectorUpstream(expired, async () => 'ok', { now: () => 0 }),
+    (err) => err.code === 'VECTOR_REQUEST_BUDGET' && err.beforeDispatch === true,
+  );
+  const short = createVectorRetryContext({ deadline: 100 });
+  await assert.rejects(
+    runVectorUpstream(short, async () => {
+      throw new VectorAdapterError('VECTOR_TIMEOUT', 'upstream timeout');
+    }, { now: () => 0 }),
+    (err) => err.code === 'VECTOR_REQUEST_BUDGET' && err.beforeDispatch === false && err.cause?.code === 'VECTOR_TIMEOUT',
+  );
+});
+
+test('A4 Qdrant second leg reports VECTOR_REQUEST_BUDGET when shared 30s budget is exhausted', async (t) => {
+  let mono = 0;
+  const now = () => mono;
+  const retryContext = createVectorRetryContext({ deadline: 1000, now });
+  t.mock.method(globalThis, 'fetch', async () => {
+    mono = 1000;
+    return Response.json({ result: { groups: [] } });
+  });
+  const config = { store: { provider: 'qdrant', url: 'http://127.0.0.1:6333', collection: 'docs' } };
+  const store = createVectorStore(config, { retryContext, now, timeoutMs: 15_000 });
+  const mirrorInv = { owners: ['owner'], matchedRepos: ['owner/repo'], matchedSet: new Set(['owner/repo']) };
+  await assert.rejects(store.search({ vector: [0.1], mirrorInv }), { code: 'VECTOR_REQUEST_BUDGET' });
+});

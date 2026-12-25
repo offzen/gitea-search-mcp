@@ -709,6 +709,62 @@ MUTANTS: tuple[Mutant, ...] = (
                   "FaultControlsRedactionTest.test_canary_never_reaches_terminal_or_evidence"),
         description="v2.0.9 D5: fault-control output and evidence bypass the redaction exit (R9)",
     ),
+    Mutant(
+        id="m2-halfopen-calls",
+        rel_path="lib/vector-retry.mjs",
+        target="maxUpstreamCalls: halfOpen ? 1 : 2",
+        replacement="maxUpstreamCalls: 99",
+        test_cmd=("node", "--test", "--test-name-pattern=^half-open gets one upstream probe", "test/vector-retry.test.mjs"),
+        description="v2.1.1 MUT-M2-R2: remove half-open and stage upstream call cap",
+    ),
+    Mutant(
+        id="m2-call-timeout-ceiling",
+        rel_path="lib/vector-retry.mjs",
+        target="export const VECTOR_CALL_TIMEOUT_MS = 15_000;",
+        replacement="export const VECTOR_CALL_TIMEOUT_MS = 999_000;",
+        test_cmd=("node", "--test", "--test-name-pattern=^embed and store share 30000ms", "test/vector-retry.test.mjs"),
+        description="v2.1.1 MUT-M2-R2: lift per-call 15s timeout ceiling",
+    ),
+    Mutant(
+        id="m2-retryable-5xx",
+        rel_path="lib/vector-retry.mjs",
+        target="if (error?.status === 408 || (error?.status >= 500 && error?.status <= 599)) return true;",
+        replacement="if (error?.status === 408) return true;",
+        test_cmd=("node", "--test", "--test-name-pattern=^transient upstream failure retries once", "test/vector-retry.test.mjs"),
+        description="v2.1.1 MUT-M2-R2: drop HTTP 5xx from retryable upstream failures",
+    ),
+    Mutant(
+        id="m2-retry-deadline-strict",
+        rel_path="lib/vector-retry.mjs",
+        target="if (retryAt >= context.deadline) {",
+        replacement="if (retryAt > context.deadline) {",
+        test_cmd=("node", "--test", "--test-name-pattern=^retry waits through early timer wakeups", "test/vector-retry.test.mjs"),
+        description="v2.1.1 MUT-M2-R2: allow retry when backoff lands exactly on deadline",
+    ),
+    Mutant(
+        id="m2-retry-after-finite",
+        rel_path="lib/vector-retry.mjs",
+        target="return Number.isFinite(ms) ? Math.min(Math.ceil(ms), MAX_RETRY_AFTER_MS) : MAX_RETRY_AFTER_MS;",
+        replacement="return Math.ceil(ms);",
+        test_cmd=("node", "--test", "--test-name-pattern=^RETRY-AFTER-CAP bounds numeric overflow", "test/vector-retry.test.mjs"),
+        description="v2.1.1 MUT-M2-R2: drop finite and 3600s cap on numeric Retry-After",
+    ),
+    Mutant(
+        id="m2-circuit-threshold-5xx",
+        rel_path="lib/vector-circuit.mjs",
+        target="if (error?.status === 408 || (error?.status >= 500 && error?.status <= 599)) return 2;",
+        replacement="if (error?.status === 408 || (error?.status >= 500 && error?.status <= 599)) return 99;",
+        test_cmd=("node", "--test", "--test-name-pattern=^interleaved failures break a streak", "test/vector-circuit.test.mjs"),
+        description="v2.1.1 MUT-M2-R2: raise 408/5xx circuit threshold above 2",
+    ),
+    Mutant(
+        id="m1-process-default-creds",
+        rel_path="lib/process-runtime.mjs",
+        target="const { allowSyncCredentials = false, ...rest } = options;",
+        replacement="const { allowSyncCredentials = true, ...rest } = options;",
+        test_cmd=("node", "--test", "--test-name-pattern=^I-4 process module filters explicit env overrides", "test/m1-helper-process-env.test.mjs"),
+        description="v2.1.1 MUT-M2-R2: default allowSyncCredentials to true",
+    ),
 )
 
 
@@ -1324,6 +1380,24 @@ def main() -> int:
 
     run = run_selection(selected, args.timeout, evidence_dir)
     if run["baseline_failures"]:
+        if evidence_dir is not None:
+            import json
+            for m in selected:
+                stale = evidence_dir / m.id / "result.json"
+                if stale.exists():
+                    stale.unlink()
+            _write(evidence_dir / "summary.json", json.dumps({
+                "status": "BASELINE_FAILED",
+                "selected": [m.id for m in selected],
+                "selected_count": len(selected),
+                "executed_count": 0,
+                "killed": 0,
+                "survived": [],
+                "invalid": [],
+                "baseline_failures": [
+                    {"cmd": list(cmd), "verdict": b["verdict"]} for cmd, b in run["baseline_failures"]
+                ],
+            }, ensure_ascii=False, indent=2) + "\n")
         for cmd, b in run["baseline_failures"]:
             print(
                 f"{b['verdict']}: {' '.join(cmd)}\n{redact(b['stdout'][-600:])}\n{redact(b['stderr'][-600:])}",
