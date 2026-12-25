@@ -160,7 +160,7 @@ v2.0.8 C6：[linux-gate.sh](../../scripts/ci/linux-gate.sh) 从本地 Git 对象
 
 ## 变异测试与外部模型对抗审计准则
 
-- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs`、`scripts/session-export-incremental.py`、`scripts/ci/mutation-fault-controls.py`、`lib/endpoint-url.mjs`、`lib/line-clipping.mjs`、`lib/mcp-response.mjs` 共 17 个核心模块/脚本的守卫条件；当前注册 81 个靶向变异体，均在隔离临时副本中执行。
+- **变异测试（`npm run test:mutate`）**：针对 `lib/config.mjs`、`lib/security.mjs`、`lib/indexer.py`、`lib/server.mjs`、`lib/vector-rrf.mjs`、`lib/vector-circuit.mjs`、`lib/vector-retry.mjs`、`lib/process-runtime.mjs`、`bin/gts`、`scripts/sync.sh`、`scripts/import-local.sh`、`scripts/dsh-session-health.mjs`、`scripts/doctor-mcp.ps1`、`scripts/audit-usage.mjs`、`scripts/session-export-incremental.py`、`scripts/ci/mutation-fault-controls.py`、`lib/endpoint-url.mjs`、`lib/line-clipping.mjs`、`lib/mcp-response.mjs` 共 19 个核心模块/脚本的守卫条件；当前注册 88 个靶向变异体，均在隔离临时副本中执行。
 - **对抗审计闭环规则**：使用不同模型做发版前审计时，不接受纯口头推断；每条高/中危结论都必须附带**最小可执行复现用例（红测）**，修复后直接合入 L2 测试套成为永久防线。
 
 ## 只读子进程凭据过滤用例（v2.0.8 C11）

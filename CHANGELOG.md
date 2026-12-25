@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.1.1] - 2026-12-25
 
 ### Fixed
 
@@ -15,11 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **NFD repository suggestions (`REPO-SUGG-UNICODE`)**: `repoSuggestionLine` allows Unicode combining marks (`\p{M}`) so NFD-decomposed repository names receive `Did you mean` suggestions.
 - **Structured I-3 config-failure suppression (`R21-CONFIG-STRUCT`)**: `configFailureText()` checks `EFFECTIVE_CONFIG.runtime_policy` structurally instead of relying on an error-message regex.
 - **External abort precedence (`W2-ABORT`)**: `combineSignals().isTimedOut()` returns `false` whenever the external signal has already aborted.
-- **Test/gate hardening (`F05`, `F07`, `M1-CHECKER-HARDEN`, `MUT-M2-R2`, `MUT-EVIDENCE-DIR`, `DOC-CONTRACT-LINK`, `A9`)**: fixed the half-open overflow test to invoke `checkUnretained()` directly; removed dead `splitException` and hardened `check-m1-structure.cjs` against `c1`–`c7` synthetic bypasses; added 7 M2/R2 targeted mutants; cleared stale `result.json` and wrote `BASELINE_FAILED` in `summary.json` on mutation baseline failure; upgraded `[2.0.8]` changelog contract checks to bullet-scoped bindings; registered new test IDs in `required-tests.json`; scoped `TMPDIR` in Audit #13 so `gitq-workers.*` directories are cleaned up.
+- **Test/gate hardening (`F05`, `F07`, `M1-CHECKER-HARDEN`, `MUT-M2-R2`, `MUT-EVIDENCE-DIR`, `DOC-CONTRACT-LINK`, `A9`)**: fixed the half-open overflow test to invoke `checkUnretained()` directly; removed dead `splitException` and hardened `check-m1-structure.cjs` against `c1`–`c7` synthetic bypasses; added 7 M2/R2 targeted mutants (suite total: 88 targeted mutants); cleared stale `result.json` and wrote `BASELINE_FAILED` in `summary.json` on mutation baseline failure; upgraded `[2.0.8]` changelog contract checks to bullet-scoped bindings; registered new test IDs in `required-tests.json`; scoped `TMPDIR` in Audit #13 so `gitq-workers.*` directories are cleaned up.
 
-### Known limitations (carried over / clarified from `v2.1.0`)
+### Known limitations
 
-- **Bounded circuit cache eviction (`F04`, `v2.1.0` carryover — default-reachable only under `> 256` distinct stage/endpoint/collection/credential keys)**: when all 256 slots are idle and cooling, `evictIfNeeded` evicts the oldest cooling idle slot so new keys can proceed (that evicted key may retry early); when all 256 slots are actively in flight, new keys run unretained while rechecking live circuit and probe state before each dispatch. Deterministic regression coverage is now enforced (`F04`); eviction ceiling remains 256 entries.
+- **Bounded circuit cache eviction (`F04`, `v2.1.0` carryover)**: default-reachable only when `> 256` distinct stage/endpoint/collection/credential keys are active; trigger: cache reaches 256 slots while all slots are cooling idle or actively in flight; consequence: oldest cooling idle slot is evicted (may retry early) or overflow calls run unretained while rechecking live circuit and probe state; mitigation: keep distinct key cardinality bounded (`F04` regression tests enforced); target: keep 256-slot cap unless deployment telemetry warrants resizing.
+- **X-01: the sync worker environment still exposes the API token**: carried over from `v2.1.0`; `scripts/sync.sh` credential handling is unchanged; use a least-privilege read-only token and avoid untrusted git extensions on the sync host (target: `E-SYNC`).
+- **Hybrid stdin-EOF draining remains outside this release (R8)**: carried over from `v2.1.0`; in-flight vector work is not guaranteed to be cancelled when the client closes stdin.
+- **Search and indexer follow-up issues remain deferred (C1, C2, C3, C10, C12, P5)**: carried over from `v2.1.0`; count mode for message/path searches, cross-branch commit deduplication, sensitive-path filtering order, lock-conflict classification, invalid-mode handling, and pure-semantic repository suggestions are unchanged.
+- **Output and sync follow-up issues remain deferred (C8, C13, C14, D-03)**: carried over from `v2.1.0`; very small search budgets may crowd out results; non-UTF-8 content has no `search_code` hint; multi-owner `sync.sh --list` read failures may return success; and `sync_mirror` may report `SYNC_FAILED` after a successful mirror fetch when index update is skipped.
+- **Windows sync cleanup remains deferred (X-07)**: carried over from `v2.1.0`; stopping the server during a sync has no guaranteed bound for reclaiming remaining sync processes and the sync lock.
+- **ASCII lexical queries still pay jieba start-up cost (JB-1)**: carried over from `v2.1.0`; no resident worker or fast path is introduced in `v2.1.1` (target: wave 2 / `v2.1.2`).
 
 ### Documentation
 
