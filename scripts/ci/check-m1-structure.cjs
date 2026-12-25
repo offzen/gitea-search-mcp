@@ -16,7 +16,6 @@ function inventory(dir, ext) {
 inventory('lib', '.mjs'); inventory('src', '.js'); files.push('bin/mcp-server');
 const symbols = new Map();
 const errors = [];
-const split = process.argv.includes('--split');
 function fail(id, file) { errors.push(id + ':' + file); }
 function walk(node, fn, context = '', depth = 0) {
   if (!node || typeof node !== 'object') return;
@@ -79,6 +78,36 @@ for (const file of files.sort()) {
   const moduleNamespaces = new Set();
   const builtinAliases = new Set();
   const createRequireAliases = new Set(['createRequire']);
+  // Pre-collect static import/export bindings so aliases declared below callers are checked (P3-01).
+  for (const stmt of ast.body) {
+    if ((stmt.type === 'ImportDeclaration' || stmt.type === 'ExportNamedDeclaration' || stmt.type === 'ExportAllDeclaration') && stmt.source) {
+      const mod = stmt.source.value;
+      if (/^(node:)?module$/.test(mod || '')) {
+        for (const s of stmt.specifiers || []) {
+          if (s.type === 'ImportNamespaceSpecifier') moduleNamespaces.add(s.local.name);
+          else if (importedName(s) === 'createRequire') createRequireAliases.add(s.local?.name || 'createRequire');
+        }
+      }
+      if (PROCESS_MODULES.test(mod || '')) {
+        for (const s of stmt.specifiers || []) {
+          if (s.type === 'ImportNamespaceSpecifier') processNamespaces.add(s.local.name);
+          else if (importedName(s) === 'getBuiltinModule') builtinAliases.add(s.local?.name || 'getBuiltinModule');
+        }
+      }
+      if (stmt.type === 'ImportDeclaration') {
+        for (const s of stmt.specifiers || []) {
+          if (s.type === 'ImportNamespaceSpecifier') {
+            if (mod === './mcp-response.mjs') mcpRespNamespaces.add(s.local.name);
+            if (mod === './utf8.mjs') utf8Namespaces.add(s.local.name);
+            continue;
+          }
+          const imp = importedName(s);
+          if (imp === 'createCallToolResult') createCallAliases.add(s.local.name);
+          if (imp === 'truncateUtf8') truncateAliases.add(s.local.name);
+        }
+      }
+    }
+  }
   walk(ast, (node, context, depth) => {
     const childProcess = value => /^(node:)?child_process$/.test(value || '');
     const isModuleSpec = value => /^(node:)?module$/.test(value || '');
@@ -143,9 +172,7 @@ for (const file of files.sort()) {
       const propName = callee.type === 'MemberExpression' ? (callee.computed ? literalKey(callee.property) : callee.property?.name) : null;
       const objName = callee.type === 'MemberExpression' && callee.object?.type === 'Identifier' ? callee.object.name : null;
       if (calleeName === 'require' || createRequireAliases.has(calleeName) || builtinAliases.has(calleeName)
-        || propName === 'createRequire' || propName === 'getBuiltinModule'
-        || (objName && moduleNamespaces.has(objName) && propName === 'createRequire')
-        || (objName && processNamespaces.has(objName) && propName === 'getBuiltinModule')) {
+        || propName === 'createRequire' || propName === 'getBuiltinModule') {
         fail('SPLIT-1', file);
       }
       if (objName === 'JSON' && propName === 'parse' && hasJsonContentKey(node.arguments[0]) && file !== 'lib/mcp-response.mjs') {

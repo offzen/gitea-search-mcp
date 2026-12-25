@@ -389,15 +389,133 @@ test('F06 budget exhaustion tags beforeDispatch and preserves retryable cause', 
 });
 
 test('A4 Qdrant second leg reports VECTOR_REQUEST_BUDGET when shared 30s budget is exhausted', async (t) => {
-  let mono = 0;
-  const now = () => mono;
-  const retryContext = createVectorRetryContext({ deadline: 1000, now });
-  t.mock.method(globalThis, 'fetch', async () => {
-    mono = 1000;
-    return Response.json({ result: { groups: [] } });
-  });
-  const config = { store: { provider: 'qdrant', url: 'http://127.0.0.1:6333', collection: 'docs' } };
-  const store = createVectorStore(config, { retryContext, now, timeoutMs: 15_000 });
+  for (const groups of [[], [{ id: 'g1', hits: [] }]]) {
+    let mono = 0;
+    let fetches = 0;
+    const now = () => mono;
+    const retryContext = createVectorRetryContext({ deadline: 1000, now });
+    t.mock.method(globalThis, 'fetch', async () => {
+      fetches += 1;
+      mono = 1000;
+      return Response.json({ result: { groups } });
+    });
+    const config = { store: { provider: 'qdrant', url: 'http://127.0.0.1:6333', collection: 'docs' } };
+    const store = createVectorStore(config, { retryContext, now, timeoutMs: 1000 });
+    const mirrorInv = { owners: ['owner'], matchedRepos: ['owner/repo'], matchedSet: new Set(['owner/repo']) };
+    await assert.rejects(
+      store.search({ vector: [0.1], mirrorInv }),
+      (err) => err.code === 'VECTOR_REQUEST_BUDGET' && err.beforeDispatch === false,
+    );
+    assert.equal(fetches, 1);
+    t.mock.restoreAll();
+  }
+});
+
+test('P2-01 adapters mark pre-dispatch budget exhaustion before fetch and do not reopen half-open circuit', async (t) => {
   const mirrorInv = { owners: ['owner'], matchedRepos: ['owner/repo'], matchedSet: new Set(['owner/repo']) };
-  await assert.rejects(store.search({ vector: [0.1], mirrorInv }), { code: 'VECTOR_REQUEST_BUDGET' });
+  const adapters = [
+    {
+      name: 'embed',
+      cfg: { embedding: { provider: 'openai', url: 'http://127.0.0.1:8080/v1/embeddings', dimension: 2, timeout_ms: 1000 } },
+      run: (cfg, opts) => embedQuery('q', cfg, opts),
+    },
+    {
+      name: 'qdrant',
+      cfg: { store: { provider: 'qdrant', url: 'http://127.0.0.1:6333', collection: 'docs', timeout_ms: 1000 } },
+      run: (cfg, opts) => createVectorStore(cfg, opts).search({ vector: [0.1, 0.2], mirrorInv }),
+    },
+    {
+      name: 'http-store',
+      cfg: { store: { provider: 'http', url: 'http://127.0.0.1:6334/search', timeout_ms: 1000 } },
+      run: (cfg, opts) => createVectorStore(cfg, opts).search({ vector: [0.1, 0.2], mirrorInv }),
+    },
+  ];
+  for (const adapter of adapters) {
+    let fetches = 0;
+    let upstreamAtThrow = -1;
+    let rc;
+    const now = () => (rc && rc.upstreamCalls >= 1 ? 1 : 0);
+    t.mock.method(globalThis, 'fetch', async () => {
+      fetches += 1;
+      return Response.json({ ok: true });
+    });
+    const circuit = createVectorCircuit({ now: () => 0 });
+    await assert.rejects(
+      circuit.runStage(adapter.name === 'embed' ? 'embed' : 'store', adapter.cfg, ({ env, halfOpen, beforeCall }) => {
+        rc = createVectorRetryContext({ deadline: 1, halfOpen, beforeCall, now });
+        return adapter.run(adapter.cfg, { env, retryContext: rc, now, timeoutMs: 1000 });
+      }),
+      (err) => {
+        upstreamAtThrow = rc.upstreamCalls;
+        return err.code === 'VECTOR_REQUEST_BUDGET' && err.beforeDispatch === true;
+      },
+    );
+    assert.equal(upstreamAtThrow, 1, `${adapter.name} must hit adapter pre-dispatch check after upstreamCalls=1`);
+    assert.equal(fetches, 0, `${adapter.name} must not call fetch after budget expires`);
+    t.mock.restoreAll();
+  }
+  // Verify half-open probe slot is released and circuit does NOT reopen for 60s
+  let clock = 0;
+  let calls = 0;
+  let probeRc;
+  const stageNow = () => (probeRc && probeRc.upstreamCalls >= 1 ? 1 : 0);
+  const cfg = { embedding: { provider: 'openai', url: 'http://127.0.0.1:8080/v1/embeddings', dimension: 2, timeout_ms: 1000 } };
+  const circuit = createVectorCircuit({ now: () => clock });
+  await assert.rejects(circuit.runStage('embed', cfg, () => {
+    throw new VectorAdapterError('EMBED_HTTP_401', 'unauth', { status: 401 });
+  }), { code: 'EMBED_HTTP_401' });
+  clock = 60_000;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    return Response.json({ data: [{ embedding: [0.1, 0.2] }] });
+  });
+  await assert.rejects(
+    circuit.runStage('embed', cfg, ({ env, halfOpen, beforeCall }) => {
+      probeRc = createVectorRetryContext({ deadline: 1, halfOpen, beforeCall, now: stageNow });
+      return embedQuery('q', cfg, { env, retryContext: probeRc, now: stageNow, timeoutMs: 1000 });
+    }),
+    (err) => err.code === 'VECTOR_REQUEST_BUDGET' && err.beforeDispatch === true,
+  );
+  assert.equal(probeRc.upstreamCalls, 1);
+  assert.equal(calls, 0);
+  // Immediately after, another half-open probe is still allowed (circuit did not reopen for another 60s)
+  const ok = await circuit.runStage('embed', cfg, ({ env, halfOpen, beforeCall }) => {
+    const retryContext = createVectorRetryContext({ deadline: 5000, halfOpen, beforeCall, now: () => 0 });
+    return embedQuery('q', cfg, { env, retryContext, now: () => 0, timeoutMs: 1000 });
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(ok.vector, [0.1, 0.2]);
+});
+
+test('P2-02 late timer wakeup preserves retryable cause and counts toward circuit streak', async () => {
+  const cfg = { store: { provider: 'qdrant', url: 'http://127.0.0.1:6333', collection: 'docs' } };
+  const circuit = createVectorCircuit({ now: () => 0 });
+  for (let i = 0; i < 2; i += 1) {
+    let mono = 0;
+    const now = () => mono;
+    const err = await assert.rejects(
+      circuit.runStage('store', cfg, ({ halfOpen, beforeCall }) => {
+        const retryContext = createVectorRetryContext({ deadline: 251, halfOpen, beforeCall, now });
+        return runVectorUpstream(retryContext, async () => {
+          mono = 0;
+          throw new VectorAdapterError('VECTOR_HTTP_503', 'busy', { status: 503 });
+        }, {
+          now: () => {
+            // After retry wait is scheduled (calls >= 3), simulate late wakeup past deadline
+            if (mono === 0 && retryContext.retries === 1) {
+              mono = 252;
+              return 252;
+            }
+            return mono;
+          },
+        });
+      }),
+      (e) => e.code === 'VECTOR_REQUEST_BUDGET' && e.beforeDispatch === false && e.cause?.status === 503,
+    );
+    void err;
+  }
+  await assert.rejects(
+    circuit.runStage('store', cfg, async () => 'ok'),
+    { code: 'VECTOR_CIRCUIT_OPEN' },
+  );
 });
