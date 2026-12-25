@@ -66,7 +66,8 @@ test('403 is immediate for embedding and Qdrant and trips on the third consecuti
 });
 
 test('failure categories keep separate streaks; invalid input and abort do not trip', async () => {
-  const run = createVectorCircuit();
+  let time = 0;
+  const run = createVectorCircuit({ now: () => time });
   const attempt = (operation, options) => run('store', config, operation, options);
   await assert.rejects(attempt(refused), { networkCode: 'ECONNREFUSED' });
   assert.equal(await attempt(ok), 'ok', 'one connection refusal must not trip');
@@ -80,12 +81,12 @@ test('failure categories keep separate streaks; invalid input and abort do not t
   }, { signal: ctl.signal }), { status: 401 });
   await assert.rejects(attempt(refused), { networkCode: 'ECONNREFUSED' });
   await assert.rejects(attempt(refused), { networkCode: 'ECONNREFUSED' });
-  await assert.rejects(attempt(ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+  await assert.rejects(attempt(ok), { code: 'VECTOR_CIRCUIT_OPEN', message: /retry in 60s/ });
 
   const timeoutConfig = { ...config, store: { ...config.store, collection: 'timeout' } };
   await assert.rejects(run('store', timeoutConfig, timeout), { code: 'VECTOR_TIMEOUT' });
   await assert.rejects(run('store', timeoutConfig, timeout), { code: 'VECTOR_TIMEOUT' });
-  await assert.rejects(run('store', timeoutConfig, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+  await assert.rejects(run('store', timeoutConfig, ok), { code: 'VECTOR_CIRCUIT_OPEN', message: /retry in 60s/ });
 
   const serverErrorConfig = { ...config, store: { ...config.store, collection: 'server-error' } };
   await assert.rejects(run('store', serverErrorConfig, failure('VECTOR_HTTP_500', { status: 500 })), { status: 500 });
@@ -96,7 +97,7 @@ test('failure categories keep separate streaks; invalid input and abort do not t
   const reset = () => run('store', resetConfig, failure('VECTOR_NETWORK_ERROR', { networkCode: 'ECONNRESET' }));
   await assert.rejects(reset(), { networkCode: 'ECONNRESET' });
   await assert.rejects(reset(), { networkCode: 'ECONNRESET' });
-  await assert.rejects(run('store', resetConfig, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+  await assert.rejects(run('store', resetConfig, ok), { code: 'VECTOR_CIRCUIT_OPEN', message: /retry in 60s/ });
 });
 
 test('one half-open probe runs; stale success and stale auth failure cannot alter a newer epoch', async () => {
@@ -287,18 +288,94 @@ test('unretained overflow call rechecks live circuit and probe state before late
     { code: 'VECTOR_CIRCUIT_OPEN' },
   );
 
-  // Verify same-endpoint half-open probe also blocks an unretained call.
+  // F05: Verify same-endpoint half-open probe blocks an already-entered unretained overflow call via checkUnretained().
   const other = { ...config, store: { ...config.store, collection: 'other' } };
   let now = 0;
   const run3 = createVectorCircuit({ maxEntries: 1, now: () => now });
-  await assert.rejects(run3('store', config, auth(401)), { status: 401 });
-  now = 60_000;
-  const probe = deferred();
-  const probing = run3('store', config, () => probe.promise);
-  await assert.rejects(run3('store', other, async () => assert.fail('probe slot bypassed')), {
-    code: 'VECTOR_CIRCUIT_OPEN',
-    message: /recovery probe in progress/,
-  });
+  const holder = deferred();
+  const held = run3('store', config, () => holder.promise);
+  let probe;
+  let probing;
+  await assert.rejects(
+    run3('store', other, async ({ beforeCall }) => {
+      holder.resolve('done');
+      await held;
+      await assert.rejects(run3('store', config, auth(401)), { status: 401 });
+      now = 60_000;
+      probe = deferred();
+      probing = run3('store', config, () => probe.promise);
+      beforeCall();
+      assert.fail('unretained overflow call must be blocked by checkUnretained() during half-open probe');
+    }),
+    { code: 'VECTOR_CIRCUIT_OPEN', message: /recovery probe in progress/ },
+  );
   probe.resolve('recovered');
   assert.equal(await probing, 'recovered');
+});
+
+test('F04 circuit cache protects cooling entries ahead of expired/idle entries and evicts oldest cooling only when all cool', async () => {
+  let time = 0;
+  const run = createVectorCircuit({ maxEntries: 2, now: () => time });
+  const coolingA = { ...config, store: { ...config.store, collection: 'cooling-a' } };
+  const idleB = { ...config, store: { ...config.store, collection: 'idle-b' } };
+  const newC = { ...config, store: { ...config.store, collection: 'new-c' } };
+  await assert.rejects(run('store', coolingA, auth(401)), { status: 401 });
+  // idleB has a single non-tripping 503 (openUntil === null, streak === 1) so it stays retained as idle non-cooling.
+  await assert.rejects(run('store', idleB, failure('VECTOR_HTTP_503', { status: 503 })), { status: 503 });
+  assert.equal(await run('store', newC, ok), 'ok');
+  // coolingA must still be open because idleB (non-cooling) was evicted first.
+  await assert.rejects(run('store', coolingA, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+
+  // When every slot is cooling and idle, the oldest cooling entry is evicted so newC can proceed.
+  const coolingB = { ...config, store: { ...config.store, collection: 'cooling-b' } };
+  const run2 = createVectorCircuit({ maxEntries: 2, now: () => time });
+  await assert.rejects(run2('store', coolingA, auth(401)), { status: 401 });
+  time = 1000;
+  await assert.rejects(run2('store', coolingB, auth(401)), { status: 401 });
+  await assert.rejects(run2('store', newC, auth(401)), { status: 401 });
+  assert.equal(await run2('store', coolingA, ok), 'ok', 'oldest cooling entry should be evicted when all slots cool');
+});
+
+test('F06 half-open pre-dispatch budget exhaustion releases probe without reopening; post-timeout budget preserves cause', async () => {
+  let time = 0;
+  const run = createVectorCircuit({ now: () => time });
+  await assert.rejects(run('store', config, auth(401)), { status: 401 });
+  time = 60_000;
+  // Pre-dispatch budget exhaustion must NOT reopen for another 60s.
+  await assert.rejects(
+    run('store', config, async () => {
+      throw new VectorAdapterError('VECTOR_REQUEST_BUDGET', 'exhausted before dispatch', { beforeDispatch: true });
+    }),
+    { code: 'VECTOR_REQUEST_BUDGET' },
+  );
+  assert.equal(await run('store', config, ok), 'ok', 'probe slot should recover without 60s reopen');
+
+  // Post-timeout budget exhaustion counts the wrapped timeout cause toward the streak.
+  const c2 = { ...config, store: { ...config.store, collection: 'cause' } };
+  await assert.rejects(
+    run('store', c2, async () => {
+      throw new VectorAdapterError('VECTOR_REQUEST_BUDGET', 'before retry', {
+        beforeDispatch: false,
+        cause: new VectorAdapterError('VECTOR_TIMEOUT', 'timed out'),
+      });
+    }),
+    { code: 'VECTOR_REQUEST_BUDGET' },
+  );
+  await assert.rejects(run('store', c2, timeout), { code: 'VECTOR_TIMEOUT' });
+  await assert.rejects(run('store', c2, ok), { code: 'VECTOR_CIRCUIT_OPEN' });
+});
+
+test('RETRY-AFTER-CAP clamps non-finite and oversized 429 cooldowns to 3600s', async () => {
+  let time = 0;
+  const run = createVectorCircuit({ now: () => time });
+  for (const [col, retryAfterMs] of [['inf', Infinity], ['huge', 9_999_999_999]]) {
+    const cfg = { ...config, store: { ...config.store, collection: col } };
+    await assert.rejects(run('store', cfg, failure('VECTOR_HTTP_429', { status: 429, retryAfterMs })), { status: 429 });
+    await assert.rejects(run('store', cfg, ok), {
+      code: 'VECTOR_CIRCUIT_OPEN',
+      message: /retry in 3600s/,
+    });
+  }
+  time = 3_600_000;
+  assert.equal(await run('store', { ...config, store: { ...config.store, collection: 'inf' } }, ok), 'ok');
 });

@@ -204,3 +204,4 @@ C5-min 建议注入点：`createRunImpl` 内 `o.opKind === 'sync' ? process.env 
 > **口径补充（W0-DOCS）**：
 > - 上述手动门禁表在 `scripts/ci/gates.json` 中登记的 `summary_regex` 字段由私有校验脚本 `check-gate-evidence.py`（L313, L437）消费；公开仓仅作登记、不含该消费端。
 > - `test:python` / `collect-test-counts.py` 的 `PYTHON_SUITES` 覆盖 **13 套件**（`v2.1.0` 基线静态 `def test_` 为 **`109`** 个方法，非历史估算的 `90 例` / `14 套`）。
+> - `test/documentation-contract.test.py` 的 `[2.0.8]` 契约断言按单条 bullet 绑定“标记 ↔ 规则描述”（`B2`），不依赖全段子串共现，但仍属结构/关键标记断言，不替代人工语义复核。

@@ -142,31 +142,19 @@ class DocumentationContractTest(unittest.TestCase):
         self.assertIsNotNone(section, "CHANGELOG.md must contain a [2.0.8] section")
         body = section.group(1)
 
-        # Rule 1: an unterminated TAP YAML diagnostics block is classified as incomplete TAP.
-        self.assertIn(
-            "incomplete_tap",
-            body,
-            "The [2.0.8] CHANGELOG section must record that an unterminated TAP YAML diagnostics "
-            "block is classified INVALID(incomplete_tap) (C5 review correction).",
-        )
-        self.assertRegex(
-            body,
-            r"(?i)yaml",
-            "The [2.0.8] CHANGELOG section must name the TAP YAML diagnostics block for the "
-            "unterminated-terminator rule (C5 review correction).",
+        # Rule 1: each bullet must bind marker <-> rule description in the same entry (B2).
+        bullets = [m.group(0) for m in re.finditer(r"(?ms)^- .*?(?=^- |\Z)", body)]
+        self.assertTrue(
+            any("incomplete_tap" in b and re.search(r"(?i)yaml", b) for b in bullets),
+            "The [2.0.8] CHANGELOG section must bind incomplete_tap and TAP YAML diagnostics "
+            "in the same bullet entry (C5 review correction).",
         )
 
-        # Rule 2: async fixtures await the child exit before asserting frames.
-        self.assertIn(
-            "ERR_FIXTURE_INFRA",
-            body,
-            "The [2.0.8] CHANGELOG section must record that a guard timeout, signal termination or "
-            "missing exit status raises ERR_FIXTURE_INFRA (C5 review correction).",
-        )
+        # Rule 2: async fixtures await the child exit before asserting frames in the same entry.
         self.assertTrue(
-            "awaitChildExit" in body or "child exit" in body.lower(),
-            "The [2.0.8] CHANGELOG section must record that the fixture awaits the child exit "
-            "before asserting frames (C5 review correction).",
+            any("ERR_FIXTURE_INFRA" in b and ("awaitChildExit" in b or "child exit" in b.lower()) for b in bullets),
+            "The [2.0.8] CHANGELOG section must bind ERR_FIXTURE_INFRA and awaitChildExit/child exit "
+            "in the same bullet entry (C5 review correction).",
         )
 
     def test_v208_changelog_states_where_repo_suggestions_are_redacted(self) -> None:

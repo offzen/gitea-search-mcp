@@ -513,7 +513,7 @@ echo $$ > "${gitPidFile1}"
 echo locked > "${held1}"
 sleep 30
 `);
-  const env1 = { ...baseGitEnv(home), PATH: noFlockBin, GITEA_MIRROR_ROOT: mirror1, GITEA_OWNERS: 'own', GITQ_JOBS: '1' };
+  const env1 = { ...baseGitEnv(home), TMPDIR: dir, PATH: noFlockBin, GITEA_MIRROR_ROOT: mirror1, GITEA_OWNERS: 'own', GITQ_JOBS: '1' };
   const holder1 = spawn('/bin/bash', [SYNC_SRC, '-q', '-r', 'demo'], { env: env1, stdio: 'pipe', detached: true });
   t.after(() => {
     try { process.kill(-holder1.pid, 'SIGKILL'); } catch {}
@@ -539,7 +539,7 @@ sleep 30
   const mirror2 = path.join(dir, 'm2');
   const pauseFile = path.join(dir, 'pause.flag');
   fs.writeFileSync(pauseFile, 'hold');
-  const env2 = { ...baseGitEnv(home), PATH: mkdirOnlyBin, GITEA_MIRROR_ROOT: mirror2, GITEA_OWNERS: 'own', GITQ_JOBS: '1' };
+  const env2 = { ...baseGitEnv(home), TMPDIR: dir, PATH: mkdirOnlyBin, GITEA_MIRROR_ROOT: mirror2, GITEA_OWNERS: 'own', GITQ_JOBS: '1' };
 
   // Start A paused strictly between `mkdir sync.lock.d` and writing `pid`
   const holderA = spawn('/bin/bash', [SYNC_SRC, '-q', '-r', 'demo'], {
