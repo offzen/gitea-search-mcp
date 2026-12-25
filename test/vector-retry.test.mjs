@@ -416,7 +416,7 @@ test('P2-01 adapters mark pre-dispatch budget exhaustion before fetch and do not
   const adapters = [
     {
       name: 'embed',
-      cfg: { embedding: { provider: 'openai', url: 'http://127.0.0.1:8080/v1/embeddings', dimension: 2, timeout_ms: 1000 } },
+      cfg: { embedding: { provider: 'openai', query_url: 'http://127.0.0.1:8080/v1/embeddings', dimension: 2, timeout_ms: 1000 } },
       run: (cfg, opts) => embedQuery('q', cfg, opts),
     },
     {
@@ -459,7 +459,7 @@ test('P2-01 adapters mark pre-dispatch budget exhaustion before fetch and do not
   let calls = 0;
   let probeRc;
   const stageNow = () => (probeRc && probeRc.upstreamCalls >= 1 ? 1 : 0);
-  const cfg = { embedding: { provider: 'openai', url: 'http://127.0.0.1:8080/v1/embeddings', dimension: 2, timeout_ms: 1000 } };
+  const cfg = { embedding: { provider: 'openai', query_url: 'http://127.0.0.1:8080/v1/embeddings', dimension: 2, timeout_ms: 1000 } };
   const circuit = createVectorCircuit({ now: () => clock });
   await assert.rejects(circuit('embed', cfg, () => {
     throw new VectorAdapterError('EMBED_HTTP_401', 'unauth', { status: 401 });
