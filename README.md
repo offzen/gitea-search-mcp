@@ -23,7 +23,7 @@
 
 **编码限制**：`search_docs` 的 FTS 索引只支持 UTF-8 文本，非 UTF-8 文档（如 GBK、UTF-16）会有损入库，乱码部分搜不到，详见 [USAGE §2.2](docs/USAGE.md)。
 
-**环境要求**：Node.js `≥ 20.11`、Python `≥ 3.10`（含 SQLite FTS5 与 `jieba`，必备依赖）、Git `≥ 2.25`；原生支持 Linux / macOS / Windows。（测试/E2E 额外依赖如 `PyYAML`、`zstd`、`sqlite3` CLI、`jq` 见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [docs/dev/TESTING.md](docs/dev/TESTING.md)。完整 MCP Server + CLI 请 `git clone` 源码或从 GitHub Release 下载附 Sigstore 证明的源码归档 / `.tgz` 离线安装；Release 中的 `.whl` / Python `sdist` 仅包含 Python `gts` CLI 与索引器，不含 Node MCP 服务端。）
+**环境要求**：Node.js `≥ 20.11`、Python `≥ 3.10`（含 SQLite FTS5 与 `jieba`，必备依赖）、Git `≥ 2.25`；原生支持 Linux / macOS / Windows。（测试/E2E 额外依赖如 `PyYAML`、`zstd`、`sqlite3` CLI、`jq` 见 [CONTRIBUTING.md](https://github.com/offzen/gitea-search-mcp/blob/main/CONTRIBUTING.md) 与 [docs/dev/TESTING.md](https://github.com/offzen/gitea-search-mcp/blob/main/docs/dev/TESTING.md)。完整 MCP Server + CLI 请 `git clone` 源码或从 GitHub Release 下载附 Sigstore 证明的源码归档 / `.tgz` 离线安装；Release 中的 `.whl` / Python `sdist` 仅包含 Python `gts` CLI 与索引器，不含 Node MCP 服务端。）
 
 ```bash
 # Linux / macOS
