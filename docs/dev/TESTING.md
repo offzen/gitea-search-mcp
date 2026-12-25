@@ -19,8 +19,8 @@
 v2.0.8 私有门禁按实测通过数减 2 设 Node 下限。Linux 门禁机入口为
 `scripts/ci/linux-gate.sh`，启用 `--linux-gate` 后下限为 455（实测 457/463）。
 macOS 的 `ci.yml` 保留既有 Node 通过数下限 446，本轮没有按实测数减 2 重定下限。
-2026-12-16 私有验证仓库 run `49799217356` 在实现候选
-`cac3e089ab674819dc5639a3862fa65261285cb0` 上通过两次：
+2026-12-16 私有验证仓库 run `49799217356` 在**中间历史候选**
+`cac3e089ab674819dc5639a3862fa65261285cb0` 上通过两次（不绑定已发布的 `v2.1.0` `f7e8a344163a0ab2cdc18c4ae21a2b8d6226cb44`；发版前须以最新候选重跑或引用对应 run）：
 
 | attempt / job ID | runner | Node | Python | Node pass / total | skip | floor / margin | Python / E2E |
 |---|---|---|---|---|---|---|---|
@@ -200,3 +200,7 @@ C5-min 建议注入点：`createRunImpl` 内 `o.opKind === 'sync' ? process.env 
 | `mutation` | `python3 scripts/ci/run-mutation-check.py --evidence-dir <目录>` | release | `MUTATION_SUMMARY`，`survived=0` |
 | `fault-controls` | `python3 scripts/ci/mutation-fault-controls.py --timeout 10 --evidence-dir <目录>` | release | `FAULT_CONTROLS_EXECUTED selected=N executed=N matched=N killed_faults=0 ok=true leaks=0 marker_seen=true`（单行同时覆盖执行与脱敏，impl-r1 #5） |
 | `coverage` | `bash scripts/ci/run-coverage.sh` | release | 覆盖率报告 |
+
+> **口径补充（W0-DOCS）**：
+> - 上述手动门禁表在 `scripts/ci/gates.json` 中登记的 `summary_regex` 字段由私有校验脚本 `check-gate-evidence.py`（L313, L437）消费；公开仓仅作登记、不含该消费端。
+> - `test:python` / `collect-test-counts.py` 的 `PYTHON_SUITES` 覆盖 **13 套件**（`v2.1.0` 基线静态 `def test_` 为 **`109`** 个方法，非历史估算的 `90 例` / `14 套`）。
