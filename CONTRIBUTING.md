@@ -18,7 +18,7 @@ Start with the [developer handoff guide (中文)](docs/dev/DEVELOPER-HANDOFF.md)
 1. **Fork & Clone**: Fork the repository on GitHub and clone your fork locally.
 2. **Local Environment**:
    - Node.js >= 20.11 (tested on Node 20.x, 22.x)
-   - Python 3.10+ with sqlite3, jieba and PyYAML (`python3 -m pip install jieba PyYAML`)
+   - Python 3.10+ with sqlite3, jieba and PyYAML (`python3 -m pip install jieba PyYAML` — runtime dependencies are listed in [README.md](README.md) and `pyproject.toml` `.[fts]`; `PyYAML` is test/CI-only)
    - Git 2.25+
    - E2E system tools (`scripts/run-e2e-test.sh`). The E2E suite calls these command-line tools directly; install them before `npm run test:all`:
      - **Linux (Debian/Ubuntu)**: `sudo apt-get install zstd sqlite3 jq` (the `sqlite3` CLI, not only the Python module). `flock` (util-linux) and GNU `timeout` (coreutils) are used when present; without them `scripts/sync.sh` falls back to a `python3` `fcntl.flock` / directory lock and a shell timeout.

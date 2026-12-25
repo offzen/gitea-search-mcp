@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+
+- `W0-DOCS`: aligned `TESTING.md` (macOS historical run binding `cac3e089` / `49799217356`, private `summary_regex` consumer, `13` Python suites / `109` static `def test_` methods), `OPERATIONS.md` (HTTP-date wall-clock note, half-open Qdrant probe parameters, same-epoch completion-order streak updates, silent omission of oversized suggestion lines), and `README.md` / `CONTRIBUTING.md` runtime-vs-test dependency cross-links.
+- Known-limitations convention (`MTH-06`): new or updated `Known limitations` entries in `v2.1.1+` should state five elements — default reachability, trigger condition, visible consequence, mitigation, and target version.
+
 ## [2.1.0] - 2026-12-18
 
 ### M1 verification
