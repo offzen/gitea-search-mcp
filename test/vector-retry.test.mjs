@@ -441,7 +441,7 @@ test('P2-01 adapters mark pre-dispatch budget exhaustion before fetch and do not
     });
     const circuit = createVectorCircuit({ now: () => 0 });
     await assert.rejects(
-      circuit.runStage(adapter.name === 'embed' ? 'embed' : 'store', adapter.cfg, ({ env, halfOpen, beforeCall }) => {
+      circuit(adapter.name === 'embed' ? 'embed' : 'store', adapter.cfg, ({ env, halfOpen, beforeCall }) => {
         rc = createVectorRetryContext({ deadline: 1, halfOpen, beforeCall, now });
         return adapter.run(adapter.cfg, { env, retryContext: rc, now, timeoutMs: 1000 });
       }),
@@ -461,7 +461,7 @@ test('P2-01 adapters mark pre-dispatch budget exhaustion before fetch and do not
   const stageNow = () => (probeRc && probeRc.upstreamCalls >= 1 ? 1 : 0);
   const cfg = { embedding: { provider: 'openai', url: 'http://127.0.0.1:8080/v1/embeddings', dimension: 2, timeout_ms: 1000 } };
   const circuit = createVectorCircuit({ now: () => clock });
-  await assert.rejects(circuit.runStage('embed', cfg, () => {
+  await assert.rejects(circuit('embed', cfg, () => {
     throw new VectorAdapterError('EMBED_HTTP_401', 'unauth', { status: 401 });
   }), { code: 'EMBED_HTTP_401' });
   clock = 60_000;
@@ -470,7 +470,7 @@ test('P2-01 adapters mark pre-dispatch budget exhaustion before fetch and do not
     return Response.json({ data: [{ embedding: [0.1, 0.2] }] });
   });
   await assert.rejects(
-    circuit.runStage('embed', cfg, ({ env, halfOpen, beforeCall }) => {
+    circuit('embed', cfg, ({ env, halfOpen, beforeCall }) => {
       probeRc = createVectorRetryContext({ deadline: 1, halfOpen, beforeCall, now: stageNow });
       return embedQuery('q', cfg, { env, retryContext: probeRc, now: stageNow, timeoutMs: 1000 });
     }),
@@ -479,7 +479,7 @@ test('P2-01 adapters mark pre-dispatch budget exhaustion before fetch and do not
   assert.equal(probeRc.upstreamCalls, 1);
   assert.equal(calls, 0);
   // Immediately after, another half-open probe is still allowed (circuit did not reopen for another 60s)
-  const ok = await circuit.runStage('embed', cfg, ({ env, halfOpen, beforeCall }) => {
+  const ok = await circuit('embed', cfg, ({ env, halfOpen, beforeCall }) => {
     const retryContext = createVectorRetryContext({ deadline: 5000, halfOpen, beforeCall, now: () => 0 });
     return embedQuery('q', cfg, { env, retryContext, now: () => 0, timeoutMs: 1000 });
   });
@@ -494,7 +494,7 @@ test('P2-02 late timer wakeup preserves retryable cause and counts toward circui
     let mono = 0;
     const now = () => mono;
     const err = await assert.rejects(
-      circuit.runStage('store', cfg, ({ halfOpen, beforeCall }) => {
+      circuit('store', cfg, ({ halfOpen, beforeCall }) => {
         const retryContext = createVectorRetryContext({ deadline: 251, halfOpen, beforeCall, now });
         return runVectorUpstream(retryContext, async () => {
           mono = 0;
@@ -515,7 +515,7 @@ test('P2-02 late timer wakeup preserves retryable cause and counts toward circui
     void err;
   }
   await assert.rejects(
-    circuit.runStage('store', cfg, async () => 'ok'),
+    circuit('store', cfg, async () => 'ok'),
     { code: 'VECTOR_CIRCUIT_OPEN' },
   );
 });
