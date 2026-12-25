@@ -11,11 +11,14 @@ test('transient upstream failure retries once with bounded call count', async ()
   const context = createVectorRetryContext({ deadline: performance.now() + 5000 });
   let calls = 0;
   const start = performance.now();
-  const result = await runVectorUpstream(context, async () => {
-    calls += 1;
-    if (calls === 1) throw new VectorAdapterError('VECTOR_HTTP_503', 'fixture', { status: 503 });
-    return 'ok';
-  });
+  let result;
+  await assert.doesNotReject(async () => {
+    result = await runVectorUpstream(context, async () => {
+      calls += 1;
+      if (calls === 1) throw new VectorAdapterError('VECTOR_HTTP_503', 'fixture', { status: 503 });
+      return 'ok';
+    });
+  }, 'HTTP 503 must be retried instead of failing the stage');
   assert.equal(result, 'ok');
   assert.equal(calls, 2);
   assert.equal(context.upstreamCalls, 2);
