@@ -7,5 +7,6 @@
   {"field":"max_blob_bytes","env":"GITEA_MAX_BLOB_BYTES","type":"integer","default":33554432,"min":1},
   {"field":"max_child_output_bytes","env":"GITEA_MAX_CHILD_OUTPUT_BYTES","type":"integer","default":67108864,"min":1},
   {"field":"max_concurrency","env":"GITEA_MAX_CONCURRENCY","type":"integer","default":4,"min":1,"clamp":64},
-  {"field":"sync_timeout_sec","env":"GITEA_SYNC_TIMEOUT","type":"number","default":900,"exclusiveMin":0}
+  {"field":"sync_timeout_sec","env":"GITEA_SYNC_TIMEOUT","type":"number","default":900,"exclusiveMin":0},
+  {"field":"embedding.dimension","env":"GITEA_EMBED_DIMENSION","type":"integer","default":512,"min":1,"error":"must be an integer >= 1","scope":"vector"}
 ]

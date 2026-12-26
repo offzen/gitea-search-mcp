@@ -22,6 +22,14 @@ def _load_gts_module():
 
 
 class RepoZeroHitTest(unittest.TestCase):
+    def test_explicit_repo_equality(self):
+        match = _load_gts_module().fnmatch_any
+        self.assertTrue(match("team/docs", "=DOCS"))
+        self.assertFalse(match("team/docs2", "=docs"))
+        self.assertFalse(match("team/docs", "=other/docs"))
+        self.assertFalse(match("team/docs", "=doc*"))
+        self.assertTrue(match("team/docs2", "docs"))
+
     def test_suggest_repos_respects_dist_and_strict_cell_budget(self):
         gts_mod = _load_gts_module()
         self.assertEqual(
