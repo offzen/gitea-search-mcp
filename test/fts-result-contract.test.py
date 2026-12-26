@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage 6 FTS result correctness contracts."""
 from pathlib import Path
+import hashlib
 import sqlite3
 import sys
 import tempfile
@@ -42,14 +43,22 @@ class FtsResultContractTest(unittest.TestCase):
         self.insert_doc("team/a", "a.md", "alpha", "one")
         indexer._install_kind_lookup(self.conn)
         self.insert_doc("other/b", "b.md", "beta", "two", kind="session")
-        plan = list(self.conn.execute("EXPLAIN QUERY PLAN SELECT DISTINCT kind FROM doc_kind WHERE kind IN ('session','doc')"))
+        plan = list(self.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT DISTINCT kind FROM doc_kind AS docs_fts "
+            "WHERE kind IN (?,?) AND (substr(docs_fts.repo,1,5)=? OR substr(docs_fts.repo,1,6)=?)",
+            ("session", "doc", "team/", "other/")))
+        with self.conn:
+            rid = self.conn.execute("SELECT rowid FROM doc_rowid WHERE repo='team/a'").fetchone()[0]
+            self.conn.execute("UPDATE docs_fts SET kind='config' WHERE rowid=?", (rid,))
+            self.conn.execute("INSERT OR REPLACE INTO doc_rowid VALUES ('team/a','main','a.md',?)", (rid,))
+        self.assertEqual(self.conn.execute("SELECT kind FROM doc_kind WHERE repo='team/a'").fetchone(), ("config",))
         self.assertIn("doc_kind_lookup", str(plan))
         with self.conn:
             self.conn.execute("DELETE FROM docs_fts WHERE repo='team/a'")
             self.conn.execute("DELETE FROM doc_rowid WHERE repo='team/a'")
         self.assertEqual(self.conn.execute("SELECT kind FROM doc_kind").fetchall(), [("session",)])
         self.conn.close()
-        for owners, missing in [(["team"], ["session", "doc"]), (["other"], ["doc"]), ([], ["session", "doc"])]:
+        for owners, missing in [(["team"], ["session", "doc"]), (["other"], ["doc"]), (["team", "other"], ["doc"]), ([], ["session", "doc"])]:
             result = indexer.search_fts(self.root, "absent", owners=owners, kind="session,doc", repo="=team/a")
             self.assertEqual(result["unindexed_kinds"], missing)
 
@@ -66,6 +75,52 @@ class FtsResultContractTest(unittest.TestCase):
             title, snippet = indexer._render_hit("a.md", raw, ["heading"])
             self.assertEqual(title, indexer._extract_redacted_title("a.md", raw))
             self.assertEqual(snippet, indexer.make_snippet(raw, ["heading"], return_meta=True))
+
+    def test_hybrid_only_reads_selected_body_in_original_snapshot(self):
+        for i in range(4):
+            body = f"needle document {i}"
+            oid = hashlib.sha1(f"blob {len(body)}\0{body}".encode()).hexdigest()
+            self.insert_doc("team/a", f"{i}.md", body, oid)
+        baseline = indexer.search_fts(self.root, "needle")["results"]
+        self.assertEqual(len(baseline), 4)
+        traced = []
+        connect = indexer._connect_readonly_db
+
+        def trace(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(traced.append)
+            return db
+
+        def choose(rows):
+            self.assertEqual([r["path"] for r in rows], [r["path"] for r in baseline])
+            self.assertTrue(all(set(r) == {"repo", "ref", "path", "is_backup"} for r in rows))
+            with self.conn:
+                self.conn.execute("UPDATE docs_fts SET body_raw='changed'")
+            return {3}
+
+        with mock.patch.object(indexer, "_connect_readonly_db", trace):
+            rows = indexer.search_fts(self.root, "needle", select_ranks=choose)["results"]
+        self.assertEqual(rows[2], baseline[2])
+        self.assertIn("document", rows[2]["snippet"])
+        self.assertEqual([i for i, row in enumerate(rows) if "snippet" in row], [2])
+        self.assertEqual(sum(sql.startswith("SELECT body_raw") for sql in traced), 1)
+
+    def test_query_equivalence_for_both_tokenizer_modes(self):
+        original = indexer.pretokenize
+        queries = ["nftables", "ABC123", "hello world", "123", "FTS5", "a/b.md", "doc*",
+                   "a-b", "RENAME_NOREPLACE", "中文 query", "かな", "한글", "𠀀"]
+        for jb in (indexer._get_jieba(), None):
+            with mock.patch.object(indexer, "_get_jieba", return_value=jb):
+                for query in queries:
+                    # Reference the pre-fast-path token stream without changing index construction.
+                    for split in (False, True):
+                        expected = original(query).split()
+                        if query.isascii() and query.replace(" ", "").isalnum():
+                            self.assertEqual(query.split(), expected)
+                        else:
+                            with mock.patch.object(indexer, "pretokenize", wraps=original) as cut:
+                                indexer._tokenize_fts_query_terms(query, split)
+                                cut.assert_called_once_with(query)
 
     def test_two_term_diagnostics_reuse_strict_scope_and_keep_zero_hits(self):
         self.insert_doc("team/a", "a.md", "circuit configuration", "one")

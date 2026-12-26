@@ -364,13 +364,25 @@ def _edit_distance_bounded(a, b, limit, budget):
     return prev[-1], cells, True
 
 
+def _select_hybrid_ranks(candidates):
+    """Private pipe to the bundled MCP parent. Only ranks come back."""
+    print(json.dumps(candidates, separators=(",", ":")), flush=True)
+    try:
+        ranks = json.loads(sys.stdin.readline(8192))
+        if isinstance(ranks, list) and all(type(i) is int and 1 <= i <= len(candidates) for i in ranks):
+            return set(ranks)
+    except ValueError:
+        pass
+    raise RuntimeError("FTS_QUERY_ERROR: invalid hybrid selection")
+
+
 def suggest_repos(patterns, inventory):
     if not patterns or not inventory:
         return []
     literals = []
     for chunk in patterns:
         for p in chunk.split(","):
-            raw = p.strip()
+            raw = p.strip().removeprefix("=")
             norm = (raw.replace("\\", "/") if IS_WINDOWS else raw).lower()
             if not norm or len(norm) > _SUGGEST_MAX_LEN or not _SUGGEST_LITERAL_RE.match(norm):
                 continue
@@ -427,7 +439,8 @@ def pick_repos(patterns, return_inventory=False):
 
 def fnmatch_any(name, pat):
     # 完整 owner/repo 模式匹配完整身份；旧的裸 repo 模式匹配 basename。
-    norm_pat = (pat or "").replace("\\", "/") if IS_WINDOWS else (pat or "")
+    pat = (pat or "").strip()
+    norm_pat = pat.replace("\\", "/") if IS_WINDOWS else pat
     target = name if "/" in norm_pat else name.rsplit("/", 1)[-1]
     nl, pl = target.lower(), norm_pat.lower()
     if pl.startswith("="):
@@ -1171,6 +1184,7 @@ def main():
     ap.add_argument("--read", dest="read_path", default=None, help="直接读取指定仓(-r)内的文件内容")
     ap.add_argument("-n", "--max", "--limit", dest="max", type=int, default=200, help="最多输出行数（默认 200）")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="并发仓数（默认 8）")
+    ap.add_argument("--select-hybrid-ranks", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--json", action="store_true", help="JSON 输出")
     ap.add_argument("--sync", action="store_true", help="搜索前先增量同步镜像")
     ap.add_argument("--sync-only", dest="sync_only", action="store_true",
@@ -1418,7 +1432,8 @@ def main():
                 print("REPO_NOT_IN_MIRROR: 镜像里没有匹配该 -r 的仓（--repos 查看镜像里有哪些仓）")
             sys.exit(0)
         repo_filter = ",".join(a.repo) if a.repo else None
-        res = indexer.search_fts(ROOT, a.pattern, repo=repo_filter, limit=a.max, kind=a.kind, owners=OWNERS)
+        res = indexer.search_fts(ROOT, a.pattern, repo=repo_filter, limit=a.max, kind=a.kind, owners=OWNERS,
+                                 select_ranks=_select_hybrid_ranks if a.json and a.select_hybrid_ranks else None)
         if a.json:
             # JSON 模式下仍将含 error 的结构打到 stdout，但以 rc=1 退出：
             # MCP server.mjs 依赖 stdout JSON 解析 + 非零退出码双信号走 failureResult 归因（如 DEPENDENCY_MISSING）。

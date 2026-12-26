@@ -3026,7 +3026,7 @@ def get_repos_metadata(mirror_root, repo_ids=None):
     return {"index_exists": True, "repos": out}
 
 
-def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
+def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None, *, select_ranks=None):
     """owners：当前宿主有效的 owner 集合。共享 mirror_root 的索引可能含其它 owner 的行，
     传入后查询必须与该集合取交集（与可选 repo 过滤叠加）；None 保持旧行为（不限 owner，仅供直接库调用）。"""
     db_path = get_db_path(mirror_root, create_dir=False)
@@ -3190,10 +3190,12 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                                 or_window_saturated = len(cand_rows) >= or_limit
 
                 results = []
+                candidates = []
                 seen_blobs = set()
                 has_more_seen = False
                 q_tokens = [t for t in qtok if t]
-                for r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup, _doc_id in rows:
+                for row in rows:
+                    r, _, p, _, _, _, blob_sha, *_ = row
                     if _sensitive_paths_enabled() and p and is_sensitive_path(p):
                         continue
                     # 内容级去重只在同一仓内折叠副本；相同 blob 出现在不同仓时仍须保留仓身份。
@@ -3202,10 +3204,25 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         if blob_key in seen_blobs:
                             continue
                         seen_blobs.add(blob_key)
-                    if len(results) >= limit:
+                    if len(candidates) >= limit:
                         # 只需在既有 candidate window 内确认存在下一条唯一结果；不改变 legacy total/page。
                         has_more_seen = True
                         break
+                    candidates.append(row)
+
+                # Keep the original ranks for fusion and the same SQLite snapshot for hydration.
+                selected = None
+                if select_ranks and candidates and has_body_raw:
+                    identities = [dict(repo=row[0], ref=row[1], path=row[2], is_backup=bool(row[9]))
+                                  for row in candidates]
+                    start_wait = time.perf_counter()
+                    selected = select_ranks(identities)
+                    tracker.t0 += time.perf_counter() - start_wait  # exclude vector wait from lexical time
+                for pos, row in enumerate(candidates, 1):
+                    r, ref, p, title, snip, rank, blob_sha, kind_v, mtime_v, is_backup, _doc_id = row
+                    if selected is not None and pos not in selected:
+                        results.append(identities[pos - 1])
+                        continue
                     raw_title_before = title or ""
                     safe_title = raw_title_before
                     title_red_cnt = 0
