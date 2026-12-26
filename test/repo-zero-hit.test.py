@@ -23,7 +23,11 @@ def _load_gts_module():
 
 class RepoZeroHitTest(unittest.TestCase):
     def test_explicit_repo_equality(self):
-        match = _load_gts_module().fnmatch_any
+        gts = _load_gts_module()
+        match = gts.fnmatch_any
+        self.assertTrue(match("team/docs", " =docs "))
+        for typo in ("=docz", "=team/docz"):
+            self.assertEqual(gts.suggest_repos([typo], ["team/docs"]), ["team/docs"])
         self.assertTrue(match("team/docs", "=DOCS"))
         self.assertFalse(match("team/docs2", "=docs"))
         self.assertFalse(match("team/docs", "=other/docs"))

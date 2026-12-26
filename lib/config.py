@@ -540,9 +540,9 @@ def _parse_bool_env(name, errors):
 
 def _parse_int_env(name, min_v, errors):
     raw = os.environ.get(name)
-    if raw is None or not str(raw).strip():
+    trimmed = (raw or "").strip(_POLICY_NUMERIC_WHITESPACE)
+    if not trimmed:
         return None
-    trimmed = str(raw).strip()
     if not _INT_ENV_RE.fullmatch(trimmed):
         errors.append(f"invalid env {name}: must be an integer >= {min_v}")
         return None

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Defer hybrid snippet rendering until ranking with the bundled CLI. Align vector dimension whitespace handling across runtimes and suggest repositories for mistyped exact filters.
+
 - Support explicit repository equality with `=name` and `=owner/name`. Prefer lexical results on equal RRF score and best rank.
 - Avoid loading jieba for plain ASCII alphanumeric queries. Reuse full-document redaction for titles and snippets and index kind diagnostics during offline builds.
 - Check numeric runtime policy boundaries in both configuration resolvers.
