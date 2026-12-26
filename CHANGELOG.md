@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Structured I-3 config-failure suppression (`R21-CONFIG-STRUCT`)**: `configFailureText()` checks `EFFECTIVE_CONFIG.runtime_policy` structurally instead of relying on an error-message regex.
 - **External abort precedence (`W2-ABORT`)**: `combineSignals().isTimedOut()` returns `false` whenever the external signal has already aborted.
 - **Test/gate hardening (`F05`, `F07`, `M1-CHECKER-HARDEN`, `MUT-M2-R2`, `MUT-EVIDENCE-DIR`, `DOC-CONTRACT-LINK`, `A9`)**: fixed the half-open overflow test to invoke `checkUnretained()` directly; removed dead `splitException` and hardened `check-m1-structure.cjs` against `c1`–`c7` synthetic bypasses; added 7 M2/R2 targeted mutants (suite total: 88 targeted mutants); cleared stale `result.json` and wrote `BASELINE_FAILED` in `summary.json` on mutation baseline failure; upgraded `[2.0.8]` changelog contract checks to bullet-scoped bindings; registered new test IDs in `required-tests.json`; scoped `TMPDIR` in Audit #13 so `gitq-workers.*` directories are cleaned up.
+- **Native Node checks**: propagate Windows suite and TAP failures and reject shared dependency links in focused Linux runs.
 
 ### Known limitations
 

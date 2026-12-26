@@ -353,6 +353,47 @@ def selftest_windows_tap() -> int:
     return 1 if mismatches else 0
 
 
+def run_native_node(tap: pathlib.Path) -> int:
+    """Capture a fresh Windows suite or the focused WSL regression run."""
+    root = pathlib.Path(__file__).resolve().parents[1]
+    windows = sys.platform == "win32"
+    if windows:
+        command = ["npm.cmd", "test", "--", "--test-reporter=tap"]
+    elif sys.platform == "linux":
+        modules = root / "node_modules"
+        if (root.is_relative_to("/mnt") or not modules.is_dir() or modules.resolve() != modules
+                or modules.stat().st_dev != root.stat().st_dev):
+            raise SystemExit("Install dependencies locally with npm ci in a Linux checkout")
+        suites = ["abort-signals", "response-budget-invisible", "vector-circuit", "vector-retry"]
+        files = sorted((root / "test").glob("m1-*.test.mjs"))
+        if not files:
+            raise SystemExit("Missing M1 suites")
+        command = ["node", "--test", "--test-reporter=tap", "--test-concurrency=1",
+                   *files, *(root / "test" / f"{name}.test.mjs" for name in suites)]
+    else:
+        raise SystemExit("Expected native Windows or Linux")
+    with tap.open("xb") as output:
+        rc = subprocess.run(command, cwd=root, stdout=output, check=False).returncode
+    if rc:
+        return rc
+    text = tap.read_text(encoding="utf-8-sig", errors="replace")
+    if windows:
+        if check_windows_node_tap(tap):
+            return 1
+        for label in ("W7-2", "W8-6", "W8-7", "W8-8", "W8-9",
+                      "explicit probe and doctor preserve literal arguments and keep wrapper output private"):
+            points = re.findall(rf"^ok \d+ - {re.escape(label)}(?: .*)?$", text, re.MULTILINE)
+            if len(points) != 1 or " # " in points[0]:
+                print(f"Missing, duplicate or skipped Windows test: {label}", file=sys.stderr)
+                return 1
+    else:
+        counts, error = parse_windows_tap(text)
+        if error or not counts or validate_node(counts) or not counts["pass"] or any(
+                counts[k] for k in ("fail", "cancelled", "todo")):
+            raise SystemExit(error or f"Invalid Linux TAP summary: {counts}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=False, default=None, type=pathlib.Path,
@@ -371,7 +412,13 @@ def main() -> int:
                         help="Check Node TAP emitted by the Windows native runner")
     parser.add_argument("--selftest-windows-tap", action="store_true",
                         help="Run the --windows-node-tap parser against synthetic truncation/concatenation fault controls")
+    parser.add_argument("--native-node-out", type=pathlib.Path,
+                        help="Run native Windows or focused Linux Node tests into a new TAP file")
     args = parser.parse_args()
+    if args.native_node_out is not None:
+        if any(value for name, value in vars(args).items() if name != "native_node_out"):
+            parser.error("--native-node-out is a standalone check")
+        return run_native_node(args.native_node_out)
     if args.print_runner_identity:
         if (args.output is not None or args.skip_e2e or args.linux_gate or args.node_tap_out is not None or
                 args.python_log_out is not None or args.windows_node_tap is not None or args.selftest_windows_tap):
