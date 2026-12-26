@@ -38,6 +38,35 @@ class FtsResultContractTest(unittest.TestCase):
                 (repo, "main", path, blob_sha, mtime),
             )
 
+    def test_kind_lookup_migration_and_updates(self):
+        self.insert_doc("team/a", "a.md", "alpha", "one")
+        indexer._install_kind_lookup(self.conn)
+        self.insert_doc("other/b", "b.md", "beta", "two", kind="session")
+        plan = list(self.conn.execute("EXPLAIN QUERY PLAN SELECT DISTINCT kind FROM doc_kind WHERE kind IN ('session','doc')"))
+        self.assertIn("doc_kind_lookup", str(plan))
+        with self.conn:
+            self.conn.execute("DELETE FROM docs_fts WHERE repo='team/a'")
+            self.conn.execute("DELETE FROM doc_rowid WHERE repo='team/a'")
+        self.assertEqual(self.conn.execute("SELECT kind FROM doc_kind").fetchall(), [("session",)])
+        self.conn.close()
+        for owners, missing in [(["team"], ["session", "doc"]), (["other"], ["doc"]), ([], ["session", "doc"])]:
+            result = indexer.search_fts(self.root, "absent", owners=owners, kind="session,doc", repo="=team/a")
+            self.assertEqual(result["unindexed_kinds"], missing)
+
+    def test_ascii_query_and_exact_repository(self):
+        with mock.patch.object(indexer, "_get_jieba", side_effect=AssertionError):
+            self.assertEqual(indexer._tokenize_fts_query_terms("abc DEF 42"), [("abc", False), ("DEF", False), ("42", False)])
+        for pat, expected in [("=team/a", True), ("=A", True), ("=a*", False), ("=other/a", False), ("a*", True)]:
+            self.assertEqual(indexer._match_repo_any("team/a", [pat]), expected)
+        self.assertFalse(indexer._match_repo_any("team/ab", ["=a"]))
+        self.assertTrue(indexer._match_repo_any("team/ab", ["a"]))
+
+    def test_render_once_preserves_metadata(self):
+        for raw in ["", "# heading", "literal [SECRET_REDACTED:sample] heading", "password=example123456 heading"]:
+            title, snippet = indexer._render_hit("a.md", raw, ["heading"])
+            self.assertEqual(title, indexer._extract_redacted_title("a.md", raw))
+            self.assertEqual(snippet, indexer.make_snippet(raw, ["heading"], return_meta=True))
+
     def test_two_term_diagnostics_reuse_strict_scope_and_keep_zero_hits(self):
         self.insert_doc("team/a", "a.md", "circuit configuration", "one")
         self.insert_doc("team/a", "b.md", "timeout", "two", kind="config")

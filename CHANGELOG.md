@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Support explicit repository equality with `=name` and `=owner/name`. Prefer lexical results on equal RRF score and best rank.
+- Avoid loading jieba for plain ASCII alphanumeric queries. Reuse full-document redaction for titles and snippets and index kind diagnostics during offline builds.
+- Check numeric runtime policy boundaries in both configuration resolvers.
+
 ## [2.1.1] - 2026-12-25
 
 ### Fixed

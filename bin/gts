@@ -430,6 +430,8 @@ def fnmatch_any(name, pat):
     norm_pat = (pat or "").replace("\\", "/") if IS_WINDOWS else (pat or "")
     target = name if "/" in norm_pat else name.rsplit("/", 1)[-1]
     nl, pl = target.lower(), norm_pat.lower()
+    if pl.startswith("="):
+        return nl == pl[1:]
     if any(ch in pl for ch in "*?["):
         return fnmatch.fnmatchcase(nl, pl)
     return pl in nl
