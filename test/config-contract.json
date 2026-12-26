@@ -1,0 +1,11 @@
+[
+  {"field":"max_results","env":"GITEA_MAX_RESULTS","alias":"GITQ_MAX_RESULTS","type":"integer","default":200,"min":1,"clamp":1000},
+  {"field":"max_search_bytes","env":"GITEA_MAX_SEARCH_BYTES","alias":"GITQ_MAX_SEARCH_BYTES","type":"integer","default":131072,"min":1},
+  {"field":"max_line_bytes","env":"GITEA_MAX_LINE_BYTES","alias":"GITQ_MAX_LINE_BYTES","type":"integer","default":2000,"min":200,"error":"must be at least 200 bytes"},
+  {"field":"max_read_bytes","env":"GITEA_MAX_READ_BYTES","alias":"GITQ_MAX_READ_BYTES","type":"integer","default":60000,"min":1},
+  {"field":"read_default_lines","env":"GITEA_READ_DEFAULT_LINES","alias":"GITQ_READ_DEFAULT_LINES","type":"integer","default":400,"min":1},
+  {"field":"max_blob_bytes","env":"GITEA_MAX_BLOB_BYTES","type":"integer","default":33554432,"min":1},
+  {"field":"max_child_output_bytes","env":"GITEA_MAX_CHILD_OUTPUT_BYTES","type":"integer","default":67108864,"min":1},
+  {"field":"max_concurrency","env":"GITEA_MAX_CONCURRENCY","type":"integer","default":4,"min":1,"clamp":64},
+  {"field":"sync_timeout_sec","env":"GITEA_SYNC_TIMEOUT","type":"number","default":900,"exclusiveMin":0}
+]

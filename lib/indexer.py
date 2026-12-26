@@ -1559,7 +1559,10 @@ def _match_repo_any(repo_id, pats):
         if not p:
             continue
         target = repo_id.lower() if "/" in p else repo_id.rsplit("/", 1)[-1].lower()
-        if any(ch in p for ch in "*?["):
+        if p.startswith("="):
+            if target == p[1:]:
+                return True
+        elif any(ch in p for ch in "*?["):
             if fnmatch.fnmatchcase(target, p):
                 return True
         elif p in target:
@@ -1572,7 +1575,8 @@ def _tokenize_fts_query_terms(raw_query, split_hyphens=False):
     q = (raw_query or "").strip()
     if not q:
         return []
-    raw_tokens = pretokenize(q).split()
+    # Only plain ASCII words. Identifiers, paths and mixed scripts need jieba.
+    raw_tokens = q.split() if re.fullmatch(r"[a-zA-Z0-9 ]+", q) else pretokenize(q).split()
     merged = []
     for tok in raw_tokens:
         if tok == "*" and merged and not merged[-1].endswith("*"):
@@ -1889,6 +1893,26 @@ def build_index(mirror_root, owners=None, repo_filter=None, exts=None, full=Fals
             raise
 
 
+def _install_kind_lookup(conn):
+    """Maintain the diagnostic index in the same transaction as the rowid map."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_kind'").fetchone():
+        return
+    if "kind" not in {row[1] for row in conn.execute("PRAGMA table_info(docs_fts)")}:
+        return
+    with conn:
+        conn.execute("BEGIN")
+        conn.execute("CREATE TABLE doc_kind(repo TEXT, ref TEXT, path TEXT, kind TEXT, PRIMARY KEY(repo,ref,path))")
+        conn.execute("INSERT INTO doc_kind SELECT repo,ref,path,kind FROM docs_fts")
+        conn.execute("CREATE INDEX doc_kind_lookup ON doc_kind(kind,repo)")
+        conn.execute("""CREATE TRIGGER doc_kind_insert AFTER INSERT ON doc_rowid BEGIN
+            INSERT OR REPLACE INTO doc_kind SELECT NEW.repo,NEW.ref,NEW.path,kind
+            FROM docs_fts WHERE rowid=NEW.rowid;
+        END""")
+        conn.execute("""CREATE TRIGGER doc_kind_delete AFTER DELETE ON doc_rowid BEGIN
+            DELETE FROM doc_kind WHERE repo=OLD.repo AND ref=OLD.ref AND path=OLD.path;
+        END""")
+
+
 def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owners, repo_filter,
                         exts, full, verbose, allow_global_prune, skip_repos=None, only_repos=None):
     # identity-v1 行已经丢失 owner，不能猜迁移。只有 --full 可替换旧库后建立 v2。
@@ -1938,6 +1962,7 @@ def _build_index_locked(conn, work_path, db_path, atomic_full, mirror_root, owne
             print(f"[migrate] 已同步 {len(latest)} 篇文档的 rowid 映射（清理重复行 {len(dup_rowids)} 条）")
 
     t0 = time.time()
+    _install_kind_lookup(conn)
     op_name = "index_build" if full else "index_incremental"
     total_mod = 0
     only_set = _parse_exact_repo_set(only_repos)
@@ -2830,11 +2855,15 @@ _LITERAL_REDACT_SENTINEL_RE = re.compile(r"\x00LIT_REDACT:([A-Za-z0-9_]+)\x00")
 
 
 def _extract_redacted_title(path_str, raw_doc, truncated=False):
+    return _title_and_body(path_str, raw_doc, truncated)[0]
+
+
+def _title_and_body(path_str, raw_doc, truncated=False):
     """Enforce pipeline order `Redact Full Document -> Extract Title` while preserving literal markers."""
     if not raw_doc:
-        return redact_secrets_text(os.path.basename(path_str))
+        return redact_secrets_text(os.path.basename(path_str)), raw_doc, False
     if not _redact_secrets_enabled():
-        return extract_title(path_str, raw_doc, truncated=truncated), 0, []
+        return (extract_title(path_str, raw_doc, truncated=truncated), 0, []), raw_doc, False
     work = raw_doc
     had_lit = False
     if "[SECRET_REDACTED:" in work:
@@ -2855,7 +2884,12 @@ def _extract_redacted_title(path_str, raw_doc, truncated=False):
                 t_rules.append(rid)
     if had_lit:
         cand_title = _LITERAL_REDACT_SENTINEL_RE.sub(r"[SECRET_REDACTED:\1]", cand_title)
-    return cand_title, max(t_cnt, fn_cnt), t_rules
+    return (cand_title, max(t_cnt, fn_cnt), t_rules), red_doc, had_lit
+
+
+def _render_hit(path, raw, tokens, truncated=False):
+    title, body, literal = _title_and_body(path, raw, truncated)
+    return title, _snippet_from_redacted(body, tokens, 120, True, literal)
 
 
 def make_snippet(raw, tokens, width=120, return_meta=False):
@@ -2867,6 +2901,12 @@ def make_snippet(raw, tokens, width=120, return_meta=False):
         raw = _REDACTED_MARKER_RE.sub(lambda m: f"\x00LIT_REDACT:{m.group(1)}\x00", raw)
         had_lit_markers = True
     raw, _, _ = redact_secrets_text(raw)
+    return _snippet_from_redacted(raw, tokens, width, return_meta, had_lit_markers)
+
+
+def _snippet_from_redacted(raw, tokens, width, return_meta, had_lit_markers):
+    if not raw:
+        return ("", 0, []) if return_meta else ""
     text = re.sub(r'[\r\n]+', ' ', raw)
     marker_spans = sorted(
         (m.start(), m.end())
@@ -3186,20 +3226,16 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                             # full source before title/snippet extraction, or fail closed on both fields.
                             full_blob = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
                             if full_blob is not None:
-                                safe_title, title_red_cnt, title_red_rules = _extract_redacted_title(p, full_blob)
-                                rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
-                                    full_blob, q_tokens, return_meta=True
-                                )
+                                title_meta, snippet_meta = _render_hit(p, full_blob, q_tokens)
+                                safe_title, title_red_cnt, title_red_rules = title_meta
+                                rendered_snippet, snip_red_cnt, snip_red_rules = snippet_meta
                             else:
                                 safe_title, title_red_cnt, title_red_rules = redact_secrets_text(os.path.basename(p))
                                 rendered_snippet = "[SNIPPET_OMITTED:unverified_truncated_blob]"
                         else:
-                            safe_title, title_red_cnt, title_red_rules = _extract_redacted_title(
-                                p, clean_snip, truncated=explicit_trunc
-                            )
-                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
-                                clean_snip, q_tokens, return_meta=True
-                            )
+                            title_meta, snippet_meta = _render_hit(p, clean_snip, q_tokens, explicit_trunc)
+                            safe_title, title_red_cnt, title_red_rules = title_meta
+                            rendered_snippet, snip_red_cnt, snip_red_rules = snippet_meta
                     elif not _redact_secrets_enabled():
                         safe_title = raw_title_before
                         rendered_snippet = re.sub(r'[\r\n]+', ' ', snip or "").strip() if not has_body_raw else ""
@@ -3208,10 +3244,9 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                         # 尝试从本地裸镜像读取完整文件并按全文脱敏后提取标题与摘要，若无法验证则 fail-closed 省略摘要并回退安全文件名标题。
                         legacy_raw = _load_legacy_blob_for_snippet(mirror_root, r, ref, p, blob_sha)
                         if legacy_raw is not None:
-                            safe_title, title_red_cnt, title_red_rules = _extract_redacted_title(p, legacy_raw)
-                            rendered_snippet, snip_red_cnt, snip_red_rules = make_snippet(
-                                legacy_raw, q_tokens, return_meta=True
-                            )
+                            title_meta, snippet_meta = _render_hit(p, legacy_raw, q_tokens)
+                            safe_title, title_red_cnt, title_red_rules = title_meta
+                            rendered_snippet, snip_red_cnt, snip_red_rules = snippet_meta
                         else:
                             safe_title, title_red_cnt, title_red_rules = redact_secrets_text(os.path.basename(p))
                             rendered_snippet = "[SNIPPET_OMITTED:legacy_index_unverified]"
@@ -3298,6 +3333,13 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None):
                                 kind_params = [o + "/" for o in owner_scope]
                         if owner_scope is not None and not owner_scope:
                             unindexed = req_kinds
+                        elif cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_kind'").fetchone():
+                            marks = ",".join("?" * len(req_kinds))
+                            present = {row[0] for row in cursor.execute(
+                                f"SELECT DISTINCT kind FROM doc_kind AS docs_fts WHERE kind IN ({marks}){scope_clause}",
+                                [*req_kinds, *kind_params],
+                            )}
+                            unindexed = [k for k in req_kinds if k not in present]
                         elif len(req_kinds) == 1:
                             kind_sql = f"SELECT 1 FROM docs_fts WHERE docs_fts.kind = ?{scope_clause} LIMIT 1"
                             unindexed = (
