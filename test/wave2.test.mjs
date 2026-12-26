@@ -25,6 +25,14 @@ test('numeric policy boundaries in both resolvers', (t) => {
     add({ [env]: String(min ?? 0.5) }, min ?? 0.5);
     add({ [env]: String(Number.MAX_SAFE_INTEGER) }, clamp ?? Number.MAX_SAFE_INTEGER);
     if (clamp) for (const n of [clamp, clamp + 1]) add({ [env]: String(n) }, clamp);
+    if (spec.scope === 'vector') {
+      add({ [env]: ' ' }, spec.default, 'default');
+      add({ [env]: '0'.repeat(5000) + '8' }, 8);
+      for (const bad of ['0', '-1', '.5', 'invalid-canary', '9007199254740992', '9'.repeat(5000)]) {
+        add({ [env]: bad }, spec.default, 'error');
+      }
+      continue;
+    }
     if (spec.error) add({ [env]: String(min - 1) }, min - 1, 'error');
     for (const bad of ['0', '-1', ' ', '9007199254740992', 'invalid-canary', ...(type === 'integer' ? ['.5'] : [])]) {
       add({ [env]: bad }, spec.default, 'warning');
@@ -44,7 +52,7 @@ for overrides in json.load(sys.stdin):
     os.environ.update(base)
     os.environ.update(overrides)
     c = resolve_config()
-    print(json.dumps([c["runtime_policy"], c["warnings"], c["errors"]]))
+    print(json.dumps([c["runtime_policy"], c["warnings"], c["errors"], c["vector"]]))
 `], { env: clean, cwd: fileURLToPath(new URL('../lib/', import.meta.url)), encoding: 'utf8',
     input: JSON.stringify(cases.map(c => c.input)) });
   assert.equal(py.status, 0, py.stderr);
@@ -53,9 +61,10 @@ for overrides in json.load(sys.stdin):
   for (const [i, { input, value, status, field, spec }] of cases.entries()) {
     process.env = { ...clean, ...input };
     const c = resolveConfig();
-    for (const [policy, warnings, errors] of [rows[i], [c.runtime_policy, c.warnings, c.errors]]) {
-      assert.equal(policy[field], value, field);
-      assert.equal(policy.sources[field], ['error', 'env'].includes(status) ? 'env' : 'default');
+    for (const [policy, warnings, errors, vector] of [rows[i], [c.runtime_policy, c.warnings, c.errors, c.vector]]) {
+      const isVector = spec.scope === 'vector';
+      assert.equal(isVector ? vector.embedding.dimension : policy[field], value, field);
+      assert.equal((isVector ? vector : policy).sources[field], status === 'env' || (!isVector && status === 'error') ? 'env' : 'default');
       assert.equal(warnings.some(w => w.includes(spec.env)), status === 'warning', field);
       assert.deepEqual(errors, status === 'error' ? ['invalid env ' + spec.env + ': ' + spec.error] : []);
       assert.doesNotMatch(JSON.stringify([warnings, errors]), /invalid-canary/);

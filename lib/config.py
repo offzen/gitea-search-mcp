@@ -546,8 +546,10 @@ def _parse_int_env(name, min_v, errors):
     if not _INT_ENV_RE.fullmatch(trimmed):
         errors.append(f"invalid env {name}: must be an integer >= {min_v}")
         return None
-    num = int(trimmed, 10)
-    if abs(num) > _MAX_SAFE_INT or num < min_v:
+    # Avoid Python's integer conversion limit, including long zero padding.
+    digits = trimmed.lstrip("-").lstrip("0") or "0"
+    num = int(digits, 10) if len(digits) <= len(str(_MAX_SAFE_INT)) else _MAX_SAFE_INT + 1
+    if trimmed.startswith("-") or num > _MAX_SAFE_INT or num < min_v:
         errors.append(f"invalid env {name}: must be an integer >= {min_v}")
         return None
     return num
