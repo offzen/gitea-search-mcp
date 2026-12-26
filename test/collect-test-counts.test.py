@@ -26,6 +26,33 @@ class CollectCountsTest(unittest.TestCase):
     TAP = "\n".join(["# tests 124", "# pass 120", "# fail 0", "# cancelled 0", "# skipped 4", "# todo 0"])
     DEFAULT = "\n".join(["ℹ tests 124", "ℹ pass 120", "ℹ fail 0", "ℹ cancelled 0", "ℹ skipped 4", "ℹ todo 0"])
 
+    def test_native_windows_requires_both_exit_codes_and_real_points(self) -> None:
+        good = "\n".join(mod._synthetic_tap(mod.WINDOWS_MIN_NODE_PASS))
+        for i, label in enumerate(["W7-2", "W8-6", "W8-7", "W8-8", "W8-9",
+                                  "explicit probe and doctor preserve literal arguments and keep wrapper output private"], 1):
+            good = good.replace(f"ok {i} - t{i}\n", f"ok {i} - {label}\n")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "platform", "win32"):
+            tap = pathlib.Path(tmp) / "win.tap"
+            for idx, (data, rc, expected) in enumerate([(good, 0, 0), (good, 7, 7), ("", 0, 1),
+                    (good.replace("W7-2", "missing"), 0, 1), (good.replace("W8-9", "W8-9 # SKIP"), 0, 1)]):
+                def emit(command, **kwargs):
+                    kwargs["stdout"].write(data.encode())
+                    return completed(rc=rc)
+                with self.subTest(idx=idx), mock.patch.object(subprocess, "run", side_effect=emit):
+                    self.assertEqual(mod.run_native_node(tap.with_suffix(f".{idx}")), expected)
+
+    def test_native_linux_requires_local_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            if sys.platform == "linux":
+                (root / "node_modules").symlink_to(root)
+            with (mock.patch.object(sys, "platform", "linux"),
+                  mock.patch.object(mod, "__file__", str(root / "scripts/count.py")),
+                  mock.patch.object(subprocess, "run") as run):
+                with self.assertRaisesRegex(SystemExit, "npm ci"):
+                    mod.run_native_node(root / "linux.tap")
+                run.assert_not_called()
+
     def test_parses_tap_and_default_summaries(self) -> None:
         for output, patterns in ((self.TAP, mod.TAP_SUMMARY), (self.DEFAULT, mod.SPEC_SUMMARY)):
             with self.subTest(output=output[:5]):

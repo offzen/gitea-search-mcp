@@ -40,7 +40,14 @@ macOS 上验证 `sync.sh` 的 Perl/Python `flock(2)` 回退路径。
 `respawn-mcp.sh --selftest` 只在 Linux 门禁运行，因为其进程枚举依赖 Linux `/proc`。
 上述原生 CI 结果绑定实现候选 OID，后续文档提交不自动继承为同一 OID 的 CI 结果。
 
-Windows 原生 runner 运行结束后用
+原生 Windows 使用 `python scripts/collect-test-counts.py --native-node-out win.tap`。
+它运行 npm 全套，直接调用独立 TAP 检查，并要求 W7-2、W8-6 至 W8-9 和 PowerShell 显式入口实际通过。
+任一步失败均返回非零。已有 TAP 不覆盖。另行保留 stderr、退出码、Python 和静态检查结果。
+WSL2 在 Linux 家目录全新检出并执行 `npm ci`，不得链接 Windows 的 node_modules。
+运行 `timeout 120 python3 scripts/collect-test-counts.py --native-node-out wsl.tap`，
+串行覆盖 M1（含进程环境）、中止信号、响应预算、向量熔断和重试。超时或 TAP 不完整均阻断。
+
+如需单独复核已有 Windows 原生 TAP，用
 `python scripts/collect-test-counts.py --windows-node-tap out-full/node-full-tap.txt`
 核对 TAP，下限为 318（实测 320/463），同时核对原生运行的各套件退出码。`TEST_COUNTS` 输出
 `node_margin`，表示通过数减下限。增加测试时同步更新对应入口下限。Linux、Windows 与 macOS 下限均已有对应 runner 实测记录；runner 镜像升级后需重新核验计数余量。

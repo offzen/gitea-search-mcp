@@ -45,6 +45,13 @@ class DocumentationContractTest(unittest.TestCase):
     def read(self, relative: str) -> str:
         return (ROOT / relative).read_text(encoding="utf-8")
 
+    def test_native_node_instructions(self) -> None:
+        guide = self.read("docs/dev/TESTING.md")
+        for command in ("python scripts/collect-test-counts.py --native-node-out win.tap",
+                        "timeout 120 python3 scripts/collect-test-counts.py --native-node-out wsl.tap"):
+            self.assertIn(command, guide)
+        self.assertNotIn("--windows-node-tap out-full/node-full-tap.txt --skip-e2e", guide)
+
     def test_root_markdown_layout_stays_minimal_and_clean(self) -> None:
         root_mds = sorted(p.name for p in ROOT.glob("*.md"))
         self.assertEqual(
