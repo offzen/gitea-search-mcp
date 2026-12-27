@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Development-only parser: Node's bundled Acorn, exposed explicitly by the gate.
+// Acorn is installed as a locked development dependency.
 // Parser failure is an infrastructure error and cannot count as a mutation kill.
 const fs = require('node:fs');
 const path = require('node:path');
-const { parse } = require('internal/deps/acorn/acorn/dist/acorn');
+const { parse } = require('acorn');
 const root = path.resolve(__dirname, '../..');
 const files = [];
 function inventory(dir, ext) {
