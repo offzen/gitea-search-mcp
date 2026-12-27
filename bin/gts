@@ -382,7 +382,9 @@ def suggest_repos(patterns, inventory):
     literals = []
     for chunk in patterns:
         for p in chunk.split(","):
-            raw = p.strip().removeprefix("=")
+            raw = p.strip()
+            if raw.startswith("="):
+                raw = raw[1:]
             norm = (raw.replace("\\", "/") if IS_WINDOWS else raw).lower()
             if not norm or len(norm) > _SUGGEST_MAX_LEN or not _SUGGEST_LITERAL_RE.match(norm):
                 continue
