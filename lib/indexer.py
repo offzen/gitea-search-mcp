@@ -3338,43 +3338,36 @@ def search_fts(mirror_root, query, repo=None, limit=20, kind=None, owners=None, 
                     # query that cannot match. Runs only on this zero-hit path; at most one scan across kinds.
                     req_kinds = list(dict.fromkeys(k.strip() for k in str(kind).split(",") if k.strip()))
                     if req_kinds:
-                        kind_params = []
-                        scope_clause = ""
-                        if owner_scope is not None:
-                            if not owner_scope:
-                                scope_clause = " AND 0"
-                            else:
+                        unindexed = req_kinds
+                        if owner_scope is None or owner_scope:
+                            kind_params = []
+                            scope_clause = ""
+                            if owner_scope:
                                 scope_clause = " AND (%s)" % " OR ".join(
                                     "substr(docs_fts.repo, 1, %d) = ?" % (len(o) + 1) for o in owner_scope
                                 )
                                 kind_params = [o + "/" for o in owner_scope]
-                        if owner_scope is not None and not owner_scope:
-                            unindexed = req_kinds
-                        elif cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_kind'").fetchone():
-                            marks = ",".join("?" * len(req_kinds))
-                            present = {row[0] for row in cursor.execute(
-                                f"SELECT DISTINCT kind FROM doc_kind AS docs_fts WHERE kind IN ({marks}){scope_clause}",
-                                [*req_kinds, *kind_params],
-                            )}
-                            unindexed = [k for k in req_kinds if k not in present]
-                        elif len(req_kinds) == 1:
-                            kind_sql = f"SELECT 1 FROM docs_fts WHERE docs_fts.kind = ?{scope_clause} LIMIT 1"
-                            unindexed = (
-                                req_kinds
-                                if cursor.execute(kind_sql, [req_kinds[0], *kind_params]).fetchone() is None
-                                else []
-                            )
-                        else:
-                            placeholders = ",".join("?" * len(req_kinds))
-                            kind_sql = (
-                                f"SELECT DISTINCT docs_fts.kind FROM docs_fts "
-                                f"WHERE docs_fts.kind IN ({placeholders}){scope_clause}"
-                            )
-                            present = {
-                                row[0]
-                                for row in cursor.execute(kind_sql, [*req_kinds, *kind_params]).fetchall()
-                            }
-                            unindexed = [k for k in req_kinds if k not in present]
+                            if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='doc_kind'").fetchone():
+                                marks = ",".join("?" * len(req_kinds))
+                                present = {row[0] for row in cursor.execute(
+                                    f"SELECT DISTINCT kind FROM doc_kind AS docs_fts WHERE kind IN ({marks}){scope_clause}",
+                                    [*req_kinds, *kind_params],
+                                )}
+                                unindexed = [k for k in req_kinds if k not in present]
+                            # Legacy FTS rows can share an identity while doc_kind keeps only its latest kind.
+                            # Verify lookup misses against the same FTS snapshot before reporting absence.
+                            if len(unindexed) == 1:
+                                kind_sql = f"SELECT 1 FROM docs_fts WHERE docs_fts.kind = ?{scope_clause} LIMIT 1"
+                                if cursor.execute(kind_sql, [unindexed[0], *kind_params]).fetchone() is not None:
+                                    unindexed = []
+                            elif unindexed:
+                                marks = ",".join("?" * len(unindexed))
+                                present = {row[0] for row in cursor.execute(
+                                    f"SELECT DISTINCT docs_fts.kind FROM docs_fts "
+                                    f"WHERE docs_fts.kind IN ({marks}){scope_clause}",
+                                    [*unindexed, *kind_params],
+                                )}
+                                unindexed = [k for k in unindexed if k not in present]
                         if unindexed:
                             term_diagnostic["unindexed_kinds"] = unindexed
     except RuntimeError as exc:
