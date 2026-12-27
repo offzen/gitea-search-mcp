@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Align vector dimension whitespace handling across runtimes.
 - Restore repository suggestions for mistyped exact filters in `bin/gts` on Python 3.8.
+- Avoid duplicate-key errors when backfilling the kind lookup in older indexes by taking the kind from the latest row for each document identity.
+- Pause the lexical timeout while the bundled hybrid search waits for vector ranking. Restore the remaining lexical budget only if the child is still active.
+
+### Known limitations
+
+- With the bundled CLI and hybrid ranking enabled, lexical ranking and snippet rendering share a SQLite read snapshot. When lexical candidates wait for vector ranking, the open snapshot can delay WAL checkpoint truncation until the search releases it. The vector request budget and cancellation bound the wait. Separating ranking from hydration is deferred to a future release.
 
 ## [2.1.1] - 2026-12-25
 

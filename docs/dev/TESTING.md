@@ -16,6 +16,11 @@
 
 ## 常用本地命令
 
+M1 结构门禁的运行命令为 `node --expose-internals scripts/ci/check-m1-structure.cjs`。
+它使用 Node 随附的私有 Acorn 模块 `internal/deps/acorn/acorn/dist/acorn`，仅供开发门禁使用。
+遇到 `MODULE_NOT_FOUND` 时，先核对命令是否传入 `--expose-internals`，再记录 `node --version` 并确认当前 Node 构建仍提供该模块。
+模块加载失败属于门禁环境故障，不能计为门禁通过或变异击杀。
+
 v2.0.8 私有门禁按实测通过数减 2 设 Node 下限。Linux 门禁机入口为
 `scripts/ci/linux-gate.sh`，启用 `--linux-gate` 后下限为 455（实测 457/463）。
 macOS 的 `ci.yml` 保留既有 Node 通过数下限 446，本轮没有按实测数减 2 重定下限。

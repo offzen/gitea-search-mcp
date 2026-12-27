@@ -442,6 +442,8 @@ def pick_repos(patterns, return_inventory=False):
 def fnmatch_any(name, pat):
     # 完整 owner/repo 模式匹配完整身份；旧的裸 repo 模式匹配 basename。
     pat = (pat or "").strip()
+    if not pat:
+        return False
     norm_pat = pat.replace("\\", "/") if IS_WINDOWS else pat
     target = name if "/" in norm_pat else name.rsplit("/", 1)[-1]
     nl, pl = target.lower(), norm_pat.lower()
