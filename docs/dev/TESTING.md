@@ -16,9 +16,8 @@
 
 ## 常用本地命令
 
-M1 结构门禁的运行命令为 `node --expose-internals scripts/ci/check-m1-structure.cjs`。
-它使用 Node 随附的私有 Acorn 模块 `internal/deps/acorn/acorn/dist/acorn`，仅供开发门禁使用。
-遇到 `MODULE_NOT_FOUND` 时，先核对命令是否传入 `--expose-internals`，再记录 `node --version` 并确认当前 Node 构建仍提供该模块。
+在仓库根目录执行 `npm ci` 安装锁定的开发依赖，再运行 `node scripts/ci/check-m1-structure.cjs`。
+M1 结构门禁从开发依赖加载 Acorn。遇到 `MODULE_NOT_FOUND` 时，确认安装时包含开发依赖，并用 `npm ls acorn` 核对版本。
 模块加载失败属于门禁环境故障，不能计为门禁通过或变异击杀。
 
 v2.0.8 私有门禁按实测通过数减 2 设 Node 下限。Linux 门禁机入口为
