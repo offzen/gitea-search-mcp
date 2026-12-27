@@ -100,5 +100,6 @@ test('I-3 rejects below-minimum configuration at MCP, gts and indexer entrypoint
     const result = JSON.parse(child.stdout);
     assert.equal(result.isError, true); assert.match(result.text, /CONFIG_ERROR/);
     assert.ok(!result.text.includes('199'));
+    assert.doesNotMatch(result.text, /resolved_config/, key);
   }
 });
