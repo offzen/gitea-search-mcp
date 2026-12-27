@@ -390,6 +390,24 @@ class FtsResultContractTest(unittest.TestCase):
         self.assertEqual(row, ("script",), "latest rowid must win when backfilling duplicate identities")
         self.conn.close()
 
+        cases = [
+            (["team"], "doc", []),
+            (["team"], "session,doc,script,config", ["session", "config"]),
+            (["team"], "script,doc", []),
+            (["other"], "doc,script", ["doc", "script"]),
+            ([], "doc", ["doc"]),
+        ]
+        for owners, kinds, missing in cases:
+            with self.subTest(owners=owners, kinds=kinds):
+                result = indexer.search_fts(self.root, "absent", owners=owners, kind=kinds, repo="=team/a")
+                self.assertNotIn("error", result)
+                self.assertEqual(result["results"], [])
+                self.assertEqual(result.get("unindexed_kinds", []), missing)
+
+        hit = indexer.search_fts(self.root, "hello", owners=["team"], kind="doc", repo="=team/a")
+        self.assertEqual([row["path"] for row in hit["results"]], ["doc.md"])
+        self.assertNotIn("unindexed_kinds", hit)
+
 
 if __name__ == "__main__":
     unittest.main()

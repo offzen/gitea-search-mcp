@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Align vector dimension whitespace handling across runtimes.
 - Restore repository suggestions for mistyped exact filters in `bin/gts` on Python 3.8.
 - Avoid duplicate-key errors when backfilling the kind lookup in older indexes by taking the kind from the latest row for each document identity.
+- Verify kind lookup misses against the FTS index before reporting `KIND_NOT_INDEXED`, so searchable legacy rows with duplicate identities still count.
 - Pause the lexical timeout while the bundled hybrid search waits for vector ranking. Restore the remaining lexical budget only if the child is still active.
 
 ### Known limitations
