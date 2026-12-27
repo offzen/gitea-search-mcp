@@ -5,8 +5,6 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
 ## [2.1.2] - 2026-12-27
 
 ### Changed
@@ -28,6 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known limitations
 
 - With the bundled CLI and hybrid ranking enabled, lexical ranking and snippet rendering share a SQLite read snapshot. When lexical candidates wait for vector ranking, the open snapshot can delay WAL checkpoint truncation until the search releases it. The vector request budget and cancellation bound the wait. Separating ranking from hydration is deferred to a future release.
+- **Bounded circuit cache eviction (F04, v2.1.0 carryover)**: default-reachable only when `> 256` distinct stage/endpoint/collection/credential keys are active; trigger: cache reaches 256 slots while all slots are cooling idle or actively in flight; consequence: oldest cooling idle slot is evicted (may retry early) or overflow calls run unretained while rechecking live circuit and probe state; mitigation: keep distinct key cardinality bounded (`F04` regression tests enforced); target: keep 256-slot cap unless deployment telemetry warrants resizing.
+- **X-01: the sync worker environment still exposes the API token**: carried over from `v2.1.0`; `scripts/sync.sh` credential handling is unchanged; default-reachable on sync runs; trigger: untrusted git extensions or hooks execute in the sync environment; consequence: API token exposure; mitigation: use a least-privilege read-only token and avoid untrusted git extensions on the sync host; target: `E-SYNC`.
+- **Hybrid stdin-EOF draining remains outside this release (R8)**: carried over from `v2.1.0`; default-reachable on hybrid searches; trigger: client closes stdin while vector work is in flight; consequence: in-flight vector work is not guaranteed to be cancelled immediately; mitigation: rely on the vector request budget and server shutdown bounds; target: future release.
+- **Search and indexer follow-up issues remain deferred (C1, C2, C3, C10, C12, P5)**: carried over from `v2.1.0`; default-reachable when using affected options; trigger: count mode for message/path searches, cross-branch commit deduplication, sensitive-path filtering order, lock-conflict classification, invalid-mode handling, or pure-semantic repository suggestions; consequence: unchanged from `v2.1.1`; mitigation: use documented flags and lexical/hybrid fallbacks where applicable; target: future release.
+- **Output and sync follow-up issues remain deferred (C8, C13, C14, D-03)**: carried over from `v2.1.0`; default-reachable under those inputs/failures; trigger: very small search budgets, non-UTF-8 content in `search_code`, multi-owner `sync.sh --list` read failures, or skipped index updates after a successful mirror fetch; consequence: crowded output, missing non-UTF-8 hint, misleading success on `--list`, or `SYNC_FAILED` status; mitigation: inspect stderr/index state and avoid overly tight budgets; target: future release.
+- **Windows sync cleanup remains deferred (X-07)**: carried over from `v2.1.0`; default-reachable on Windows during active sync; trigger: stopping the server while a sync is running; consequence: no guaranteed bound for reclaiming remaining sync processes and the sync lock; mitigation: wait for sync completion before stopping or clear stale processes/locks manually; target: future release.
+- **Remaining jieba cold-start cost (JB-1)**: default-reachable on fresh lexical document queries outside the plain ASCII fast path; trigger: queries containing prefixes, hyphenated identifiers, paths, Chinese, or mixed-language text (plain ASCII letters, digits and spaces bypass jieba during lexical query tokenization); consequence: tokenizer initialization latency in a fresh process; mitigation: keep lexical queries plain ASCII where applicable; target: future release (separate persistent lexical worker track).
+
+Note: `v2.1.2` retains the patch version number by explicit owner exception despite adding the backwards-compatible `=name`/`=owner/name` repository filter syntax and adjusting RRF equal-score tie-breaking.
 
 ## [2.1.1] - 2026-12-25
 
