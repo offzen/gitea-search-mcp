@@ -390,8 +390,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         id="GS204-M03",
         rel_path="lib/indexer.py",
-        target="    raw, _, _ = redact_secrets_text(raw)",
-        replacement="    raw = _mask_private_key_blocks(raw)",
+        target="    red_doc, doc_cnt, doc_rules = redact_secrets_text(work)",
+        replacement="    red_doc, doc_cnt, doc_rules = _mask_private_key_blocks(work), 0, []",
         test_cmd=("node", "--test", "--test-name-pattern=GS204 #4", "test/gs204-audit.test.mjs"),
         description="Skip full-document single-line secret redaction before snippet windowing/highlighting",
     ),
