@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.3] - 2026-12-27
+
+### Changed
+
+- Supersedes the unreleased `v2.1.2` tag with the CI-passing `v2.1.2` candidate (`5f0a69a`, including the Windows UTF-8 Python stdin decoding fix in `test/wave2.test.mjs`).
+- Rewrites the linear history from the `v2.0.7` stage 1B commit onward solely to remove an unintended `Co-Authored-By` commit trailer while keeping every commit tree identical.
+
 ## [2.1.2] - 2026-12-27
 
 ### Changed
