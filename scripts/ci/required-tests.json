@@ -86,12 +86,24 @@
     "V7-04-code-zero-budget-consistency",
     "V7-04-docs-zero-budget-consistency",
     "v2.0.4 search peels annotated tags without rev-parse and skips blob tags cleanly",
-    "v2.0.4 search pins branch/tag collisions and scans identical tips once"
+    "v2.0.4 search pins branch/tag collisions and scans identical tips once",
+    "numeric policy boundaries in both resolvers",
+    "explicit repo equality and lexical tie break",
+    "hybrid hydration keeps lexical ranks after vector promotion and degradation",
+    "hybrid pipe consumes a split identity frame and returns only ranks",
+    "hybrid pipe pauses lexical timeout while awaiting selectRanks"
   ],
   "python": [
     "FaultControlsRedactionTest.test_canary_never_reaches_terminal_or_evidence",
     "FtsResultContractTest.test_two_term_diagnostics_bound_sensitive_scan",
-    "OwnerQualifiedReposTest.test_scoped_full_build_fails_boundedly_on_locked_delete_mode_reader"
+    "OwnerQualifiedReposTest.test_scoped_full_build_fails_boundedly_on_locked_delete_mode_reader",
+    "FtsResultContractTest.test_kind_lookup_migration_and_updates",
+    "FtsResultContractTest.test_ascii_query_and_exact_repository",
+    "FtsResultContractTest.test_render_once_preserves_metadata",
+    "FtsResultContractTest.test_hybrid_only_reads_selected_body_in_original_snapshot",
+    "FtsResultContractTest.test_query_equivalence_for_both_tokenizer_modes",
+    "FtsResultContractTest.test_install_kind_lookup_handles_duplicate_identities_latest_wins",
+    "RepoZeroHitTest.test_explicit_repo_equality"
   ],
   "skip_allowlist": [
     {
