@@ -52,7 +52,7 @@ test('numeric policy boundaries in both resolvers', (t) => {
 import json, os, sys
 from config import resolve_config
 base = os.environ.copy()
-for overrides in json.load(sys.stdin):
+for overrides in json.loads(sys.stdin.buffer.read().decode("utf-8")):
     os.environ.clear()
     os.environ.update(base)
     os.environ.update(overrides)
