@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/License-Apache--2.0-C21325)](LICENSE)
 [![CI](https://github.com/offzen/gitea-search-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/offzen/gitea-search-mcp/actions/workflows/ci.yml)
 [![Windows CI](https://github.com/offzen/gitea-search-mcp/actions/workflows/windows-ci.yml/badge.svg)](https://github.com/offzen/gitea-search-mcp/actions/workflows/windows-ci.yml)
-[![Version](https://img.shields.io/badge/Version-v2.1.1-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v2.1.2-blue)](CHANGELOG.md)
 [![Archive](https://img.shields.io/badge/Archive-v0.1.1%20(Pure%20Node)-orange)](https://github.com/offzen/gitea-search-mcp/tree/legacy-0.1.x)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20(Native)-brightgreen)](docs/OPERATIONS.md#1-多场景部署与定时同步)
 [![Node](https://img.shields.io/badge/Node-%3E%3D20.11-success)](package.json)
@@ -134,6 +134,6 @@ SPDX-License-Identifier: Apache-2.0（详见 [LICENSE](LICENSE)）。
 
 For a local search, use `gts -r '=team/docs' query` or MCP `repo: "=team/docs"` to match one qualified repository. `=docs` matches that basename across configured owners. Equality ignores case and treats wildcards literally. Without `=`, substring and glob matching are unchanged. Equal RRF scores and best ranks favor the better lexical rank.
 
-An offline index build adds a kind lookup for zero-hit diagnostics. Existing indexes retain the scan fallback until rebuilt or updated. Queries never migrate an index. The numeric runtime policy matrix lives in [config-contract.json](test/config-contract.json).
+An offline index build adds a kind lookup for zero-hit diagnostics. Existing indexes retain the scan fallback until rebuilt or updated. Queries never migrate an index. The numeric runtime policy matrix lives in [config-contract.json](https://github.com/offzen/gitea-search-mcp/blob/main/test/config-contract.json).
 
 In hybrid mode the bundled Python CLI sends repository, ref, path and backup status to the MCP process before reading stored raw bodies. The server selects lexical ranks with the same RRF and path filters used for display. Only selected hits need title and snippet rendering, within the original SQLite read snapshot. If vector retrieval fails, selection uses lexical order. External CLIs and older indexes without raw bodies retain eager rendering.

@@ -30,7 +30,7 @@
 |---|---|---|
 | `query` | string | **必填**。检索关键词或短语；当 `regex: true` 时按扩展正则表达式（egrep）解析 |
 | `mode` | string | 检索模式：`content`（默认，搜文件内容）/ `path`（搜文件名与路径）/ `message`（搜 commit 提交日志；默认按字面量匹配，`fix(auth`、`[WIP` 等含括号的查询无需转义，`regex: true` 才按正则解释） |
-| `repo` | string | 限定仓库范围：`owner/repo` 按完整身份子串匹配；不含 `/` 的裸名按**仓名子串**匹配各 owner 的仓（`app` 命中 `myapp`）；含 `*` `?` 时按整名通配；逗号分隔多个（如 `"acme/dsh-*"`）。`search_docs` 使用同一套规则 |
+| `repo` | string | 限定仓库范围：`=owner/repo` 精确匹配单个完整身份、`=repo` 按仓名精确匹配各 owner（均忽略大小写且通配符按字面量）；不带 `=` 时 `owner/repo` 按完整身份子串匹配，裸名按**仓名子串**匹配各 owner 的仓（`app` 命中 `myapp`）；含 `*` `?` 时按整名通配；逗号分隔多个（如 `"acme/dsh-*"`）。`search_docs` 使用同一套规则 |
 | `include_tags` | boolean | 同时检索本地标签。默认仅搜索本地分支。查历史版本时可指定 `include_tags: true` 与 `branch: "refs/tags/v2.0.3"`。CLI 对应 `--include-tags`。 |
 | `branch` | string | 限定分支（v2.0.3 起**精确匹配**，前缀/模糊请写 `main*`，逗号分隔多个）；省略时检索全部本地分支；`HEAD` 代表仅检索默认分支 |
 | `files_only` | boolean | **省上下文利器**。为 `true` 时仅返回匹配的文件名列表，不返回匹配行文本 |
@@ -55,7 +55,7 @@
 | 参数 | 类型 | 说明 |
 |---|---|---|
 | `query` | string | **必填**。自然语言关键词或短语（如 `"反向代理 502 证书配置"`） |
-| `repo` | string | 限定仓库，规则与 `search_code` 完全一致（`owner/repo` 完整身份 / 裸名按仓名子串 / `*` `?` 整名通配 / 逗号分隔多个，如 `"session*"`） |
+| `repo` | string | 限定仓库，规则与 `search_code` 完全一致（`=owner/repo` / `=repo` 精确匹配忽略大小写且通配符按字面量 / `owner/repo` 完整身份子串 / 裸名按仓名子串 / `*` `?` 整名通配 / 逗号分隔多个，如 `"session*"`） |
 | `kind` | string | 资产类型软分区，支持逗号分隔：`doc` / `session` / `config` / `script`（通过 `GITEA_INDEX_EXTS` 纳入源码后缀时还可用 `code`）。**省略则全库检索** |
 | `mode` | string | **可选**（`v2.0.5` 新增）。检索模式：`lexical`（默认，本机 SQLite FTS5 + `jieba` 词法检索）/ `semantic`（只读外部向量语义检索，需启用 `vector`）/ `hybrid`（并行 FTS5 + 外部向量并按 `owner/repo\0ref\0path` 执行 RRF 融合，外部异常自动降级词法并提示 `VECTOR_DEGRADED`） |
 | `score_threshold` | number | **可选**（`v2.0.5` 新增）。向量相似度前置阈值，仅在 `semantic` / `hybrid` 模式下作用于向量召回路 |
