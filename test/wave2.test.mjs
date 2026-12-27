@@ -115,3 +115,21 @@ test('hybrid pipe consumes a split identity frame and returns only ranks', async
   assert.equal(result.code, 0);
   assert.deepEqual(JSON.parse(result.out), { ranks: [1] });
 });
+
+test('hybrid pipe pauses lexical timeout while awaiting selectRanks', async () => {
+  const { _internal: { runLimited } } = await import('../lib/server.mjs');
+  const code = `
+    console.log(JSON.stringify([{ repo: 'team/docs', path: 'doc.md' }]));
+    process.stdin.once('data', d => console.log(JSON.stringify({ ok: true, ranks: JSON.parse(d) })));
+  `;
+  const result = await runLimited(process.execPath, ['-e', code], {
+    timeoutMs: 250,
+    selectRanks: async () => {
+      await new Promise(resolve => setTimeout(resolve, 450));
+      return [1];
+    },
+  });
+  assert.equal(result.timedOut, false);
+  assert.equal(result.code, 0);
+  assert.deepEqual(JSON.parse(result.out), { ok: true, ranks: [1] });
+});

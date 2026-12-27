@@ -362,6 +362,34 @@ class FtsResultContractTest(unittest.TestCase):
             "documented '*' wildcard behavior must remain available",
         )
 
+    def test_install_kind_lookup_handles_duplicate_identities_latest_wins(self):
+        self.conn.execute("DROP TRIGGER IF EXISTS doc_kind_insert")
+        self.conn.execute("DROP TRIGGER IF EXISTS doc_kind_delete")
+        self.conn.execute("DROP TABLE IF EXISTS doc_kind")
+        self.conn.execute(
+            "INSERT INTO docs_fts(repo, ref, path, title, body, kind, mtime, body_raw) VALUES (?,?,?,?,?,?,?,?)",
+            ("team/a", "main", "doc.md", "T1", "hello", "doc", 1, "hello"),
+        )
+        rid1 = self.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        self.conn.execute(
+            "INSERT INTO docs_fts(repo, ref, path, title, body, kind, mtime, body_raw) VALUES (?,?,?,?,?,?,?,?)",
+            ("team/a", "main", "doc.md", "T2", "world", "script", 2, "world"),
+        )
+        rid2 = self.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        # Equal row counts bypass the _build_index_locked dedup guard.
+        self.conn.execute("DELETE FROM doc_rowid")
+        self.conn.execute("INSERT INTO doc_rowid(repo, ref, path, rowid) VALUES (?,?,?,?)", ("team/a", "main", "doc.md", rid1))
+        self.conn.execute("INSERT INTO doc_rowid(repo, ref, path, rowid) VALUES (?,?,?,?)", ("team/b", "main", "other.md", rid2))
+        self.conn.commit()
+
+        indexer._install_kind_lookup(self.conn)
+        row = self.conn.execute(
+            "SELECT kind FROM doc_kind WHERE repo=? AND ref=? AND path=?",
+            ("team/a", "main", "doc.md"),
+        ).fetchone()
+        self.assertEqual(row, ("script",), "latest rowid must win when backfilling duplicate identities")
+        self.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

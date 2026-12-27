@@ -1902,7 +1902,7 @@ def _install_kind_lookup(conn):
     with conn:
         conn.execute("BEGIN")
         conn.execute("CREATE TABLE doc_kind(repo TEXT, ref TEXT, path TEXT, kind TEXT, PRIMARY KEY(repo,ref,path))")
-        conn.execute("INSERT INTO doc_kind SELECT repo,ref,path,kind FROM docs_fts")
+        conn.execute("INSERT OR REPLACE INTO doc_kind SELECT repo,ref,path,kind FROM docs_fts ORDER BY rowid ASC")
         conn.execute("CREATE INDEX doc_kind_lookup ON doc_kind(kind,repo)")
         conn.execute("""CREATE TRIGGER doc_kind_insert AFTER INSERT ON doc_rowid BEGIN
             INSERT OR REPLACE INTO doc_kind SELECT NEW.repo,NEW.ref,NEW.path,kind
